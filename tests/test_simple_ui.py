@@ -137,7 +137,11 @@ def test_drop_on_home_opens_pages_with_windows_style_path(win, tmp_path):
 def test_shortcuts_and_menu_keep_working(win, tmp_path, monkeypatch):
     from PySide6.QtGui import QKeySequence
     from app.main import SCREENS
-    acts = {a.shortcut().toString() for a in win.actions()}
+    # Windows/Linux — действия окна, Mac — строка меню
+    actions = list(win.actions())
+    for menu in win.menuBar().findChildren(type(win.btn_more.menu())):
+        actions += menu.actions()
+    acts = {s.toString() for a in actions for s in a.shortcuts()}
     assert QKeySequence(QKeySequence.Open).toString() in acts
     assert QKeySequence(QKeySequence.Undo).toString() in acts
     # тема — в меню «⋯»
