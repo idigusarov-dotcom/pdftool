@@ -293,8 +293,8 @@ def test_theme_settings_persist_and_tour(win, tmp_path):
             n += 1
         assert win.tour is None, f"подсказка на {type(scr).__name__} не закончилась"
         expected = [s for s in scr.tour_steps() if s.target is None or s.target.window() is win]
-        if scr in (win.pages, win.text):
-            expected = [s for s in expected if s.target is None or s.target.isVisibleTo(scr)]
+        from app.ui.chrome import reachable    # только то, что сейчас есть на экране (или в «Дополнительно»)
+        expected = [s for s in expected if s.target is None or reachable(s.target, scr)]
         assert n == len(expected)
 
 

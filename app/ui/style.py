@@ -167,6 +167,15 @@ QToolTip {{ background: {c['surface']}; color: {c['text']}; border: 1px solid {c
 #FileStart {{ background: {c['surface']}; border: 1px solid {c['border']}; border-radius: 14px; }}
 #FileStart[hover="true"] {{ border: 2px solid {c['accent']}; background: {c['accent_soft']}; }}
 #StartTitle {{ font-size: 26px; font-weight: 700; }}
+#EmptyHint {{ background: transparent; border: none; }}
+#EmptyTitle {{ font-size: 17px; font-weight: 600; }}
+#HomeCard {{ background: {c['surface']}; border: 1px solid {c['border']}; border-radius: 14px; text-align: left; padding: 14px 16px; }}
+#HomeCard:hover {{ border-color: {c['accent']}; background: {c['accent_soft']}; }}
+#HomeCardTitle {{ font-size: 16px; font-weight: 600; }}
+#HomeTitle {{ font-size: 26px; font-weight: 700; }}
+#SideMore {{ text-align: left; color: {c['muted']}; font-weight: 600; border: none; background: transparent; padding: 8px 10px; }}
+#SideMore:hover {{ color: {c['accent']}; }}
+#Sidebar #SideMore:checked, #Sidebar #SideMore {{ background: transparent; border: none; }}
 QTabBar::tab {{ padding: 7px 20px; background: {c['surface']}; color: {c['text']};
     border: 1px solid {c['border_strong']}; }}
 QTabBar::tab:first {{ border-top-left-radius: 7px; border-bottom-left-radius: 7px; }}

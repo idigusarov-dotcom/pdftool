@@ -16,8 +16,9 @@ from PySide6.QtWidgets import (QAbstractButton, QApplication, QButtonGroup, QDia
 from . import APP_NAME, __version__
 from .core.logsetup import data_dir, log, log_dir, log_file, setup_logging
 from .ui import style
-from .ui.chrome import Collapsible, DropZone, Toast, pdf_paths
+from .ui.chrome import Collapsible, DropZone, Toast, Workspace, pdf_paths, reachable
 from .ui.helppage import HelpPage
+from .ui.home import HomePage
 from .ui.infra import last_dir, remember_dir, settings
 from .ui.tab_batch import BatchTab
 from .ui.tab_compress import CompressTab
@@ -37,12 +38,17 @@ THEMES = [("system", "Как в системе"), ("light", "Светлая"), (
 SCREENS = [("pages", "Страницы", "files", "Открыть PDF, изменить порядок страниц или объединить файлы"),
            ("text", "Текст", "pencil", "Изменить текст, исправить скан или заполнить форму"),
            ("image", "Картинка", "image", "Вставить изображение в PDF"),
-           ("fragment", "Фрагменты", "scissors", "Скопировать область одной страницы на другую"),
+           ("fragment", "Вырезать и перенести", "scissors", "Скопировать подпись, печать или схему с одной страницы на другую"),
            ("compress", "Сжатие", "file-down", "Уменьшить размер PDF"),
            ("sort", "Сортировка", "list-ordered", "Упорядочить страницы по номерам или меткам"),
-           ("batch", "Пакет", "layers", "Сжать несколько PDF или перенести подписи для нескольких пар"),
+           ("batch", "Много файлов", "layers", "Перенести подписи для нескольких пар или сжать сразу много PDF"),
            ("sign", "Подписи", "pen-tool", "Перенос подписей из актов в расписки"),
-           ("help", "Справка", "book-open-check", "Как пользоваться программой")]
+           ("help", "Справка", "book-open-check", "Как пользоваться программой"),
+           # «Главная» — последней, чтобы Ctrl+1…9 в меню Mac вели на те же экраны, что и раньше
+           ("home", "Главная", "house", "Что нужно сделать: частые задачи и все инструменты")]
+# Левая панель: частые задачи сверху, остальные — под «Ещё инструменты» (свёрнуто, пока не нужно).
+NAV_MAIN = ["home", "sign", "text", "pages", "batch"]
+NAV_MORE = ["image", "fragment", "compress", "sort"]
 
 
 class ScreenStack(QStackedWidget):
@@ -89,8 +95,12 @@ class MainWindow(QMainWindow):
         self.batch = BatchTab(self.sign, lambda: self.show_screen(self.sign))
         for bar in (self.sign.tbar, self.sort.tbar):
             bar.changed.connect(self.templates_changed)
-        self.helppage = HelpPage([(label, getattr(self, key)) for key, label, *_ in SCREENS if key != "help"],
-                                 self.start_tour)
+        self.helppage = HelpPage([(label, getattr(self, key)) for key, label, *_ in SCREENS
+                                  if key not in ("help", "home")], self.start_tour)
+        self.home = HomePage()
+        self.home.chosen.connect(self.open_task)
+        self.home.open_clicked.connect(self.choose_files)
+        self.home.files.connect(self.open_files)
 
         # Каркас как в приложениях macOS: слева боковая панель на всю высоту (название, разделы),
         # справа — строка инструментов и сам экран.
@@ -106,7 +116,7 @@ class MainWindow(QMainWindow):
         right.addWidget(self._build_header())
         self.tabs = ScreenStack()   # имя «tabs» оставлено для совместимости со скриптами
         for key, *_ in SCREENS:
-            w = self.helppage if key == "help" else getattr(self, key)
+            w = {"help": self.helppage, "home": self.home}.get(key) or getattr(self, key)
             w.setObjectName("Page")
             self.tabs.add_screen(w)
             w.header.help_clicked.connect(self.start_tour)
@@ -120,8 +130,9 @@ class MainWindow(QMainWindow):
             self.macify()
         self._step_timer = QTimer(self, interval=400, timeout=self.refresh_steps)
         self._step_timer.start()
+        self._build_workspaces()
         self.resize(1366, 768)
-        self.show_screen(self.pages)
+        self.show_screen(self.home)
         self._screen_changed(self.tabs.currentIndex())
 
     # ---------- каркас ----------
@@ -134,8 +145,10 @@ class MainWindow(QMainWindow):
         self.btn_undo = self._tool("undo-2", "Отменить последнее действие (Ctrl + Z)", self.undo)
         self.btn_redo = self._tool("redo-2", "Повторить (Ctrl + Shift + Z)" if IS_MAC else "Повторить (Ctrl + Y)", self.redo)
         self.btn_theme = self._tool("moon", "Тёмная / светлая тема", self.toggle_theme)
-        self.btn_more = self._tool("info", "Ещё: журнал ошибок, о программе", None)
+        self.btn_theme.hide()       # тема — в меню «Ещё»: в строке инструментов меньше значков
+        self.btn_more = self._tool("ellipsis", "Ещё: тема, справка, журнал ошибок, о программе", None)
         m = QMenu(self)
+        m.addAction("Тёмная / светлая тема", self.toggle_theme)
         m.addAction("Открыть папку с логами", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(log_dir())))
         m.addAction("Справка", lambda: self.show_screen(self.helppage))
         m.addAction("Оформление…", self.preferences)
@@ -205,18 +218,29 @@ class MainWindow(QMainWindow):
         self._brand_text.setLayout(names)
         brand.addWidget(self._brand_text, 1)
         v.addLayout(brand)
-        self._section = QLabel("Работа с PDF")
+        self._section = QLabel("Частые задачи")
         self._section.setObjectName("SideSection")
         v.addWidget(self._section)
         self.nav = {}
         self._nav_labels = {}
         grp = QButtonGroup(self)
         grp.setExclusive(True)
-        for i, (key, label, ic, tip) in enumerate(SCREENS):
-            if key == "sign":
-                self._special_section = QLabel("Акты и расписки")
-                self._special_section.setObjectName("SideSection")
-                v.addWidget(self._special_section)
+        index = {key: i for i, (key, *_r) in enumerate(SCREENS)}
+        self.more_tools = QPushButton("Ещё инструменты")
+        self.more_tools.setObjectName("SideMore")
+        self.more_tools.setCheckable(True)
+        self.more_tools.setCursor(Qt.PointingHandCursor)
+        self.more_tools.setToolTip("Картинка, вырезать и перенести, сжатие, сортировка")
+        self.more_tools.setAccessibleName("Ещё инструменты")
+        self.more_tools.toggled.connect(self.show_more_tools)
+        self._special_section = self.more_tools     # совместимость: в узком окне — только значок
+        order = NAV_MAIN + ["more"] + NAV_MORE + ["help"]
+        for key in order:
+            if key == "more":
+                v.addWidget(self.more_tools)
+                continue
+            i = index[key]
+            _key, label, ic, tip = SCREENS[i]
             if key == "help":
                 v.addStretch()
             b = QPushButton(label)
@@ -231,13 +255,65 @@ class MainWindow(QMainWindow):
             b.setCursor(Qt.PointingHandCursor)
             if key == "text":
                 b.clicked.connect(self.show_text_editor)
+            elif key == "home":
+                b.clicked.connect(lambda: self.show_screen(self.home))
             else:
                 b.clicked.connect(lambda _=False, k=i: self.tabs.setCurrentIndex(k))
             grp.addButton(b)
             v.addWidget(b)
             self.nav[key] = b
         self._compact = None
+        self.show_more_tools(settings().value("ui/more_tools", False, type=bool))
         return sb
+
+    def show_more_tools(self, on: bool, remember: bool = True):
+        """«Ещё инструменты» в левой панели: раскрыть или свернуть редкие экраны."""
+        on = bool(on)
+        with_signals = self.more_tools.blockSignals(True)
+        self.more_tools.setChecked(on)
+        self.more_tools.blockSignals(with_signals)
+        for key in NAV_MORE:
+            self.nav[key].setVisible(on)
+        self.more_tools.setIcon(style.icon("chevron-down" if on else "chevron-right", style.colors()["muted"]))
+        self.more_tools.setProperty("icon_name", "")
+        if self._compact:
+            self.more_tools.setIcon(style.icon("ellipsis" if not on else "chevron-down", style.colors()["muted"]))
+        if remember:
+            settings().setValue("ui/more_tools", on)
+
+    def open_task(self, key: str):
+        """Карточка на «Главной»."""
+        if key == "text":
+            self.show_text_editor()
+        else:
+            self.show_screen(getattr(self, key))
+
+    def _build_workspaces(self):
+        """Пока файлов нет, на экране только «откройте…» и одна строка подсказки (см. chrome.Workspace)."""
+        for b in (self.batch.btn_add, self.batch.btn_import, self.batch.btn_compress):
+            b.setProperty("always", True)
+        self.workspaces = {
+            self.sign: Workspace(self.sign, lambda: self.sign.acts is not None or self.sign.rec is not None,
+                                 "Начните с двух файлов",
+                                 "Откройте PDF с актами и PDF с расписками — в плашках выше или перетащив оба файла "
+                                 "в окно. Потом программа найдёт номера квартир и покажет пары.", "pen-tool"),
+            self.sort: Workspace(self.sort, lambda: self.sort.doc is not None, "Откройте PDF со страницами",
+                                 "После этого появятся список страниц, распознавание номеров и сохранение по порядку.",
+                                 "list-ordered"),
+            self.fragment: Workspace(self.fragment, lambda: self.fragment.src is not None or self.fragment.dst is not None,
+                                     "Откройте два PDF", "Первый — откуда вырезать (подпись, печать, схему), "
+                                     "второй — куда вставить.", "scissors"),
+            self.batch: Workspace(self.batch, lambda: bool(self.batch.items), "Добавьте пары файлов",
+                                  "Акты и расписки для каждой пары. Чтобы просто уменьшить много PDF, нажмите "
+                                  "«Сжать несколько PDF…».", "layers"),
+            self.image: Workspace(self.image, lambda: self.image.doc is not None or bool(self.image.img_path),
+                                  "Откройте PDF и картинку", "Картинка — PNG или JPEG (печать, подпись, схема). "
+                                  "Затем поставьте её мышью на страницу.", "image"),
+        }
+
+    def refresh_workspaces(self):
+        for ws in getattr(self, "workspaces", {}).values():
+            ws.update()
 
     def _logo_pixmap(self):
         from PySide6.QtGui import QPixmap
@@ -256,7 +332,8 @@ class MainWindow(QMainWindow):
         self.sidebar.setProperty("compact", "true" if on else "false")
         self._brand_text.setVisible(not on)
         self._section.setVisible(not on)
-        self._special_section.setVisible(not on)
+        self.more_tools.setText("" if on else "Ещё инструменты")
+        self.show_more_tools(self.more_tools.isChecked(), remember=False)
         for key, b in self.nav.items():
             b.setText("" if on else self._nav_labels[key])
         self.sidebar.style().unpolish(self.sidebar)
@@ -324,7 +401,7 @@ class MainWindow(QMainWindow):
         view.addSeparator()
         for i, (key, label, *_rest) in enumerate(SCREENS):
             a = view.addAction(label, lambda k=i: self.tabs.setCurrentIndex(k))
-            a.setShortcut(QKeySequence(f"Ctrl+{i + 1}"))
+            a.setShortcut(QKeySequence("Ctrl+0" if key == "home" else f"Ctrl+{i + 1}"))
         win = mb.addMenu("Окно")
         win.addAction("Свернуть", self.showMinimized).setShortcut(QKeySequence("Ctrl+M"))
         win.addAction("Увеличить", lambda: self.showNormal() if self.isMaximized() else self.showMaximized())
@@ -371,7 +448,10 @@ class MainWindow(QMainWindow):
     def _screen_changed(self, i):
         self.clear_toasts()          # уведомления прошлого экрана здесь уже не к месту
         key = SCREENS[i][0]
+        if key in NAV_MORE and not self.more_tools.isChecked():
+            self.show_more_tools(True, remember=False)
         self.nav[key].setChecked(True)
+        self.refresh_workspaces()
         self.save_action.setEnabled(hasattr(self.current(), "btn_save"))
         self._sync_history_buttons()
         self.refresh_steps()
@@ -380,6 +460,7 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(300, self, lambda: self.offer_tour(key))
 
     def refresh_steps(self):
+        self.refresh_workspaces()
         w = self.current()
         if hasattr(w, "step_index") and w.header.steps.items:
             w.header.steps.set_done(w.step_index())
@@ -387,7 +468,7 @@ class MainWindow(QMainWindow):
     # ---------- подсказки ----------
     def offer_tour(self, key: str):
         """При первом открытии экрана предлагаем пошаговую подсказку (один раз)."""
-        if key == "help" or self.tour is not None or not self.isVisible():
+        if key in ("help", "home") or self.tour is not None or not self.isVisible():
             return
         s = settings()
         if s.value(f"tour/{key}", False, type=bool):
@@ -404,8 +485,8 @@ class MainWindow(QMainWindow):
         w = self.current()
         opened = {c: c.is_expanded() for c in w.findChildren(Collapsible)}
         steps = [st for st in w.tour_steps() if st.target is None or st.target.window() is self]
-        if w in (self.pages, self.text):
-            steps = [st for st in steps if st.target is None or st.target.isVisibleTo(w)]
+        # Подсказка — только по тому, что сейчас есть на экране (или в свёрнутом «Дополнительно»).
+        steps = [st for st in steps if st.target is None or reachable(st.target, w)]
         self.tour = TourOverlay(self.centralWidget(), steps, SCREENS[self.tabs.currentIndex()][0])
         def done():
             self.tour = None
@@ -533,7 +614,11 @@ class MainWindow(QMainWindow):
                 b.setIcon(style.icon(n, "#ffffff" if b.property("kind") == "primary" else None,
                                      on_color=b.property("icon_on")))
         self._logo.setPixmap(self._logo_pixmap())
-        for w in self.all_tabs() + [self.helppage]:
+        self.home.retheme()
+        self.show_more_tools(self.more_tools.isChecked(), remember=False)
+        for ws in self.workspaces.values():
+            ws.hint.retheme()
+        for w in self.all_tabs() + [self.helppage, self.home]:
             w.header.retheme()
             if hasattr(w, "refresh_marks"):
                 w.refresh_marks()

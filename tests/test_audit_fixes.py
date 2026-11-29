@@ -80,8 +80,11 @@ def test_merge_list_rejects_bad_files(win, tmp_path):
 
 
 def test_toasts_do_not_cover_save_button(win, tmp_path):
+    # «Обработать все» появляется, когда в пакете есть пара (до этого на экране только «Добавить…»)
+    win.batch.add_pair(_pdf(str(tmp_path / "акты.pdf")), _pdf(str(tmp_path / "расписки.pdf")))
     win.show_screen(win.batch)
     app.processEvents()
+    assert win.batch.btn_run.isVisible()
     for i in range(5):
         win.toast(f"Уведомление {i}", "info")
     app.processEvents()

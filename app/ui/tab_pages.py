@@ -14,7 +14,7 @@ from ..core.pdfutil import Cancelled, safe_output_path
 from .infra import UndoMixin, last_dir, remember_dir
 from .preview import open_preview
 from .thumbs import ThumbLoader, page_pixmap, placeholder_icon, visible_rows
-from .chrome import DropZone, FileStartPanel, ScreenHeader
+from .chrome import Collapsible, DropZone, FileStartPanel, ScreenHeader
 from .widgets import try_open_pdf, open_folder, ask_open_pdf, ask_save, big_button, error, info, progress_window
 
 
@@ -143,7 +143,7 @@ class PagesTab(QWidget, UndoMixin):
         ops.addWidget(self.btn_save)
         v2.addLayout(ops)
         sp = QHBoxLayout()
-        sp.addWidget(QLabel("Разделить исходник:"))
+        sp.addWidget(QLabel("Части:"))
         self.ed_ranges = QLineEdit()
         self.ed_ranges.setPlaceholderText("например 1-3, 4-6, 7")
         sp.addWidget(self.ed_ranges)
@@ -153,7 +153,10 @@ class PagesTab(QWidget, UndoMixin):
         self.btn_split_every = big_button("Каждая отдельно…", self.split_every, icon_name="scissors",
                                           tip="Сохранить каждую страницу исходного PDF отдельно")
         sp.addWidget(self.btn_split_every)
-        v2.addLayout(sp)
+        # Разделение нужно редко — свёрнуто, чтобы после открытия файла было меньше кнопок.
+        self.split_box = Collapsible("Разделить файл на части")
+        self.split_box.add(sp)
+        v2.addWidget(self.split_box)
         self.card_pages = g2
         workspace.addWidget(g2)
         self.modes.currentChanged.connect(self.update_workspace)
@@ -256,7 +259,8 @@ class PagesTab(QWidget, UndoMixin):
                  "Порядок и повороты берутся из редактора."),
             Step(self.btn_rot, "Повернуть и удалить", "Кнопки работают с выделенными страницами."),
             Step(self.ed_ranges, "Разделить файл", "Впишите части, например «1-3, 4-6», и нажмите «По диапазонам». "
-                 "Или «Каждая отдельно» — каждая страница станет отдельным файлом."),
+                 "Или «Каждая отдельно» — каждая страница станет отдельным файлом.",
+                 prepare=lambda: self.split_box.set_expanded(True)),
             Step(self.btn_save, "Сохраните", "Новый PDF со всеми изменениями. Исходный файл не меняется. "
                  "Ctrl + Z отменяет последнее действие."),
         ]
