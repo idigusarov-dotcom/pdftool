@@ -73,11 +73,11 @@ def test_auto_match_and_save(win, fake, tmp_path, name):
     n_ok = sum(m is not None for m in exp)
     assert f"Сопоставлено: {n_ok} из {len(exp)}" in msg
     shot(win, f"sign_{name}")
-    out = str(tmp_path / f"{name}_с_подписями.pdf")
+    out = str(tmp_path / f"{name}_с_переносом.pdf")
     n = len(win.toasts_seen)
     s.save(out)
     done = [t for _, t in win.toasts_seen[n:] if "Готово" in t]
-    assert done and f"Подписей поставлено: {n_ok}" in done[0], win.toasts_seen[n:]
+    assert done and f"Областей перенесено: {n_ok}" in done[0], win.toasts_seen[n:]
     check_output(out, meta, exp, "blue" if meta["scenario"].ink == "blue" else "dark")
 
 
@@ -214,11 +214,11 @@ def test_preview_renders_requested_receipt(win, fake, monkeypatch):
     assert dlg.isVisible() and dlg.isModal()
     assert wait_until(app, lambda: s._reviewed, timeout=5)
     assert visited == [0]
-    source, = [label for label in dlg.findChildren(QLabel) if "акта" in label.text()]
-    assert "страницы 3" in source.text()
+    source, = [label for label in dlg.findChildren(QLabel) if "источник" in label.text().lower() or "переноса" in label.text()]
+    assert "стр. 3" in source.text()
     page = dlg.findChild(QSpinBox)
     page.setValue(3)
-    assert source.text() == "Без подписи"
+    assert source.text() == "Без переноса"
     following, = [button for button in dlg.findChildren(QPushButton) if button.text() == "Далее"]
     QTest.mouseClick(following, Qt.LeftButton)
     QTest.mouseClick(following, Qt.LeftButton)

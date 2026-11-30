@@ -133,7 +133,7 @@ def fit_rect(src_w: float, src_h: float, target: pymupdf.Rect) -> pymupdf.Rect:
 def _act_index(job: TransferJob, i: int, n_acts: int) -> Optional[int]:
     a = job.mapping[i] if i < len(job.mapping) else None
     if a is not None and not (0 <= a < n_acts):
-        raise PdfError(f"Расписка стр. {i + 1}: в файле актов нет страницы {a + 1} (в нём {n_acts} стр.). "
+        raise PdfError(f"Страница назначения {i + 1}: в источнике нет страницы {a + 1} (в нём {n_acts} стр.). "
                        "Проверьте пары страниц.")
     return a
 

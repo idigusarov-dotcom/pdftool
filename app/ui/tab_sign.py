@@ -1,4 +1,4 @@
-"""Вкладка «Перенос подписей»."""
+"""Экран «Перенос областей»: область со страниц PDF-источника ставится на страницы PDF назначения."""
 from __future__ import annotations
 
 import os
@@ -24,9 +24,9 @@ from .templbar import NONE, TemplateBar
 from .thumbs import ThumbLoader, page_pixmap, placeholder_icon, visible_rows
 from .widgets import (try_open_pdf, open_folder, PageView, ask_open_pdf, ask_save, big_button, error, info, np_to_pixmap, zoom_bar, card, progress_window)
 
-HELP = ("1) Откройте АКТЫ и РАСПИСКИ.  2) Сопоставьте: вручную в таблице или кнопкой «Распознать номера» "
-        "(сначала задайте зелёную «зону номера» на акте и на расписке).  3) Красная рамка — откуда берём подпись, "
-        "синяя — куда ставим. 4) «Предпросмотр» → «Сохранить».  Ctrl+Z — отменить.")
+HELP = ("1) Откройте PDF-источник и PDF назначения.  2) Сопоставьте страницы: вручную в таблице или кнопкой "
+        "«Распознать номера» (сначала задайте зелёную «зону номера» на обоих файлах).  3) Красная рамка — откуда "
+        "берётся область, синяя — куда она ставится. 4) «Предпросмотр» → «Сохранить».  Ctrl+Z — отменить.")
 
 C_REC, C_RNUM, C_ACT, C_ANUM, C_CONF = range(5)
 DEFAULT_ZONE_ACT = NRect(0.20, 0.33, 0.40, 0.37)
@@ -53,16 +53,17 @@ class SignTab(QWidget, UndoMixin):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 18, 24, 16)
         lay.setSpacing(12)
-        self.header = ScreenHeader("Перенос подписей",
-                                   "Подписи жильцов из актов переносятся в расписки. Исходные файлы не меняются.",
-                                   ["Откройте акты и расписки", "Проверьте пары и рамки", "Сохраните новый PDF"])
+        self.header = ScreenHeader("Перенос областей",
+                                   "Одна и та же область переносится со страниц одного PDF на соответствующие "
+                                   "страницы другого. Исходные файлы не меняются.",
+                                   ["Откройте оба PDF", "Проверьте пары и рамки", "Сохраните новый PDF"])
         lay.addWidget(self.header)
         top = QHBoxLayout()
         top.setSpacing(12)
-        self.dz_acts = DropZone("Акты", "Перетащите сюда PDF с актами (откуда берём подписи) или нажмите")
+        self.dz_acts = DropZone("Источник", "PDF, из которого берётся область. Перетащите сюда или нажмите")
         self.dz_acts.clicked.connect(self.open_acts)
         self.dz_acts.files.connect(lambda ps: self.open_acts(ps[0]))
-        self.dz_rec = DropZone("Расписки", "Перетащите сюда PDF с расписками (куда ставим подписи) или нажмите")
+        self.dz_rec = DropZone("Назначение", "PDF, на страницы которого ставится область. Перетащите сюда или нажмите")
         self.dz_rec.clicked.connect(self.open_receipts)
         self.dz_rec.files.connect(lambda ps: self.open_receipts(ps[0]))
         top.addWidget(self.dz_acts, 1)
@@ -78,7 +79,7 @@ class SignTab(QWidget, UndoMixin):
 
         split = QSplitter(Qt.Horizontal)
         self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["Расписка", "Кв.", "Подпись из акта", "Кв. в акте", "Увер."])
+        self.table.setHorizontalHeaderLabels(["Назначение", "№", "Область из источника", "№ в источнике", "Увер."])
         self.table.setIconSize(QSize(48, 64))
         self.table.verticalHeader().setDefaultSectionSize(70)
         for c, w in ((C_REC, 110), (C_RNUM, 55), (C_ACT, 190), (C_ANUM, 70), (C_CONF, 55)):
@@ -87,25 +88,25 @@ class SignTab(QWidget, UndoMixin):
         self.table.verticalScrollBar().valueChanged.connect(self.request_thumbs)
         split.addWidget(self.table)
 
-        g1, v1 = card("Акт", "Откуда взять подпись — красная рамка")
+        g1, v1 = card("Источник", "Откуда взять область — красная рамка")
         self.view_act = PageView(color="#e53935")
         self.view_act.rectChanged.connect(self.act_rect_changed)
         v1.addWidget(self.view_act, 1)
         v1.addLayout(zoom_bar(self.view_act))
-        self.chk_src_own = QCheckBox("Рамка только для этой страницы акта")
+        self.chk_src_own = QCheckBox("Рамка только для этой страницы источника")
         v1.addWidget(self.chk_src_own)
-        self.chk_src_own.setToolTip("Отметьте, если у этого акта подпись в другом месте: рамка изменится только здесь")
+        self.chk_src_own.setToolTip("Отметьте, если на этой странице источника нужная область в другом месте: рамка изменится только здесь")
         self.card_act = g1
         split.addWidget(g1)
 
-        g2, v2 = card("Расписка", "Куда поставить подпись — синяя рамка")
+        g2, v2 = card("Назначение", "Куда поставить область — синяя рамка")
         self.view_rec = PageView(color="#1565c0")
         self.view_rec.rectChanged.connect(self.rec_rect_changed)
         v2.addWidget(self.view_rec, 1)
         v2.addLayout(zoom_bar(self.view_rec))
-        self.chk_dst_own = QCheckBox("Рамка только для этой расписки")
+        self.chk_dst_own = QCheckBox("Рамка только для этой страницы назначения")
         v2.addWidget(self.chk_dst_own)
-        self.chk_dst_own.setToolTip("Отметьте, чтобы рамка изменилась только для этой расписки")
+        self.chk_dst_own.setToolTip("Отметьте, чтобы рамка изменилась только для этой страницы назначения")
         self.card_rec = g2
         split.addWidget(g2)
         self.split = split
@@ -113,14 +114,14 @@ class SignTab(QWidget, UndoMixin):
         lay.addWidget(split, 1)
 
         # ---- Дополнительно: шаблоны, режим рисования, чернила ----
-        self.advanced = Collapsible("Дополнительно: шаблоны бланков, зоны номера, цвет чернил")
+        self.advanced = Collapsible("Дополнительно: шаблоны страниц, зоны номера, цвет чернил")
         self.advanced.add(self.tbar)
         draw = QHBoxLayout()
         draw.addWidget(QLabel("Рисовать мышью:"))
-        self.r_sig = QRadioButton("рамку подписи")
-        self.r_sig.setToolTip("Мышью на странице рисуется красная/синяя рамка подписи")
-        self.r_zone = QRadioButton("зелёную зону номера квартиры")
-        self.r_zone.setToolTip("Мышью рисуется зелёная зона, где написан номер квартиры (для распознавания)")
+        self.r_sig = QRadioButton("рамку области")
+        self.r_sig.setToolTip("Мышью на странице рисуется красная или синяя рамка области")
+        self.r_zone = QRadioButton("зелёную зону номера")
+        self.r_zone.setToolTip("Мышью рисуется зелёная зона, где на странице стоит номер (для распознавания)")
         self.r_sig.setChecked(True)
         grp = QButtonGroup(self)
         for b_ in (self.r_sig, self.r_zone):
@@ -132,9 +133,9 @@ class SignTab(QWidget, UndoMixin):
         draw = QHBoxLayout()
         draw.addWidget(QLabel("Цвет чернил:"))
         self.cb_mode = QComboBox()
-        self.cb_mode.setToolTip("Синяя — синие, голубые, фиолетовые и гелевые.\n"
-                                "Чёрная — чёрная ручка и карандаш, убирает линии бланка.\n"
-                                "Любая — все цвета, включая красную и зелёную (линии бланка тоже убираются).")
+        self.cb_mode.setToolTip("Синяя — синие, голубые, фиолетовые и гелевые чернила.\n"
+                                "Чёрная — чёрные чернила и карандаш; линии и печатный текст страницы убираются.\n"
+                                "Любая — все цвета, включая красный и зелёный (линии страницы тоже убираются).")
         for k, v in INK_MODES.items():
             self.cb_mode.addItem(v, k)
         self.cb_mode.setCurrentIndex(max(0, self.cb_mode.findData(s.value("sign/ink_mode", "blue"))))
@@ -165,13 +166,13 @@ class SignTab(QWidget, UndoMixin):
         lay.addWidget(self.advanced)
 
         bottom = QHBoxLayout()
-        bottom.addWidget(QLabel("Так будет выглядеть подпись:"))
+        bottom.addWidget(QLabel("Так будет выглядеть область:"))
         self.lbl_ink = QLabel()
         self.lbl_ink.setObjectName("InkPreview")
         self.lbl_ink.setMinimumSize(160, 56)
         self.lbl_ink.setMaximumSize(300, 56)
         self.lbl_ink.setAlignment(Qt.AlignCenter)
-        self.lbl_ink.setToolTip("Вырезанная подпись из выбранного акта — проверьте, что она целая и без лишнего")
+        self.lbl_ink.setToolTip("Область, вырезанная из выбранной страницы источника, — проверьте, что она целая и без лишнего")
         bottom.addWidget(self.lbl_ink, 1)
         bottom.addStretch()
         self.btn_preview = big_button("👁 Предпросмотр", self.preview)
@@ -210,7 +211,7 @@ class SignTab(QWidget, UndoMixin):
 
     # ---------- загрузка ----------
     def open_acts(self, path: str = "") -> bool:
-        path = path or ask_open_pdf(self, "Файл с актами")
+        path = path or ask_open_pdf(self, "PDF-источник")
         if path:
             doc = try_open_pdf(self, path)
             if doc is None:
@@ -224,7 +225,7 @@ class SignTab(QWidget, UndoMixin):
         return False
 
     def open_receipts(self, path: str = "") -> bool:
-        path = path or ask_open_pdf(self, "Файл с расписками")
+        path = path or ask_open_pdf(self, "PDF назначения")
         if path:
             doc = try_open_pdf(self, path)
             if doc is None:
@@ -242,7 +243,7 @@ class SignTab(QWidget, UndoMixin):
             return
         from ..core.pdfutil import same_file
         if same_file(self.acts_path, self.rec_path):
-            error(self, "Акты и расписки — один и тот же файл. Проверьте, что открыли нужные файлы.")
+            error(self, "Источник и назначение — один и тот же файл. Проверьте, что открыли нужные файлы.")
         self._reviewed = self._saved = False
         self._loading = True
         s = settings()
@@ -264,9 +265,9 @@ class SignTab(QWidget, UndoMixin):
                 x.setFlags(x.flags() & ~Qt.ItemIsEditable)
                 self.table.setItem(i, c, x)
             cb = QComboBox()
-            cb.addItem("— не ставить (пусто) —", None)
+            cb.addItem("— не переносить —", None)
             for a in range(len(self.acts)):
-                cb.addItem(f"Акт, стр. {a + 1}", a)
+                cb.addItem(f"Источник, стр. {a + 1}", a)
             m = self.job.mapping[i]
             cb.setCurrentIndex(0 if m is None else m + 1)
             cb.currentIndexChanged.connect(lambda _=0, row=i, c=cb: self.map_changed(row, c))
@@ -316,8 +317,8 @@ class SignTab(QWidget, UndoMixin):
             self.table.item(r, C_ANUM).setText(an)
             ta = self.page_tpl["act"].get(m) if m is not None else None
             tr = self.page_tpl["rec"].get(r)
-            self.table.item(r, C_ANUM).setToolTip(f"Бланк акта: {ta or 'не узнан'}")
-            self.table.item(r, C_RNUM).setToolTip(f"Бланк расписки: {tr or 'не узнан'}")
+            self.table.item(r, C_ANUM).setToolTip(f"Шаблон источника: {ta or 'не узнан'}")
+            self.table.item(r, C_RNUM).setToolTip(f"Шаблон назначения: {tr or 'не узнан'}")
             c = self.conf[r]
             self.table.item(r, C_CONF).setText("" if c is None else f"{int(round(c * 100))}%")
             color = style.mark("white")
@@ -331,12 +332,12 @@ class SignTab(QWidget, UndoMixin):
     # ---------- распознавание ----------
     def recognize(self):
         if not self.job:
-            return error(self, "Сначала откройте акты и расписки.")
+            return error(self, "Сначала откройте оба PDF: источник и назначение.")
         mode = "blue" if self.job.ink_mode == "blue" else "any"
         za, zr = [self.zone_act], [self.zone_rec]
         ap, rp = self.acts_path, self.rec_path
         temps = self.tbar.auto_templates()
-        dlg = QProgressDialog("Распознаю номера квартир…", "Отмена", 0, 100, self)
+        dlg = QProgressDialog("Распознаю номера…", "Отмена", 0, 100, self)
         dlg.setWindowModality(Qt.WindowModal)
         dlg.setMinimumDuration(0)
         n_a, n_r = len(self.acts), len(self.rec)
@@ -376,11 +377,11 @@ class SignTab(QWidget, UndoMixin):
             msg = f"Готово. Сопоставлено: {sum(m is not None for m in mapping)} из {len(mapping)}.\n" \
                   f"Строк для проверки (жёлтые): {low}."
             if none:
-                msg += f"\nБез пары (серые): {none} — акт не найден, выберите вручную или оставьте «не ставить»."
+                msg += f"\nБез пары (серые): {none} — страница источника не найдена, выберите вручную или оставьте «не переносить»."
             if dups:
-                msg += "\nВ актах повторяются номера: " + "; ".join(
+                msg += "\nВ источнике повторяются номера: " + "; ".join(
                     f"{t} (стр. {', '.join(str(i + 1) for i in idx)})" for t, idx in dups.items()) + \
-                    " — проверьте, какой акт нужен."
+                    " — проверьте, какая страница нужна."
             info(self, msg + "\nРаспознавание рукописных цифр неточное — проверьте каждую строку по миниатюрам.")
 
         def fail(msg):
@@ -399,7 +400,7 @@ class SignTab(QWidget, UndoMixin):
         return 2 if (self._reviewed or self.undo_stack.count()) else 1
 
     def accept_files(self, paths: list[str]):
-        """Файлы, брошенные на экран: первый — акты (если ещё нет), затем расписки."""
+        """Файлы, брошенные на экран: первый — источник (если ещё нет), затем назначение."""
         for p in paths[:2]:
             if self.acts is None or (len(paths) == 2 and p == paths[0]):
                 self.open_acts(p)
@@ -410,38 +411,25 @@ class SignTab(QWidget, UndoMixin):
         from .tour import Step
         adv = lambda: self.advanced.set_expanded(True)   # noqa: E731
         return [
-            Step(None, "Перенос подписей за 3 шага",
-                 "Программа берёт подпись жильца из <b>акта</b> и ставит её в <b>расписку</b> той же квартиры. "
-                 "Исходные файлы не меняются — сохраняется новый PDF.<br><br>Нажимайте «Далее»."),
-            Step(self.header.steps, "Шаги вверху", "Здесь видно, что уже сделано (зелёная галочка) "
-                 "и что делать дальше (выделенный шаг)."),
-            Step(self.dz_acts, "1. Откройте акты", "Нажмите сюда и выберите PDF с <b>актами</b> — "
-                 "там стоят подписи жильцов. Можно просто перетащить файл мышью из папки."),
-            Step(self.dz_rec, "…и расписки", "Сюда — PDF с <b>расписками</b>, в которые нужно поставить подписи."),
-            Step(self.table, "2. Проверьте пары", "Каждая строка — одна расписка. В столбце «Подпись из акта» "
-                 "выберите, из какой страницы акта брать подпись. «не ставить» — расписка останется пустой.<br>"
-                 "Щёлкните строку — справа появятся обе страницы."),
-            Step(self.btn_recognize, "Автоподбор (по желанию)", "Программа попробует прочитать номера квартир и "
-                 "сама подобрать пары. Рукописные цифры читаются неточно — <b>жёлтые строки проверьте обязательно</b>, "
-                 "остальные тоже просмотрите."),
-            Step(self.card_act, "Красная рамка — откуда брать",
-                 "На странице акта красная рамка показывает, где подпись. Потяните рамку мышью, чтобы сдвинуть, "
-                 "или за синий квадратик в углу — чтобы изменить размер. Можно нарисовать новую рамку мышью."),
-            Step(self.card_rec, "Синяя рамка — куда ставить", "На расписке синяя рамка — место, куда встанет "
-                 "подпись. Двигается так же. Масштаб — кнопками внизу или Ctrl + колесо мыши."),
-            Step(self.lbl_ink, "Проверьте подпись", "Здесь видно, как вырезалась подпись. Если она обрезана — "
-                 "увеличьте красную рамку. Если много лишнего — уменьшите."),
-            Step(self.advanced, "Дополнительно", "Шаблоны бланков (запомнить рамки для таких же бумаг), "
-                 "зоны номера квартиры и цвет чернил. Нужны не всегда.", adv),
-            Step(self.tbar, "Шаблоны бланков", "Настроили рамки — нажмите «Сохранить» и дайте имя, например "
-                 "«Акт ЦО». В следующий раз выберите шаблон в списке, и всё встанет само. "
-                 "«Экспорт» — файл шаблона для другого компьютера.", adv),
-            Step(self.cb_mode, "Цвет чернил", "Синяя — синие, голубые, фиолетовые. Чёрная — чёрная ручка и карандаш. "
-                 "Любая — все цвета, в том числе красная и зелёная. Галочка «Сохранить настоящий цвет» "
-                 "оставляет цвет ручки; ползунок правее берёт более бледные штрихи.", adv),
-            Step(self.btn_preview, "Предпросмотр", "Покажет все расписки с подписями, ничего не сохраняя."),
-            Step(self.btn_save, "3. Сохраните", "Создаёт новый PDF с подписями. Программа предложит имя рядом с "
-                 "исходным файлом. Ошиблись — Ctrl + Z отменяет последнее действие."),
+            Step(None, "Перенос областей",
+                 "Программа берёт одну и ту же область со страниц одного PDF (<b>источник</b>) и ставит её на "
+                 "соответствующие страницы другого (<b>назначение</b>). Исходные файлы не меняются."),
+            Step(self.dz_acts, "1. Источник", "Откройте PDF, из которого берётся область. Файл можно просто "
+                 "перетащить сюда мышью."),
+            Step(self.dz_rec, "…и назначение", "Откройте PDF, на страницы которого нужно поставить область."),
+            Step(self.table, "2. Пары страниц", "Каждая строка — страница назначения. В столбце «Область из "
+                 "источника» выберите страницу источника или «не переносить». Щёлкните строку — справа "
+                 "появятся обе страницы."),
+            Step(self.btn_recognize, "Подобрать пары автоматически", "Программа прочитает номера в зелёных зонах "
+                 "и подберёт пары сама. <b>Жёлтые строки</b> проверьте обязательно."),
+            Step(self.card_act, "Красная рамка — откуда", "Перетащите рамку мышью, размер меняется за квадратик в "
+                 "углу. Внизу экрана видно, что вырезалось: если обрезано — увеличьте рамку."),
+            Step(self.card_rec, "Синяя рамка — куда", "Место на странице назначения. Двигается так же. "
+                 "Масштаб — кнопками под страницей или Ctrl + колесо мыши."),
+            Step(self.advanced, "Дополнительно", "Шаблоны страниц (запомнить рамки), зоны номера и цвет чернил. "
+                 "Нужны не всегда.", adv),
+            Step(self.btn_save, "3. Сохраните", "Создаётся новый PDF. «Предпросмотр» рядом покажет результат без "
+                 "сохранения. Ctrl + Z отменяет последнее действие."),
         ]
 
     # ---------- шаблоны ----------
@@ -535,7 +523,7 @@ class SignTab(QWidget, UndoMixin):
         self.view_rec.set_nrect(self.zone_rec, key="zone")
         self.view_act.clear_boxes()
         if a is None:
-            self.view_act.show_message("Подпись не ставится")
+            self.view_act.show_message("Область не переносится")
         else:
             self.view_act.set_page(page_pixmap(self.acts, a, 90))
             self.chk_src_own.setChecked(a in self.job.src_overrides)
@@ -559,7 +547,7 @@ class SignTab(QWidget, UndoMixin):
             self.job.src_rect = nr
             save_rect("sign/src", nr)
         self._ink_timer.start()
-        self.commit("рамка в акте")
+        self.commit("рамка в источнике")
 
     def rec_rect_changed(self, key="main"):
         r, _ = self.current()
@@ -575,7 +563,7 @@ class SignTab(QWidget, UndoMixin):
         else:
             self.job.dst_rect = nr
             save_rect("sign/dst", nr)
-        self.commit("рамка в расписке")
+        self.commit("рамка в назначении")
 
     def ink_changed(self, *_):
         if self._loading or not self.job:
@@ -617,35 +605,35 @@ class SignTab(QWidget, UndoMixin):
     def preview(self):
         job = self.job
         if not job:
-            return error(self, "Сначала откройте акты и расписки.")
+            return error(self, "Сначала откройте оба PDF: источник и назначение.")
         def render(index):
             pixmap = np_to_pixmap(sig.preview_page(job, index, dpi=110))
             act = job.mapping[index]
             if job is self.job:
                 self._reviewed = True
-            return pixmap, "Без подписи" if act is None else f"Подпись из акта со страницы {act + 1}"
+            return pixmap, "Без переноса" if act is None else f"Область из источника, стр. {act + 1}"
 
-        open_preview(self, "Предпросмотр расписок", "ReceiptPreview", "Расписка", len(self.rec), render)
+        open_preview(self, "Предпросмотр результата", "ReceiptPreview", "Страница", len(self.rec), render)
 
     def save(self, out: str = ""):
         if not self.job:
-            return error(self, "Сначала откройте акты и расписки.")
-        out = out or ask_save(self, safe_output_path(self.rec_path, "с_подписями"))
+            return error(self, "Сначала откройте оба PDF: источник и назначение.")
+        out = out or ask_save(self, safe_output_path(self.rec_path, "с_переносом"))
         if not out:
             return
         try:
-            with progress_window(self, "Переношу подписи в расписки…") as prog:
+            with progress_window(self, "Переношу области…") as prog:
                 rep = prog.run(sig.apply_transfer, self.job, out)
         except Cancelled:
             return info(self, "Отменено — новый файл не создан.")
         except Exception as e:  # noqa: BLE001
-            log.exception("Сохранение подписей")
+            log.exception("Сохранение переноса областей")
             return error(self, str(e))
         self.mark_saved()
         self._saved = True
-        msg = (f"Готово! Сохранён файл {os.path.basename(out)}.\nПодписей поставлено: {len(rep['placed'])}, "
-               f"пустых расписок: {len(rep['blank'])}.")
+        msg = (f"Готово! Сохранён файл {os.path.basename(out)}.\nОбластей перенесено: {len(rep['placed'])}, "
+               f"страниц без переноса: {len(rep['blank'])}.")
         if rep["empty_ink"]:
-            msg += "\nВнимание: не нашлось подписи в рамке для расписок: " + \
+            msg += "\nВнимание: в красной рамке ничего не нашлось для страниц: " + \
                    ", ".join(str(i + 1) for i in rep["empty_ink"]) + ". Проверьте красную рамку."
         info(self, msg, action=("Открыть папку", lambda: open_folder(out)))

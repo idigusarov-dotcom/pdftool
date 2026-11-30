@@ -85,25 +85,25 @@ def run(out_dir: str) -> int:
     check("модель цифр", digits)
 
     font = style.asset("fonts", "Inter-Regular.ttf")
-    acts = os.path.join(work, "Акты кв 1-3.pdf")
-    rec = os.path.join(work, "Расписки кв 1-3.pdf")
+    acts = os.path.join(work, "Источник 1-3.pdf")
+    rec = os.path.join(work, "Назначение 1-3.pdf")
 
     def core():
         import pymupdf
         from PIL import Image
         from .core import fragment, imageinsert, pages, signatures, sorting, templates
         from .core.pdfutil import NRect
-        _make_pdf(acts, 3, font, "Акт кв. № {i}")
-        _make_pdf(rec, 3, font, "Расписка кв. № {i}")
+        _make_pdf(acts, 3, font, "Документ № {i}")
+        _make_pdf(rec, 3, font, "Форма № {i}")
         job = signatures.TransferJob(acts, rec, [0, None, 2], src_rect=NRect(0.15, 0.70, 0.50, 0.82),
                                      dst_rect=NRect(0.5, 0.85, 0.9, 0.95))
-        rep = signatures.apply_transfer(job, os.path.join(work, "с подписями.pdf"))
+        rep = signatures.apply_transfer(job, os.path.join(work, "с переносом.pdf"))
         assert len(rep["placed"]) == 2 and rep["blank"] == [1], rep
         assert pages.merge([acts, rec], os.path.join(work, "объединённый.pdf")) == 6
         assert len(pages.split_every_page(acts, work)) == 3
         with pymupdf.open(acts) as d:
             assert sorting.guess_all(d) == ["1", "2", "3"]
-        png = os.path.join(work, "печать.png")
+        png = os.path.join(work, "штамп.png")
         Image.new("RGB", (200, 200), (30, 60, 200)).save(png)
         img = imageinsert.load_image(png, True)
         imageinsert.insert_image(acts, img, NRect(.3, .3, .5, .5), [0, 2], os.path.join(work, "с картинкой.pdf"))
@@ -114,7 +114,7 @@ def run(out_dir: str) -> int:
         with pymupdf.open(acts) as d:
             rgba = fragment.cut(d, 0, NRect(0.15, 0.70, 0.50, 0.82), "blue", 0.5, True, dpi=100, retouch=(er,))
         assert int(rgba[..., 3].max()) == 0, "ластик не сделал фрагмент прозрачным"
-        t = templates.Template("Акт ЦО «тест»", src_rect=NRect(0.1, 0.1, 0.5, 0.2))
+        t = templates.Template("Форма А «тест»", src_rect=NRect(0.1, 0.1, 0.5, 0.2))
         templates.save(t)
         assert templates.get(t.name) is not None
         return "ok"

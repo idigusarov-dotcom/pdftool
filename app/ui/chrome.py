@@ -107,8 +107,18 @@ class StepBar(QWidget):
         return self.items[i].property("state")
 
 
+def plural_steps(n: int) -> str:
+    if n % 10 == 1 and n % 100 != 11:
+        return f"{n} шаг"
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return f"{n} шага"
+    return f"{n} шагов"
+
+
 class ScreenHeader(QWidget):
-    """Заголовок экрана: название, пояснение, шаги и кнопка «?» (тур по экрану)."""
+    """Заголовок экрана: название, пояснение, шаги и кнопка «Как пользоваться» (тур по экрану).
+    При первом посещении под пояснением появляется строка-предложение тура: она стоит в раскладке,
+    поэтому ничего на экране не закрывает."""
     help_clicked = Signal()
 
     def __init__(self, title: str, subtitle: str, steps: list[str], parent=None):
@@ -134,11 +144,50 @@ class ScreenHeader(QWidget):
         self.sub.setObjectName("ScreenSub")
         self.sub.setWordWrap(True)
         v.addWidget(self.sub)
+        self.offer = QFrame()
+        self.offer.setObjectName("TourOffer")
+        oh = QHBoxLayout(self.offer)
+        oh.setContentsMargins(12, 6, 6, 6)
+        oh.setSpacing(8)
+        self.offer_icon = QLabel()
+        self.offer_icon.setFixedSize(18, 18)
+        oh.addWidget(self.offer_icon)
+        self.offer_text = QLabel()
+        self.offer_text.setWordWrap(True)
+        oh.addWidget(self.offer_text, 1)
+        self.offer_show = QPushButton("Показать")
+        self.offer_show.setProperty("kind", "primary")
+        self.offer_show.setCursor(Qt.PointingHandCursor)
+        self.offer_show.setToolTip("Начать пошаговую подсказку по этому экрану")
+        self.offer_show.clicked.connect(self._offer_accept)
+        oh.addWidget(self.offer_show)
+        self.offer_skip = QPushButton("Не нужно")
+        self.offer_skip.setProperty("kind", "ghost")
+        self.offer_skip.setCursor(Qt.PointingHandCursor)
+        self.offer_skip.setToolTip("Скрыть. Подсказка всегда доступна по кнопке «Как пользоваться»")
+        self.offer_skip.clicked.connect(self.hide_offer)
+        oh.addWidget(self.offer_skip)
+        self.offer.hide()
+        v.addWidget(self.offer)
         self.steps = StepBar(steps)
         v.addWidget(self.steps)
+        self.retheme()
+
+    def show_offer(self, n_steps: int):
+        self.offer_text.setText(f"Впервые на этом экране? Короткая подсказка покажет, куда нажимать "
+                                f"({plural_steps(n_steps)}, можно закрыть в любой момент).")
+        self.offer.show()
+
+    def hide_offer(self):
+        self.offer.hide()
+
+    def _offer_accept(self):
+        self.hide_offer()
+        self.help_clicked.emit()
 
     def retheme(self):
         self.help.setIcon(style.icon("circle-help", style.colors()["accent"]))
+        self.offer_icon.setPixmap(style.icon("sparkles", style.colors()["accent"]).pixmap(18, 18))
 
 
 class Collapsible(QFrame):

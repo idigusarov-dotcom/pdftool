@@ -11,7 +11,7 @@ FONT = os.path.join(os.path.dirname(__file__), "..", "app", "ui", "assets", "fon
 def _pdf(path, n=2):
     with pymupdf.open() as doc:
         for i in range(n):
-            doc.new_page().insert_text((72, 100), f"Акт кв. № {i + 31} (образец)", fontfile=FONT,
+            doc.new_page().insert_text((72, 100), f"Документ № {i + 31} (образец)", fontfile=FONT,
                                        fontname="inter", fontsize=14)
         doc.save(path)
     return path

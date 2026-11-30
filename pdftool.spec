@@ -64,12 +64,12 @@ else:
             "NSHighResolutionCapable": True,
             "NSRequiresAquaSystemAppearance": False,       # тёмная тема macOS
             "NSSupportsAutomaticGraphicsSwitching": True,
-            "NSHumanReadableCopyright": "АкваТехСтрой. Шрифт Inter (SIL OFL 1.1), иконки Lucide (ISC).",
+            "NSHumanReadableCopyright": "PDF-помощник. Шрифт Inter (SIL OFL 1.1), иконки Lucide (ISC).",
             "PdfToolFullVersion": VERSION,
             "CFBundleDocumentTypes": [
                 {"CFBundleTypeName": "PDF-документ", "CFBundleTypeRole": "Editor", "LSHandlerRank": "Alternate",
                  "LSItemContentTypes": ["com.adobe.pdf"]},
-                {"CFBundleTypeName": "Картинка (печать, подпись)", "CFBundleTypeRole": "Viewer",
+                {"CFBundleTypeName": "Изображение", "CFBundleTypeRole": "Viewer",
                  "LSHandlerRank": "Alternate", "LSItemContentTypes": ["public.png", "public.jpeg"]},
             ],
         },

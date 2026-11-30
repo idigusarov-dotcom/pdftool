@@ -51,7 +51,7 @@ w.sign.set_mapping([3, 4, 7, 6, None, 0, 2])
 w.sign.table.setCurrentCell(0, 2)
 w.sign.show_row(0)
 w.sign.update_ink_preview()
-w.sign.tbar.save("Акт ЦО (Кржижановского)")
+w.sign.tbar.save("Форма А")
 for t in list(w._toasts):
     t.close_now()
 shot("1_podpisi.png")
@@ -89,7 +89,7 @@ w.pages.save(os.path.join(tmp, "pages.pdf"))
 w.pages.do_merge(os.path.join(tmp, "merged.pdf"))
 
 w.tabs.setCurrentWidget(w.batch)
-w.batch.add_pair(f"{D}/job2/fileB_3.5MB.pdf", f"{D}/job2/fileA_3.0MB.pdf", "Акт ЦО (Кржижановского)",
+w.batch.add_pair(f"{D}/job2/fileB_3.5MB.pdf", f"{D}/job2/fileA_3.0MB.pdf", "Форма А",
                  os.path.join(tmp, "пакет_1.pdf"))
 w.batch.add_pair(f"{D}/job2/fileB_3.5MB.pdf", f"{D}/job2/fileA_3.0MB.pdf", None, os.path.join(tmp, "пакет_2.pdf"))
 w.batch.items[0].mapping = [3, 4, 7, 6, None, 0, 2]
@@ -142,7 +142,7 @@ tour.close_tour()
 w.show_screen(w.helppage)
 shot("7_spravka.png")
 w.show_screen(w.sign)
-w.toast("Готово! Сохранён файл расписки_с_подписями.pdf. Подписей поставлено: 6.", "ok",
+w.toast("Готово! Сохранён файл назначение_с_переносом.pdf. Областей перенесено: 6.", "ok",
         action=("Открыть папку", lambda: None))
 shot("8_uvedomlenie.png", keep_toasts=True)
 w.toggle_theme()

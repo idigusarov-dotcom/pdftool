@@ -153,7 +153,7 @@ class RetouchDialog(QDialog):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(10)
-        hint = QLabel("Ластик убирает лишнее (точки, линии бланка). «Вернуть чернила» возвращает пропавшие "
+        hint = QLabel("Ластик убирает лишнее (точки, линии разлиновки). «Вернуть чернила» возвращает пропавшие "
                       "штрихи — из исходного скана, другим цветом рисовать нельзя.")
         hint.setObjectName("Muted")
         hint.setWordWrap(True)

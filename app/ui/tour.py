@@ -139,24 +139,32 @@ class TourOverlay(QWidget):
         if r.isNull():
             x, y = (W - bw) // 2, (H - bh) // 2
         else:
-            cands = [(r.center().x() - bw // 2, r.bottom() + m),        # снизу
-                     (r.center().x() - bw // 2, r.top() - m - bh),      # сверху
-                     (r.right() + m, r.center().y() - bh // 2),         # справа
-                     (r.left() - m - bw, r.center().y() - bh // 2)]     # слева
-            x, y = cands[0]
-            for cx, cy in cands:
-                fits = cx >= 8 and cy >= 8 and cx + bw <= W - 8 and cy + bh <= H - 8
-                if fits:
-                    x, y = cx, cy
-                    break
-            else:   # не помещается ни с одной стороны — в угол, подальше от цели
-                x = 16 if r.center().x() > W // 2 else W - bw - 16
-                y = H - bh - 16
-        x = max(8, min(x, W - bw - 8))
-        y = max(8, min(y, H - bh - 8))
+            x, y = self.best_spot(r, bw, bh, W, H)
         self.bubble.setGeometry(x, y, bw, bh)
         self.bubble.raise_()
         self.update()
+
+    @staticmethod
+    def best_spot(r: QRect, bw: int, bh: int, W: int, H: int, m: int = 14) -> tuple[int, int]:
+        """Место для пояснения рядом с целью, но не поверх неё: сначала со сторон, потом по углам окна.
+        Если цель занимает почти всё окно, выбираем место, где пояснение закрывает её меньше всего."""
+        cands = [(r.center().x() - bw // 2, r.bottom() + m),        # снизу
+                 (r.center().x() - bw // 2, r.top() - m - bh),      # сверху
+                 (r.right() + m, r.center().y() - bh // 2),         # справа
+                 (r.left() - m - bw, r.center().y() - bh // 2),     # слева
+                 (W - bw - 16, H - bh - 16), (16, H - bh - 16),     # углы
+                 (W - bw - 16, 16), (16, 16)]
+        best, best_area = None, None
+        for cx, cy in cands:
+            cx = max(8, min(cx, W - bw - 8))
+            cy = max(8, min(cy, H - bh - 8))
+            hit = QRect(cx, cy, bw, bh).intersected(r)
+            area = 0 if hit.isEmpty() else hit.width() * hit.height()
+            if area == 0:
+                return cx, cy
+            if best_area is None or area < best_area:
+                best, best_area = (cx, cy), area
+        return best
 
     def eventFilter(self, obj, e):
         if obj is self.host and e.type() in (QEvent.Resize, QEvent.Move):

@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (QAbstractButton, QApplication, QButtonGroup, QDia
                                QGroupBox, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox, QPushButton,
                                QRadioButton, QScrollArea, QStackedWidget, QToolButton, QVBoxLayout, QWidget)
 
-from . import APP_NAME, __version__
+from . import APP_NAME, DISPLAY_NAME, __version__
 from .core.logsetup import data_dir, log, log_dir, log_file, setup_logging
 from .ui import style
 from .ui.chrome import Collapsible, DropZone, Toast, Workspace, pdf_paths, reachable
@@ -38,11 +38,11 @@ THEMES = [("system", "Как в системе"), ("light", "Светлая"), (
 SCREENS = [("pages", "Страницы", "files", "Открыть PDF, изменить порядок страниц или объединить файлы"),
            ("text", "Текст", "pencil", "Изменить текст, исправить скан или заполнить форму"),
            ("image", "Картинка", "image", "Вставить изображение в PDF"),
-           ("fragment", "Вырезать и перенести", "scissors", "Скопировать подпись, печать или схему с одной страницы на другую"),
+           ("fragment", "Вырезать и перенести", "scissors", "Скопировать участок страницы (штамп, схему, надпись) в другой PDF"),
            ("compress", "Сжатие", "file-down", "Уменьшить размер PDF"),
            ("sort", "Сортировка", "list-ordered", "Упорядочить страницы по номерам или меткам"),
-           ("batch", "Много файлов", "layers", "Перенести подписи для нескольких пар или сжать сразу много PDF"),
-           ("sign", "Подписи", "pen-tool", "Перенос подписей из актов в расписки"),
+           ("batch", "Много файлов", "layers", "Перенос областей для нескольких пар PDF или сжатие пачки файлов"),
+           ("sign", "Перенос областей", "copy", "Перенести одну и ту же область со страниц одного PDF на страницы другого"),
            ("help", "Справка", "book-open-check", "Как пользоваться программой"),
            # «Главная» — последней, чтобы Ctrl+1…9 в меню Mac вели на те же экраны, что и раньше
            ("home", "Главная", "house", "Что нужно сделать: частые задачи и все инструменты")]
@@ -80,7 +80,7 @@ class ScreenStack(QStackedWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(f"{APP_NAME} — версия {__version__}")
+        self.setWindowTitle(f"{DISPLAY_NAME} — версия {__version__}")
         self.setAcceptDrops(True)
         self._toasts: list = []
         self.tour = None
@@ -209,7 +209,7 @@ class MainWindow(QMainWindow):
         names.setSpacing(0)
         t = QLabel("PDF-помощник")
         t.setObjectName("AppTitle")
-        ver = QLabel(f"АкваТехСтрой · версия {__version__}")
+        ver = QLabel(f"версия {__version__}")
         ver.setObjectName("AppVersion")
         ver.setWordWrap(True)
         names.addWidget(t)
@@ -295,19 +295,19 @@ class MainWindow(QMainWindow):
         self.workspaces = {
             self.sign: Workspace(self.sign, lambda: self.sign.acts is not None or self.sign.rec is not None,
                                  "Начните с двух файлов",
-                                 "Откройте PDF с актами и PDF с расписками — в плашках выше или перетащив оба файла "
-                                 "в окно. Потом программа найдёт номера квартир и покажет пары.", "pen-tool"),
+                                 "Откройте PDF-источник и PDF назначения — в плашках выше или перетащив оба файла "
+                                 "в окно. Затем программа покажет пары страниц.", "copy"),
             self.sort: Workspace(self.sort, lambda: self.sort.doc is not None, "Откройте PDF со страницами",
                                  "После этого появятся список страниц, распознавание номеров и сохранение по порядку.",
                                  "list-ordered"),
             self.fragment: Workspace(self.fragment, lambda: self.fragment.src is not None or self.fragment.dst is not None,
-                                     "Откройте два PDF", "Первый — откуда вырезать (подпись, печать, схему), "
-                                     "второй — куда вставить.", "scissors"),
+                                     "Откройте два PDF", "Первый — откуда вырезать участок, "
+                                     "второй — куда вставить. Можно один и тот же файл.", "scissors"),
             self.batch: Workspace(self.batch, lambda: bool(self.batch.items), "Добавьте пары файлов",
-                                  "Акты и расписки для каждой пары. Чтобы просто уменьшить много PDF, нажмите "
+                                  "Для каждой пары — PDF-источник и PDF назначения. Чтобы просто уменьшить много PDF, нажмите "
                                   "«Сжать несколько PDF…».", "layers"),
             self.image: Workspace(self.image, lambda: self.image.doc is not None or bool(self.image.img_path),
-                                  "Откройте PDF и картинку", "Картинка — PNG или JPEG (печать, подпись, схема). "
+                                  "Откройте PDF и картинку", "Картинка — PNG или JPEG (логотип, штамп, схема). "
                                   "Затем поставьте её мышью на страницу.", "image"),
         }
 
@@ -447,6 +447,9 @@ class MainWindow(QMainWindow):
 
     def _screen_changed(self, i):
         self.clear_toasts()          # уведомления прошлого экрана здесь уже не к месту
+        for w in self.all_tabs() + [self.home]:      # предложение тура — только на текущем экране
+            if w is not self.current():
+                w.header.hide_offer()
         key = SCREENS[i][0]
         if key in NAV_MORE and not self.more_tools.isChecked():
             self.show_more_tools(True, remember=False)
@@ -467,26 +470,33 @@ class MainWindow(QMainWindow):
 
     # ---------- подсказки ----------
     def offer_tour(self, key: str):
-        """При первом открытии экрана предлагаем пошаговую подсказку (один раз)."""
-        if key in ("help", "home") or self.tour is not None or not self.isVisible():
+        """При первом открытии экрана предлагаем пошаговую подсказку (один раз) — строкой под заголовком
+        экрана, а не всплывающим окном: так предложение не закрывает кнопки ни при каком размере окна."""
+        if key == "help" or self.tour is not None or not self.isVisible():
             return
         s = settings()
         if s.value(f"tour/{key}", False, type=bool):
             return
         if SCREENS[self.tabs.currentIndex()][0] != key:
             return
+        steps = self.tour_steps_for(self.current())
+        if not steps:
+            return
         s.setValue(f"tour/{key}", True)
-        self.toast(f"Впервые на экране «{SCREENS[self.tabs.currentIndex()][1]}»? Покажу, куда и зачем нажимать.",
-                   "info", action=("Показать", self.start_tour), timeout_ms=12000)
+        self.current().header.show_offer(len(steps))
+
+    def tour_steps_for(self, w):
+        """Шаги подсказки только по тому, что сейчас есть на экране (или в свёрнутом «Дополнительно»)."""
+        steps = [st for st in w.tour_steps() if st.target is None or st.target.window() is self]
+        return [st for st in steps if st.target is None or reachable(st.target, w)]
 
     def start_tour(self):
         if self.tour is not None:
             self.tour.close_tour()
         w = self.current()
+        w.header.hide_offer()
         opened = {c: c.is_expanded() for c in w.findChildren(Collapsible)}
-        steps = [st for st in w.tour_steps() if st.target is None or st.target.window() is self]
-        # Подсказка — только по тому, что сейчас есть на экране (или в свёрнутом «Дополнительно»).
-        steps = [st for st in steps if st.target is None or reachable(st.target, w)]
+        steps = self.tour_steps_for(w)
         self.tour = TourOverlay(self.centralWidget(), steps, SCREENS[self.tabs.currentIndex()][0])
         def done():
             self.tour = None
@@ -685,7 +695,7 @@ class MainWindow(QMainWindow):
         self.batch.refresh_templates()
 
     def about(self):
-        QMessageBox.about(self, "О программе", f"{APP_NAME}\nВерсия {__version__}\n\n"
+        QMessageBox.about(self, "О программе", f"{DISPLAY_NAME}\nВерсия {__version__}\n\n"
                           f"Журнал: {log_file() or 'недоступен'}\nПапка данных: {data_dir()}\n\n"
                           "Шрифт Inter (SIL OFL 1.1), иконки Lucide (ISC).")
 
@@ -703,8 +713,8 @@ class MainWindow(QMainWindow):
             QThreadPool.globalInstance().waitForDone(60000)
             for t in self.all_tabs():
                 t.undo_stack.setClean()
-        names = {self.sign: "Подписи", self.batch: "Пакет", self.sort: "Сортировка", self.image: "Картинка",
-                 self.pages: "Страницы", self.text: "Текст", self.fragment: "Фрагменты", self.compress: "Сжатие"}
+        names = {self.sign: "Перенос областей", self.batch: "Много файлов", self.sort: "Сортировка", self.image: "Картинка",
+                 self.pages: "Страницы", self.text: "Текст", self.fragment: "Вырезать и перенести", self.compress: "Сжатие"}
         dirty = [names[t] for t in self.all_tabs() if t.is_dirty()]
         if dirty:
             ans = QMessageBox.question(
@@ -834,6 +844,7 @@ def main() -> int:
     w.show()
     fit_to_screen(w)
     app.set_window(w)
+    QTimer.singleShot(500, lambda: w.offer_tour(SCREENS[w.tabs.currentIndex()][0]))   # первый запуск
     args = [a for a in sys.argv[1:] if not a.startswith("-") and os.path.isfile(a)]
     if args:       # «Открыть с помощью» на Windows передаёт файлы в командной строке
         QTimer.singleShot(0, lambda: w.open_files(args))

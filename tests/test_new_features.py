@@ -189,7 +189,7 @@ def test_batch_zero_signatures_is_warning(win):
     s = b.describe(res)
     assert s.startswith("проверьте рамки") and not s.startswith("готово")
     txt = b.summary_text([res, dict(res, pair=1, placed=2, empty_ink=[])])
-    assert "Без единой подписи: пары 1." in txt
+    assert "Ничего не перенесено: пары 1." in txt
     b.status = [s]
     b.show_summary([res])
     assert b._summary_warn is not None and "Проверьте рамки" in b._summary_warn.text()

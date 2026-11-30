@@ -19,7 +19,7 @@ class TemplateBar(QWidget):
     applied = Signal(object)
     changed = Signal()          # список шаблонов изменился (для других вкладок)
 
-    def __init__(self, capture, parent=None, auto_text="Определять бланк каждой страницы"):
+    def __init__(self, capture, parent=None, auto_text="Определять шаблон каждой страницы"):
         super().__init__(parent)
         self.capture = capture
         outer = QVBoxLayout(self)
@@ -27,7 +27,7 @@ class TemplateBar(QWidget):
         outer.setSpacing(4)
         h = QHBoxLayout()
         outer.addLayout(h)
-        h.addWidget(QLabel("Шаблон бланка:"))
+        h.addWidget(QLabel("Шаблон страниц:"))
         self.cb = QComboBox()
         self.cb.setMinimumWidth(200)
         self.cb.setToolTip("Выберите шаблон — рамки, зоны и чернила подставятся сами")
@@ -45,8 +45,8 @@ class TemplateBar(QWidget):
             h.addWidget(b)
         self.chk_auto = QCheckBox(auto_text)
         self.chk_auto.setChecked(True)
-        self.chk_auto.setToolTip("Если в файле бланки разного вида, для каждой страницы выбирается похожий шаблон,\n"
-                                 "и зоны номера сдвигаются вслед за бланком.")
+        self.chk_auto.setToolTip("Если в файле страницы разного вида, для каждой выбирается похожий шаблон,\n"
+                                 "и зоны номера сдвигаются вслед за ним.")
         h.addStretch()
         outer.addWidget(self.chk_auto)
         self.reload()
@@ -86,7 +86,7 @@ class TemplateBar(QWidget):
     # ---------- действия ----------
     def save(self, name: str = ""):
         if not name:
-            name, ok = QInputDialog.getText(self, "Сохранить шаблон", "Название шаблона (например «Акт ЦО»):",
+            name, ok = QInputDialog.getText(self, "Сохранить шаблон", "Название шаблона (например «Форма А»):",
                                             text=self.current_name() or "")
             if not ok or not name.strip():
                 return

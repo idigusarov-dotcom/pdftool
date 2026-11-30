@@ -60,9 +60,9 @@ def test_batch_three_pairs_review_and_zero_warning(win, fake, tmp_path):
     assert [r["status"] for r in res] == ["ok", "ok", "ok"]
     assert res[0]["placed"] == 5 and res[1]["placed"] == 3 and res[2]["placed"] == 0
     text = b.summary_text(res)
-    assert "Обработано пар: 3 из 3" in text and "Без единой подписи: пары 3" in text
+    assert "Обработано пар: 3 из 3" in text and "Ничего не перенесено: пары 3" in text
     assert b._summary_warn is not None and "3" in b._summary_warn.text()
-    assert "подписей 0" in b.describe(res[2])
+    assert "перенесено 0" in b.describe(res[2])
     # содержимое: пара 1 — по распознанным парам; пара 2 — по порядку (не проверяли) — подписи стоят
     for r, a in enumerate(clean["expected"]):
         got, _ = which_act(outs[0], r, sig.DEFAULT_DST_RECT, clean["acts"], clean["sig_pages"], sig.DEFAULT_SRC_RECT)
