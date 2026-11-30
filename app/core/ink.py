@@ -165,18 +165,17 @@ PHOTO_UNEVEN = 0.22   # яркость бумаги по кадру меняет
 PAPER_TARGET = 238.0
 
 
-def paper_background(rgb: np.ndarray) -> np.ndarray:
-    """Оценка цвета бумаги в каждой точке (H×W×3 float32). Освещение снимка меняется плавно, поэтому по
-    каждому каналу подбираем гладкую поверхность (многочлен 3-й степени по x, y) по светлым точкам:
-    чернила и печать темнее бумаги и после нескольких проходов в подгонку не попадают."""
+def _paper_fit_small(rgb: np.ndarray) -> np.ndarray:
+    """Цвет бумаги на уменьшенной сетке (≈64 точки по короткой стороне), float32 sh×sw×3. Освещение снимка
+    меняется плавно, поэтому по каждому каналу подбираем гладкую поверхность (многочлен 3-й степени по x, y)
+    по светлым точкам: чернила и печать темнее бумаги и после нескольких проходов в подгонку не попадают."""
     h, w = rgb.shape[:2]
     k = max(1, int(round(min(h, w) / 64)))
     sw, sh = max(4, w // k), max(4, h // k)
     small = np.asarray(Image.fromarray(rgb).resize((sw, sh), Image.BOX), np.float32)
-    def basis(yy, xx):
-        return np.stack([xx ** i * yy ** j for i in range(4) for j in range(4 - i)], -1)
     ys, xs = np.mgrid[:sh, :sw]
-    B = basis(ys.ravel() / sh * 2 - 1, xs.ravel() / sw * 2 - 1).astype(np.float64)
+    yy, xx = (ys.ravel() + 0.5) / sh * 2 - 1, (xs.ravel() + 0.5) / sw * 2 - 1
+    B = np.stack([xx ** i * yy ** j for i in range(4) for j in range(4 - i)], -1).astype(np.float64)
     keep = np.ones(B.shape[0], bool)
     lum = small.mean(-1).ravel()
     for _ in range(5):                          # каждый раз отбрасываем то, что заметно темнее поверхности
@@ -186,30 +185,36 @@ def paper_background(rgb: np.ndarray) -> np.ndarray:
         keep = r > -1.0 * sd
         if keep.sum() < B.shape[1] * 3:
             keep = r > np.percentile(r, 50)
-    yf = (np.arange(h) + 0.5) / h * 2 - 1
-    xf = (np.arange(w) + 0.5) / w * 2 - 1
-    Bf = basis(yf[:, None].repeat(w, 1).ravel(), xf[None, :].repeat(h, 0).ravel())
-    out = []
-    for c in range(3):
-        coef, *_ = np.linalg.lstsq(B[keep], small[..., c].ravel()[keep], rcond=None)
-        out.append((Bf @ coef).reshape(h, w))
-    return np.maximum(np.dstack(out).astype(np.float32), 1.0)
+    coef, *_ = np.linalg.lstsq(B[keep], small.reshape(-1, 3)[keep], rcond=None)
+    return np.maximum((B @ coef).reshape(sh, sw, 3), 1.0).astype(np.float32)
+
+
+def _upscale(bg_small: np.ndarray, h: int, w: int) -> np.ndarray:
+    return np.dstack([np.asarray(Image.fromarray(bg_small[..., c], "F").resize((w, h), Image.BILINEAR))
+                      for c in range(3)]).astype(np.float32)
+
+
+def paper_background(rgb: np.ndarray) -> np.ndarray:
+    """Оценка цвета бумаги в каждой точке (H×W×3 float32)."""
+    return _upscale(_paper_fit_small(rgb), *rgb.shape[:2])
 
 
 def _flatten(rgb: np.ndarray):
-    """(выровненный снимок, карта шума) для снимка телефоном или (rgb, None) для обычного скана."""
+    """(выровненный снимок, карта шума) для снимка телефоном или (rgb, None) для обычного скана.
+    Решение «снимок или скан» — по уменьшенной сетке, так что для скана это почти ничего не стоит."""
     if rgb.ndim != 3 or min(rgb.shape[:2]) < 16:
         return rgb, None
-    bg = paper_background(rgb)
-    lum = bg.mean(-1)
-    lo, hi = float(np.percentile(lum, 5)), float(np.percentile(lum, 95))
+    small = _paper_fit_small(rgb)
+    lum_s = small.mean(-1)
+    lo, hi = float(np.percentile(lum_s, 5)), float(np.percentile(lum_s, 95))
     if hi >= PHOTO_DARK and (hi - lo) / max(hi, 1.0) <= PHOTO_UNEVEN:
         return rgb, None
+    bg = _upscale(small, *rgb.shape[:2])
     flat = np.clip(rgb.astype(np.float32) / bg * PAPER_TARGET, 0, 255).astype(np.uint8)
     # шум матрицы усиливается вместе с бумагой (в тёмном углу — в несколько раз). Не размываем: буквы бланка
     # склеились бы в слова и перестали узнаваться. Вместо этого — порог по карте шума (_noise_gate);
     # карта пропорциональна усилению, сам уровень шума _noise_gate меряет по кадру.
-    gain = (PAPER_TARGET / np.maximum(lum, 1.0)).astype(np.float32)
+    gain = (PAPER_TARGET / np.maximum(bg.mean(-1), 1.0)).astype(np.float32)
     return flat, gain
 
 

@@ -77,7 +77,9 @@ def test_batch_locked_while_running(win, tmp_path):
         win.undo()
         assert len(b.items) == 6
         assert any("Идёт обработка" in t for _, t in win.toasts)
-        for _ in range(600):
+        import time
+        end = time.monotonic() + 120          # медленный CI (macOS x86): 6 пар × 30 стр. бывает дольше 30 с
+        while time.monotonic() < end:
             app.processEvents()
             QThreadPool.globalInstance().waitForDone(50)
             if b.last_results:
