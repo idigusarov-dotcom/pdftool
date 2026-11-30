@@ -137,3 +137,14 @@ def run_task(fn, on_done, on_fail=None, on_progress=None) -> Task:
         t.sig.progress.connect(on_progress)
     QThreadPool.globalInstance().start(t)
     return t
+
+
+def confirm_discard(widget, what: str) -> bool:
+    """Перед открытием другого файла: есть несохранённая работа — спросить, а не терять молча."""
+    if not widget.is_dirty():
+        return True
+    from PySide6.QtWidgets import QMessageBox
+    return QMessageBox.question(
+        widget, "Открыть другой файл?",
+        f"Есть несохранённые изменения: {what}.\nЕсли открыть другой файл, они пропадут. Открыть?",
+        QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes

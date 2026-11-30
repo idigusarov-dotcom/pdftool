@@ -17,7 +17,7 @@ from ..core.ink import INK_MODES
 from ..core.logsetup import log
 from ..core.pdfutil import Cancelled, NRect, safe_output_path
 from . import style
-from .infra import UndoMixin, load_rect, run_task, save_rect, settings
+from .infra import UndoMixin, confirm_discard, load_rect, run_task, save_rect, settings
 from .chrome import Collapsible, DropZone, ScreenHeader
 from .preview import open_preview
 from .templbar import NONE, TemplateBar
@@ -217,6 +217,9 @@ class SignTab(QWidget, UndoMixin):
             doc = try_open_pdf(self, path)
             if doc is None:
                 return False
+            if self.job and not confirm_discard(self, "пары страниц и рамки"):
+                doc.close()
+                return False
             self._cancel_recognize()
             old, self.acts_path, self.acts = self.acts, path, doc
             self._close_doc(old)
@@ -232,6 +235,9 @@ class SignTab(QWidget, UndoMixin):
         if path:
             doc = try_open_pdf(self, path)
             if doc is None:
+                return False
+            if self.job and not confirm_discard(self, "пары страниц и рамки"):
+                doc.close()
                 return False
             self._cancel_recognize()
             old, self.rec_path, self.rec = self.rec, path, doc

@@ -14,7 +14,7 @@ from ..core.ink import FRAGMENT_MODES
 from ..core.logsetup import log
 from ..core.pdfutil import NRect, render_page, safe_output_path
 from .chrome import DropZone, ScreenHeader
-from .infra import UndoMixin, settings
+from .infra import UndoMixin, confirm_discard, settings
 from .thumbs import page_pixmap
 from .widgets import (PageView, ask_open_pdf, ask_save, big_button, error, info, np_to_pixmap, open_folder,
                       try_open_pdf, zoom_bar, card)
@@ -249,6 +249,9 @@ class FragmentTab(QWidget, UndoMixin):
         doc = try_open_pdf(self, path)
         if doc is None:
             return
+        if self.placed and not confirm_discard(self, f"вставленные фрагменты ({len(self.placed)})"):
+            doc.close()
+            return
         self.dst_path, self.dst = path, doc
         self.dz_dst.set_loaded(f"{os.path.basename(path)} · {len(self.dst)} стр.")
         self.sp_dst.setMaximum(len(self.dst))
@@ -409,6 +412,10 @@ class FragmentTab(QWidget, UndoMixin):
         pl = self.current_placement()
         if pl is None:
             return error(self, "Сначала обведите фрагмент на странице «Откуда» и откройте PDF «Куда».")
+        if self.cur_rgba is not None and int((self.cur_rgba[..., 3] > 30).sum()) < 10:
+            # рамка пустая, нулевая или за краем страницы — ставить нечего, а не «закреплено»
+            return error(self, "В рамке ничего не найдено. Обведите фрагмент на странице «Откуда» "
+                               "или выберите другой цвет в «Что вырезать».")
         self.placed.append(pl)
         self.view_src.remove_box("main")
         self.view_dst.remove_box("main")
