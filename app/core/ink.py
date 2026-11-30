@@ -365,6 +365,8 @@ def extract_ink(rgb: np.ndarray, color=None, uniform: bool = True,
     exclude — маска пикселей, которые точно не подпись (печатный текст бланка), они убираются."""
     if color is None:
         color = ink_color_for(mode)
+    if rgb.shape[0] == 0 or rgb.shape[1] == 0:      # пустая область (рамка вне страницы)
+        return np.zeros(rgb.shape[:2] + (4,), np.uint8)
     a = ink_alpha(rgb, mode, sensitivity)
     if exclude is not None and exclude.shape == a.shape:
         a = a * ~exclude

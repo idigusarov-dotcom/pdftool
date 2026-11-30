@@ -200,6 +200,8 @@ def read_best(page_rgb: np.ndarray, zones, mode: str = "blue", sensitivity: floa
     for z in zones:
         x0, y0, x1, y1 = z.to_pixels(w, h)
         crop = page_rgb[y0:y1, x0:x1]
+        if crop.shape[0] < 2 or crop.shape[1] < 2:   # зона за краем страницы
+            continue
         ink = ink_amount(crop, mode, sensitivity)
         if ink > best_ink:
             best, best_ink = read_number(crop, mode, sensitivity), ink

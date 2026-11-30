@@ -111,6 +111,9 @@ def _cut_dpi(job: "TransferJob", acts: pymupdf.Document, a: int, src: NRect, dpi
             exclude = None if m is None else m[inner]
     if exclude is None:
         crop = _crop(acts, a, src, dpi)
+    if crop.shape[0] < 2 or crop.shape[1] < 2:
+        # рамку утащили за край страницы или она нулевая — чернил там нет (а не IndexError из numpy)
+        return np.zeros((1, 1, 4), np.uint8)
     return extract_ink(crop, uniform=job.uniform_color, mode=job.ink_mode, sensitivity=job.sensitivity,
                        exclude=exclude)
 
