@@ -198,7 +198,7 @@ def check_output_path(out_path: str, inputs=()) -> None:
         raise PdfError(f"Папки «{d}» нет. Выберите другую папку для сохранения.")
 
 
-_WIN_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+_WIN_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"{p}{i}" for p in ("COM", "LPT") for i in "123456789¹²³")}
 
 
 def windows_name_problem(name: str) -> str:

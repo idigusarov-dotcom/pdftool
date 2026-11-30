@@ -448,3 +448,9 @@ def test_error_toast_contrast(dark):
         return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
     a, b = sorted((lum(bg), lum(fg)), reverse=True)
     assert (a + 0.05) / (b + 0.05) >= 4.5, (bg, fg)
+
+
+def test_windows_reserved_superscript_names():
+    from app.core.pdfutil import windows_name_problem
+    assert windows_name_problem("COM¹.pdf") and windows_name_problem("lpt³.PDF")
+    assert not windows_name_problem("COM10.pdf") and not windows_name_problem("Обычный.pdf")
