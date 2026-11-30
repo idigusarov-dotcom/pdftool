@@ -45,6 +45,7 @@ class SignTab(QWidget, UndoMixin):
         self.nums_act: list = []
         self.conf: list = []
         self._loading = False
+        self._recog = None          # текущее распознавание номеров (Task) — чтобы не применить устаревший результат
         self.loader: ThumbLoader | None = None
         s = settings()
         self.zone_act = load_rect("sign/zone_act", DEFAULT_ZONE_ACT)
@@ -216,7 +217,9 @@ class SignTab(QWidget, UndoMixin):
             doc = try_open_pdf(self, path)
             if doc is None:
                 return False
-            self.acts_path, self.acts = path, doc
+            self._cancel_recognize()
+            old, self.acts_path, self.acts = self.acts, path, doc
+            self._close_doc(old)
             self.dz_acts.set_loaded(f"{os.path.basename(path)} · {len(self.acts)} стр.")
             self.nums_act = []
             self.page_tpl = {"act": {}, "rec": {}}
@@ -230,13 +233,28 @@ class SignTab(QWidget, UndoMixin):
             doc = try_open_pdf(self, path)
             if doc is None:
                 return False
-            self.rec_path, self.rec = path, doc
+            self._cancel_recognize()
+            old, self.rec_path, self.rec = self.rec, path, doc
+            self._close_doc(old)
             self.dz_rec.set_loaded(f"{os.path.basename(path)} · {len(self.rec)} стр.")
             self.nums_rec = []
             self.page_tpl = {"act": {}, "rec": {}}
             self.rebuild()
             return True
         return False
+
+    def _cancel_recognize(self):
+        if self._recog is not None:
+            self._recog.cancelled = True
+            self._recog = None
+
+    def _close_doc(self, doc):
+        """Старый PDF закрываем, чтобы Windows не держала файл занятым (миниатюры читают его сами)."""
+        if doc is not None and doc is not self.acts and doc is not self.rec:
+            try:
+                doc.close()
+            except Exception:  # noqa: BLE001
+                log.warning("Не удалось закрыть прежний PDF", exc_info=True)
 
     def rebuild(self):
         if not (self.acts and self.rec):
@@ -352,8 +370,19 @@ class SignTab(QWidget, UndoMixin):
                      "act": {i: d.template.name for i, d in enumerate(da) if d.template}}
             return ra, aa, names
 
+        def stale() -> bool:
+            # нажали «Отмена» или успели открыть другой файл — результат уже не про эти страницы
+            return box["t"].cancelled or self._recog is not box["t"] or (ap, rp) != (self.acts_path, self.rec_path) \
+                or not self.job or len(self.job.mapping) != n_r or len(self.acts) != n_a
+
         def done(res):
+            old = stale()           # до dlg.close(): закрытие окна прогресса само шлёт canceled
             dlg.close()
+            if old:
+                if self._recog is box["t"]:
+                    self._recog = None
+                return
+            self._recog = None
             self.nums_rec, self.nums_act, self.page_tpl = res
             mapping, conf = numbers.auto_match(self.nums_rec, self.nums_act)
             self._loading = True
@@ -378,6 +407,9 @@ class SignTab(QWidget, UndoMixin):
                   f"Строк для проверки (жёлтые): {low}."
             if none:
                 msg += f"\nБез пары (серые): {none} — страница источника не найдена, выберите вручную или оставьте «не переносить»."
+            if not any(m is not None for m in mapping) and mode == "blue":
+                msg += "\nЕсли номера написаны не синими чернилами — в «Дополнительно» выберите " \
+                       "«Цвет чернил: Любая» и распознайте снова."
             if dups:
                 msg += "\nВ источнике повторяются номера: " + "; ".join(
                     f"{t} (стр. {', '.join(str(i + 1) for i in idx)})" for t, idx in dups.items()) + \
@@ -385,10 +417,16 @@ class SignTab(QWidget, UndoMixin):
             info(self, msg + "\nРаспознавание рукописных цифр неточное — проверьте каждую строку по миниатюрам.")
 
         def fail(msg):
+            old = stale()
             dlg.close()
+            if old:
+                return
+            self._recog = None
             error(self, "Не удалось распознать: " + msg)
 
-        t = run_task(work, done, fail, lambda i, n: dlg.setValue(int(100 * i / max(n, 1))))
+        self._cancel_recognize()
+        box = {}
+        t = box["t"] = self._recog = run_task(work, done, fail, lambda i, n: dlg.setValue(int(100 * i / max(n, 1))))
         dlg.canceled.connect(lambda: setattr(t, "cancelled", True))
 
     # ---------- шаги, подсказка, перетаскивание ----------
