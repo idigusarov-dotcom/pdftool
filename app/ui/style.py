@@ -284,7 +284,7 @@ QMenu::separator {{ height: 1px; background: {c['border']}; margin: 4px 8px; }}
 #Toast QPushButton {{ background: transparent; color: {c['accent']}; border: none; font-weight: 600;
     padding: 4px 8px; }}
 #Toast QPushButton:hover {{ background: {c['fill']}; }}
-#Toast[kind="error"] {{ background: {c['danger']}; border-color: {c['danger']}; }}
+#Toast[kind="error"] {{ background: {c['danger'] if is_dark() else "#c62828"}; border-color: {c['danger'] if is_dark() else "#c62828"}; }}
 #Toast[kind="error"] QLabel, #Toast[kind="error"] QPushButton {{ color: {c['bg'] if is_dark() else "white"}; }}
 #TourOffer {{ background: {c['accent_soft']}; border: 1px solid {c['accent']}; border-radius: 10px; }}
 #TourOffer QLabel {{ background: transparent; }}
