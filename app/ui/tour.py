@@ -71,6 +71,7 @@ class TourOverlay(QWidget):
         v.addLayout(h)
         self.bubble.setFixedWidth(380)
         host.installEventFilter(self)
+        QApplication.instance().installEventFilter(self)   # горячие клавиши программы на время подсказки
         self.setGeometry(host.rect())
         self.show()
         self.raise_()
@@ -114,6 +115,7 @@ class TourOverlay(QWidget):
 
     def close_tour(self):
         self.host.removeEventFilter(self)
+        QApplication.instance().removeEventFilter(self)
         self.hide()
         self.deleteLater()
         self.finished.emit()
@@ -167,6 +169,10 @@ class TourOverlay(QWidget):
         return best
 
     def eventFilter(self, obj, e):
+        if e.type() == QEvent.Shortcut and self.isVisible():
+            # Ctrl+O, Ctrl+Z, Delete… во время подсказки не срабатывают: иначе поверх затемнения
+            # открывается окно выбора файла или незаметно меняется работа под подсказкой
+            return True
         if obj is self.host and e.type() in (QEvent.Resize, QEvent.Move):
             QTimer.singleShot(0, self, self.relayout)
         return False
