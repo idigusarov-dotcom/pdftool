@@ -144,9 +144,19 @@ def _first_broken_page(doc: pymupdf.Document):
     return None
 
 
+MAX_RENDER_SIDE = 8000   # px: страница 5×5 м при 200 dpi иначе съедала бы гигабайты памяти
+
+
 def render_page(doc: pymupdf.Document, index: int, dpi: int = 150) -> np.ndarray:
-    """Растр страницы как RGB-массив (H, W, 3) uint8."""
-    pix = doc[index].get_pixmap(dpi=dpi, alpha=False, colorspace=pymupdf.csRGB)
+    """Растр страницы как RGB-массив (H, W, 3) uint8.
+    Огромные страницы рендерятся мельче: длинная сторона не больше MAX_RENDER_SIDE пикселей
+    (все вызывающие работают в долях страницы, поэтому точный dpi им не важен)."""
+    page = doc[index]
+    zoom = dpi / 72.0
+    side = max(page.rect.width, page.rect.height) * zoom
+    if side > MAX_RENDER_SIDE:
+        zoom *= MAX_RENDER_SIDE / side
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False, colorspace=pymupdf.csRGB)
     arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
     return arr[..., :3].copy()
 
