@@ -160,16 +160,105 @@ def _strip_form_lines(a: np.ndarray, dull: np.ndarray | None = None) -> np.ndarr
     return a * ~lines
 
 
+PHOTO_DARK = 175      # бумага темнее — снимок при плохом свете
+PHOTO_UNEVEN = 0.22   # яркость бумаги по кадру меняется больше чем на 22 % — тень/виньетка от телефона
+PAPER_TARGET = 238.0
+
+
+def paper_background(rgb: np.ndarray) -> np.ndarray:
+    """Оценка цвета бумаги в каждой точке (H×W×3 float32). Освещение снимка меняется плавно, поэтому по
+    каждому каналу подбираем гладкую поверхность (многочлен 3-й степени по x, y) по светлым точкам:
+    чернила и печать темнее бумаги и после нескольких проходов в подгонку не попадают."""
+    h, w = rgb.shape[:2]
+    k = max(1, int(round(min(h, w) / 64)))
+    sw, sh = max(4, w // k), max(4, h // k)
+    small = np.asarray(Image.fromarray(rgb).resize((sw, sh), Image.BOX), np.float32)
+    def basis(yy, xx):
+        return np.stack([xx ** i * yy ** j for i in range(4) for j in range(4 - i)], -1)
+    ys, xs = np.mgrid[:sh, :sw]
+    B = basis(ys.ravel() / sh * 2 - 1, xs.ravel() / sw * 2 - 1).astype(np.float64)
+    keep = np.ones(B.shape[0], bool)
+    lum = small.mean(-1).ravel()
+    for _ in range(5):                          # каждый раз отбрасываем то, что заметно темнее поверхности
+        coef, *_ = np.linalg.lstsq(B[keep], lum[keep], rcond=None)
+        r = lum - B @ coef
+        sd = float(np.std(r[keep])) or 1.0
+        keep = r > -1.0 * sd
+        if keep.sum() < B.shape[1] * 3:
+            keep = r > np.percentile(r, 50)
+    yf = (np.arange(h) + 0.5) / h * 2 - 1
+    xf = (np.arange(w) + 0.5) / w * 2 - 1
+    Bf = basis(yf[:, None].repeat(w, 1).ravel(), xf[None, :].repeat(h, 0).ravel())
+    out = []
+    for c in range(3):
+        coef, *_ = np.linalg.lstsq(B[keep], small[..., c].ravel()[keep], rcond=None)
+        out.append((Bf @ coef).reshape(h, w))
+    return np.maximum(np.dstack(out).astype(np.float32), 1.0)
+
+
+def _flatten(rgb: np.ndarray):
+    """(выровненный снимок, карта шума) для снимка телефоном или (rgb, None) для обычного скана."""
+    if rgb.ndim != 3 or min(rgb.shape[:2]) < 16:
+        return rgb, None
+    bg = paper_background(rgb)
+    lum = bg.mean(-1)
+    lo, hi = float(np.percentile(lum, 5)), float(np.percentile(lum, 95))
+    if hi >= PHOTO_DARK and (hi - lo) / max(hi, 1.0) <= PHOTO_UNEVEN:
+        return rgb, None
+    flat = np.clip(rgb.astype(np.float32) / bg * PAPER_TARGET, 0, 255).astype(np.uint8)
+    # шум матрицы усиливается вместе с бумагой (в тёмном углу — в несколько раз). Не размываем: буквы бланка
+    # склеились бы в слова и перестали узнаваться. Вместо этого — порог по карте шума (_noise_gate);
+    # карта пропорциональна усилению, сам уровень шума _noise_gate меряет по кадру.
+    gain = (PAPER_TARGET / np.maximum(lum, 1.0)).astype(np.float32)
+    return flat, gain
+
+
+def normalize_photo(rgb: np.ndarray) -> np.ndarray:
+    """Снимок телефоном (тёмный, с тенью или цветным оттенком) → как скан: бумага ровная и светлая,
+    цвет чернил — относительно бумаги рядом. Обычные сканы возвращаются без изменений."""
+    return _flatten(rgb)[0]
+
+
+def _noise_gate(flat: np.ndarray, sigma: np.ndarray, sens: float) -> np.ndarray:
+    """0..1: насколько пиксель отличается от бумаги сильнее шума в этом месте кадра (в тёмных углах снимка
+    шум после выравнивания в несколько раз больше — там нужен более явный штрих). Уровень шума меряем
+    по самому кадру: бумаги в нём больше всего, поэтому медиана — это бумага."""
+    x = flat.astype(np.float32)
+    mn = x.min(-1)
+    paper_mn = float(np.median(mn))
+    paper_c = np.median(x.reshape(-1, 3), 0)
+    z_dark = (paper_mn - mn) / sigma
+    z_col = np.sqrt(((x - paper_c) ** 2).sum(-1)) / sigma
+    s_dark = max(1e-3, 1.4826 * float(np.median(np.abs(z_dark))))
+    s_col = max(1e-3, float(np.median(z_col)) / 1.54)        # расстояние в 3 каналах: медиана ≈ 1.54 σ
+    k = 4.5 - 2.0 * sens                                      # чувствительность: 4.5σ … 2.5σ
+    return np.clip(np.maximum(z_dark / s_dark - k, z_col / s_col - k - 0.5), 0, 1).astype(np.float32)
+
+
 def ink_alpha(rgb: np.ndarray, mode: str = "blue", sensitivity: float = 0.5) -> np.ndarray:
     """Маска чернил 0..1. mode: blue — синие/голубые/фиолетовые; black — тёмные серые/чёрные
     (линии бланка и печатные буквы убираются); color — цветные чернила и печати, не чёрный текст
     и не бумага; any — тёмные или цветные, линии и печатные буквы бланка у тёмного тоже убираются.
     sensitivity 0..1: выше — берём бледнее. Пороги — от цвета бумаги кадра, не от «почти белого»."""
+    flat, sigma = _flatten(rgb)
+    return _alpha_prepared(flat, sigma, mode, sensitivity)
+
+
+def _alpha_prepared(flat: np.ndarray, sigma, mode: str, sensitivity: float) -> np.ndarray:
+    # снимок телефоном: разбор по выровненной бумаге + порог выше шума в этом месте кадра
+    gate = None if sigma is None else _noise_gate(flat, sigma, float(np.clip(sensitivity, 0, 1)))
+    return _ink_alpha_core(flat, mode, sensitivity, gate).astype(np.float32)
+
+
+def _ink_alpha_core(rgb: np.ndarray, mode: str, sensitivity: float, gate=None) -> np.ndarray:
+    """gate — для снимка: 0..1 «отличие от бумаги больше шума»; применяется до разбора на буквы и линии,
+    чтобы зерно снимка не склеивало печатные буквы с фоном."""
+    g = 1.0 if gate is None else gate
     sens = float(np.clip(sensitivity, 0, 1))
     paper_v, paper_c = _paper_ref(rgb)
     dark, chroma, mn, _x = _vs_paper(rgb, paper_v, paper_c)
     if mode == "blue":
-        return _blue_ink_adaptive(rgb, sat_min=26 - 24 * sens, paper_v=paper_v, paper_c=paper_c)
+        return _blue_ink_adaptive(rgb, sat_min=26 - 24 * sens, paper_v=paper_v, paper_c=paper_c) * g
     if mode == "color":   # цветное и не как бумага; чёрный текст (низкая S) и жёлтый фон не берём
         hsv = _rgb_to_hsv_cv(rgb)
         smin = 40 - 30 * sens
@@ -178,21 +267,29 @@ def ink_alpha(rgb: np.ndarray, mode: str = "blue", sensitivity: float = 0.5) -> 
         hd = np.minimum(np.abs(hsv[..., 0] - ph), 180.0 - np.abs(hsv[..., 0] - ph))
         # красная ручка на жёлтом: разница тона ~20; бумага и коричневая кайма текста — около 0
         hue_sep = np.clip((hd - 8.0) / 14.0, 0, 1)
-        a = (sat * np.maximum(dark, chroma) * hue_sep).astype(np.float32)
-        return _strip_printed_letters(_strip_form_lines(a))
+        if gate is not None:
+            # снимок после выравнивания: бумага почти серая, её «тон» — случайный (бывает и красным);
+            # сравнение по тону тогда ничего не значит, отличаем по насыщенности
+            p_s = float(_rgb_to_hsv_cv(np.array([[paper_c]], np.uint8))[0, 0, 1])
+            hue_sep = np.maximum(hue_sep, float(np.clip((20.0 - p_s) / 10.0, 0, 1)))
+        a = (sat * np.maximum(dark, chroma) * hue_sep * g).astype(np.float32)
+        return _strip_printed_letters(_strip_form_lines(a), gate is not None)
     # чёрная / любая: темнее бумаги; плюс отличие цвета — карандаш на жёлтом фоне
     margin = 34 - 18 * sens
-    a = np.clip((paper_v - margin - mn) / 40.0, 0, 1)
+    a = np.clip((paper_v - margin - mn) / 40.0, 0, 1) * g
     sat = _rgb_to_hsv_cv(rgb)[..., 1]
     if mode == "black":
         # на жёлтой бумаге чёрная ручка выглядит коричневой (S > 80)
         p_s = float(_rgb_to_hsv_cv(np.array([[paper_c]], np.uint8))[0, 0, 1])
         sat_max = 80.0 + 0.7 * p_s
-        a = np.maximum(a, chroma * 0.9) * (sat < sat_max)
-        a = _strip_printed_letters(_strip_form_lines(a))
+        not_colored = sat < sat_max
+        if gate is not None:     # снимок: в самой тёмной середине штриха шум даёт ложную «насыщенность»
+            not_colored |= _x.max(-1) < 70
+        a = np.maximum(a, chroma * 0.9 * g) * not_colored
+        a = _strip_printed_letters(_strip_form_lines(a), gate is not None)
     if mode == "any":
-        a = _strip_printed_letters(_strip_form_lines(a))
-        a = np.maximum(a, ink_alpha(rgb, "color", sensitivity))
+        a = _strip_printed_letters(_strip_form_lines(a), gate is not None)
+        a = np.maximum(a, _ink_alpha_core(rgb, "color", sensitivity, gate))
     return a.astype(np.float32)
 
 
@@ -242,23 +339,42 @@ def _components(mask: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
     return out
 
 
-def _strip_printed_letters(a: np.ndarray) -> np.ndarray:
+def _strip_printed_letters(a: np.ndarray, photo: bool = False) -> np.ndarray:
     """Убирает отдельные печатные буквы бланка (ровные, похожего роста, стоят в строку).
-    Рукописная строка обычно один-два связных штриха, её не трогаем."""
+    Рукописная строка обычно один-два связных штриха, её не трогаем.
+    photo — снимок телефоном: буквы там размыты и слипаются краями, поэтому ещё раз ищем их
+    по самой тёмной середине штриха."""
+    if photo:
+        # рост самой крупной надписи — по всем заметным штрихам (бледный карандаш тоже). На снимке рукописные
+        # буквы чаще распадаются на куски, поэтому строже: «печать» — не выше 0.4 крупной надписи и буквы
+        # одного роста (±20 %: у шрифта строчные одинаковые, у куска рукописи — разные)
+        from PIL import ImageFilter
+        tall = np.asarray(Image.fromarray(((a > 0.15) * 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(5))) > 0
+        a = _strip_letters_core(a, a > 0.45, tall, max_rel=0.4, tol=0.2)
+        for thr in (0.8, 0.95):      # размытые буквы слипаются краями — ищем по тёмной середине, убираем с запасом
+            a = _strip_letters_core(a, a > thr, tall, grow_px=7, words=True, max_rel=0.4, tol=0.2)
+        return a
+    return _strip_letters_core(a, a > 0.45)
+
+
+def _strip_letters_core(a: np.ndarray, core: np.ndarray, tall: np.ndarray | None = None, grow_px: int = 3,
+                        words: bool = False, max_rel: float = 0.5, tol: float = 0.5) -> np.ndarray:
+    """words — снимок: размытые печатные буквы слипаются в слово; такое слово считаем за w/h букв."""
     from PIL import ImageFilter
-    core = a > 0.45
     comps = _components(core)
     if len(comps) < 5:
         return a
-    largest_h = max(int(ys.max() - ys.min() + 1) for ys, xs in comps)
+    largest_h = max(int(ys.max() - ys.min() + 1) for ys, xs in (comps if tall is None else _components(tall) or comps))
     glyphs = []
     for ys, xs in comps:
         h = int(ys.max() - ys.min() + 1)
         w = int(xs.max() - xs.min() + 1)
         n = len(ys)
         if 6 <= h <= 52 and w <= 3.0 * h + 8 and n >= 0.25 * h * w and n <= 1800:
-            glyphs.append((float(ys.mean()), h, ys, xs))
-    if len(glyphs) < 6:
+            glyphs.append((float(ys.mean()), h, ys, xs, 1.0))
+        elif words and 6 <= h <= 52 and n >= 0.2 * h * w:
+            glyphs.append((float(ys.mean()), h, ys, xs, w / (0.8 * h)))
+    if sum(g[4] for g in glyphs) < 6:
         return a
     glyphs.sort(key=lambda g: g[0])
     used = [False] * len(glyphs)
@@ -276,14 +392,17 @@ def _strip_printed_letters(a: np.ndarray) -> np.ndarray:
                 used[j] = True
         hs = np.array([c[1] for c in cluster], float)
         med = float(np.median(hs))
-        close = [c for c, h in zip(cluster, hs) if abs(h - med) <= 0.5 * med]
+        close = [c for c, h in zip(cluster, hs) if abs(h - med) <= tol * med]
+        n_letters = sum(c[4] for c in close)
+        if tol < 0.5 and n_letters >= 6:     # строка печати узнана по одинаковым строчным — заглавные и ф/д/у тоже её
+            close = [c for c, h in zip(cluster, hs) if abs(h - med) <= 0.5 * med]
         # одна более высокая буква не должна спасать всю печатную строку
         # печатные буквы заметно ниже, чем основной штрих подписи; куски самой подписи не трогаем
-        if len(close) >= 6 and med <= 0.5 * largest_h - 2:
-            for _, _, ys, xs in close:
+        if n_letters >= 6 and med <= max_rel * largest_h - 2:
+            for _, _, ys, xs, _ in close:
                 drop[ys, xs] = True
     if drop.any():
-        grow = np.asarray(Image.fromarray((drop.astype(np.uint8) * 255)).filter(ImageFilter.MaxFilter(3))) > 0
+        grow = np.asarray(Image.fromarray((drop.astype(np.uint8) * 255)).filter(ImageFilter.MaxFilter(grow_px))) > 0
         a = a * ~grow
     return a
 
@@ -367,7 +486,8 @@ def extract_ink(rgb: np.ndarray, color=None, uniform: bool = True,
         color = ink_color_for(mode)
     if rgb.shape[0] == 0 or rgb.shape[1] == 0:      # пустая область (рамка вне страницы)
         return np.zeros(rgb.shape[:2] + (4,), np.uint8)
-    a = ink_alpha(rgb, mode, sensitivity)
+    rgb, sigma = _flatten(rgb)        # тёмный снимок: и маска, и «настоящий цвет» — от выровненной бумаги
+    a = _alpha_prepared(rgb, sigma, mode, sensitivity)
     if exclude is not None and exclude.shape == a.shape:
         a = a * ~exclude
     a = _remove_specks(a)
@@ -396,6 +516,40 @@ def unblend_white(rgb: np.ndarray, alpha: np.ndarray, paper=255.0) -> np.ndarray
 
 def has_ink(rgba: np.ndarray, min_pixels: int = 30) -> bool:
     return int((rgba[..., 3] > 100).sum()) >= min_pixels
+
+
+# Что считать «перенесённой областью»: штрих ручки, а не крапинки шума/пыли. Размеры — в миллиметрах
+# на бумаге, поэтому одинаково для любого DPI.
+STROKE_MIN_LEN_MM = 2.0     # кусок короче 2 мм — точка/крапинка (точку после инициала спасает соседняя буква)
+STROKE_MIN_AREA_MM2 = 0.3   # и не меньше 0,3 мм² закрашено
+INK_MIN_AREA_MM2 = 2.0      # всего штрихов — хотя бы 2 мм² (короткая галочка ручкой ≈ 3–4 мм²)
+INK_MIN_LEN_MM = 3.0        # и хотя бы один штрих длиной от 3 мм
+
+
+def ink_strokes(rgba: np.ndarray, dpi: float) -> tuple[float, float]:
+    """(площадь штрихов, мм²; самый длинный штрих, мм) — без крапинок."""
+    from PIL import ImageFilter
+    m = rgba[..., 3] > 100
+    if int(m.sum()) == 0:
+        return 0.0, 0.0
+    px_mm = float(dpi) / 25.4
+    # соединяем разрывы в 1–2 пикселя (JPEG, тонкая ручка), площадь считаем по настоящим пикселям
+    joined = np.asarray(Image.fromarray((m * 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(3))) > 0
+    area = longest = 0.0
+    for ys, xs in _components(joined):
+        n = int(m[ys, xs].sum())
+        ext = max(int(ys.max() - ys.min()) + 1, int(xs.max() - xs.min()) + 1) / px_mm
+        a_mm2 = n / (px_mm * px_mm)
+        if ext >= STROKE_MIN_LEN_MM and a_mm2 >= STROKE_MIN_AREA_MM2:
+            area += a_mm2
+            longest = max(longest, ext)
+    return area, longest
+
+
+def has_real_ink(rgba: np.ndarray, dpi: float) -> bool:
+    """В вырезке есть штрих ручки (а не только крапинки) — такую область переносим и считаем."""
+    area, longest = ink_strokes(rgba, dpi)
+    return area >= INK_MIN_AREA_MM2 and longest >= INK_MIN_LEN_MM
 
 
 def remove_white_background(img: Image.Image, threshold: int = 235, soft: int = 30) -> Image.Image:
