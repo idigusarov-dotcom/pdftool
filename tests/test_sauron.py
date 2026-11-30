@@ -298,3 +298,153 @@ def test_ocr_zero_or_outside_area_is_empty(tmp_path):
     with pymupdf.open(p) as d:
         assert textedit.recognize(d[0], pymupdf.Rect(100, 100, 100, 100)) == ""
         assert textedit.recognize(d[0], pymupdf.Rect(5000, 5000, 5100, 5100)) == ""
+
+
+# ---------- «Много файлов»: битые файлы не попадают в очередь молча ----------
+def test_batch_rejects_unreadable_files_on_add(win, tmp_path):
+    good_a, good_b = _doc(str(tmp_path / "а.pdf")), _doc(str(tmp_path / "б.pdf"))
+    broken = tmp_path / "битый.pdf"
+    broken.write_bytes(b"")
+    fake = tmp_path / "не pdf.pdf"
+    fake.write_text("просто текст", encoding="utf-8")
+    b = win.batch
+    n = len(win.toasts_seen)
+    b.accept_files([str(broken), str(fake)])
+    assert not b.items
+    errs = [t for k, t in win.toasts_seen[n:] if k == "error"]
+    assert errs and not any("Пара добавлена" in t for _, t in win.toasts_seen[n:])
+    b.add_pair(good_a, str(broken))
+    assert not b.items
+    b.accept_files([good_a, good_b])
+    assert len(b.items) == 1
+
+
+# ---------- несохранённая работа: вопрос перед открытием другого файла ----------
+def _answer(monkeypatch, yes):
+    from PySide6.QtWidgets import QMessageBox
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(
+        lambda *a, **k: (asked.append(a[2] if len(a) > 2 else ""), QMessageBox.Yes if yes else QMessageBox.No)[1]))
+    return asked
+
+
+def test_sign_asks_before_dropping_manual_pairs(win, tmp_path, monkeypatch):
+    from app.ui.tab_sign import C_ACT
+    s = win.sign
+    win.show_screen(s)
+    s.open_acts(_doc(str(tmp_path / "и.pdf")))
+    s.open_receipts(_doc(str(tmp_path / "н.pdf")))
+    s.table.cellWidget(0, C_ACT).setCurrentIndex(3)
+    pairs = list(s.job.mapping)
+    assert s.is_dirty()
+    asked = _answer(monkeypatch, yes=False)
+    assert s.open_receipts(_doc(str(tmp_path / "другое.pdf"), n=2)) is False
+    assert asked and s.job.mapping == pairs and s.rec_path.endswith("н.pdf")
+    _answer(monkeypatch, yes=True)
+    assert s.open_receipts(_doc(str(tmp_path / "другое2.pdf"), n=2)) is True
+    assert len(s.job.mapping) == 2
+
+
+def test_fragment_asks_before_dropping_placements(win, tmp_path, monkeypatch):
+    from e2e_lib import app, pump
+    t = win.fragment
+    win.show_screen(t)
+    t.open_src(_doc(str(tmp_path / "откуда.pdf")))
+    t.open_dst(_doc(str(tmp_path / "куда.pdf")))
+    t.view_src.set_nrect(NRect(0.1, 0.08, 0.5, 0.15))
+    pump(app, 0.3)
+    t.recut()
+    t.place_current()
+    assert len(t.placed) == 1
+    asked = _answer(monkeypatch, yes=False)
+    t.open_dst(_doc(str(tmp_path / "другой.pdf")))
+    assert asked and len(t.placed) == 1
+
+
+def test_image_asks_before_dropping_position(win, tmp_path, monkeypatch):
+    from PIL import Image
+    img = tmp_path / "лого.png"
+    Image.new("RGB", (40, 20), (200, 30, 30)).save(img)
+    t = win.image
+    win.show_screen(t)
+    first = _doc(str(tmp_path / "п.pdf"))
+    t.open_pdf(first)
+    t.open_image(str(img))
+    assert t.is_dirty()
+    asked = _answer(monkeypatch, yes=False)
+    t.open_pdf(_doc(str(tmp_path / "другой.pdf")))
+    assert asked and t.path == first
+
+
+def test_fragment_frame_off_page_is_not_placed(win, tmp_path):
+    from e2e_lib import app, pump
+    t = win.fragment
+    win.show_screen(t)
+    t.open_src(_doc(str(tmp_path / "откуда.pdf")))
+    t.open_dst(_doc(str(tmp_path / "куда.pdf")))
+    t.view_src.set_nrect(OUTSIDE)
+    pump(app, 0.3)
+    t.recut()
+    n = len(win.toasts_seen)
+    t.place_current()
+    assert not t.placed
+    assert any(k == "error" and "ничего не найдено" in x for k, x in win.toasts_seen[n:])
+
+
+# ---------- страница вне документа (файл заменили, пока он был открыт) ----------
+def test_out_of_range_pages_give_clear_error(tmp_path):
+    from PIL import Image
+    from app.core import fragment, imageinsert
+    from app.core.pdfutil import PdfError
+    one = _doc(str(tmp_path / "одна.pdf"), n=1)
+    three = _doc(str(tmp_path / "три.pdf"))
+    with pytest.raises(PdfError, match="нет страницы 6"):
+        imageinsert.insert_image(one, Image.new("RGBA", (10, 10)), NRect(.1, .1, .3, .3), [5], str(tmp_path / "o1.pdf"))
+    with pytest.raises(PdfError, match="нет страницы 10"):
+        fragment.apply(three, [fragment.Placement(one, 9, NRect(.1, .1, .5, .2), 0, NRect(.5, .5, .9, .6))],
+                       str(tmp_path / "o2.pdf"))
+    with pytest.raises(PdfError, match="нет страницы 8"):
+        fragment.apply(one, [fragment.Placement(three, 0, NRect(.1, .1, .5, .2), 7, NRect(.5, .5, .9, .6))],
+                       str(tmp_path / "o3.pdf"))
+    with pytest.raises(PdfError, match="нет страницы 11"):
+        sig.preview_page(sig.TransferJob(three, three, [0, 1, 2]), 10)
+
+
+# ---------- шаблоны: разные имена — разные файлы ----------
+def test_template_names_with_same_file_name_do_not_overwrite(tpl_dir):
+    from app.core import templates as tp
+    names = ["a/b", "a:b", "a_b", "CON", "x\ny", "  ", ".."]
+    for i, n in enumerate(names):
+        tp.save(tp.Template(name=n, src_rect=NRect(.1, .1, .2 + i / 100, .2), dst_rect=sig.DEFAULT_DST_RECT))
+    got = {t.name: t for t in tp.load_all()}
+    assert set(got) == set(names)
+    assert abs(got["a:b"].src_rect.x1 - 0.21) < 1e-6 and abs(got["a/b"].src_rect.x1 - 0.20) < 1e-6
+    tp.save(tp.Template(name="a:b", src_rect=NRect(.1, .1, .9, .2), dst_rect=sig.DEFAULT_DST_RECT))   # перезапись своего
+    assert len(tp.load_all()) == len(names) and abs(tp.get("a:b").src_rect.x1 - 0.9) < 1e-6
+    tp.rename("a/b", "a|b")
+    assert {t.name for t in tp.load_all()} == set(names) - {"a/b"} | {"a|b"}
+    tp.delete("a:b")
+    assert tp.get("a:b") is None and tp.get("a_b") is not None and tp.get("a|b") is not None
+
+
+# ---------- контраст уведомления об ошибке в обеих темах ----------
+@pytest.mark.parametrize("dark", [False, True])
+def test_error_toast_contrast(dark):
+    import re
+    from app.ui import style
+    old = style._state["dark"]
+    style._state["dark"] = dark
+    try:
+        q = style.qss()
+    finally:
+        style._state["dark"] = old
+    bg = re.search(r'#Toast\[kind="error"\] \{ background: ([^;]+);', q).group(1).strip()
+    fg = re.search(r'#Toast\[kind="error"\] QLabel, #Toast\[kind="error"\] QPushButton \{ color: ([^;]+);', q).group(1).strip()
+
+    def lum(h):
+        h = {"white": "#ffffff"}.get(h, h)
+        c = [int(h[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        c = [x / 12.92 if x <= 0.03928 else ((x + 0.055) / 1.055) ** 2.4 for x in c]
+        return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+    a, b = sorted((lum(bg), lum(fg)), reverse=True)
+    assert (a + 0.05) / (b + 0.05) >= 4.5, (bg, fg)
