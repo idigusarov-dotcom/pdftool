@@ -99,8 +99,42 @@ def _fname(name: str) -> str:
     return os.path.join(templates_dir(), safe + ".json")
 
 
+def _name_in(path: str) -> Optional[str]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return str(d.get("name")) if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _path_of(name: str) -> Optional[str]:
+    """Файл, в котором лежит шаблон с ТАКИМ именем (у «a/b» и «a:b» имя файла одинаковое — «a_b»)."""
+    p = _fname(name)
+    if os.path.exists(p) and _name_in(p) == name:
+        return p
+    try:
+        folder = templates_dir()
+        for fn in os.listdir(folder):
+            q = os.path.join(folder, fn)
+            if fn.endswith(".json") and _name_in(q) == name:
+                return q
+    except OSError:
+        pass
+    return None
+
+
+def _free_path(name: str) -> str:
+    """Новое имя файла, не занятое другим шаблоном (на Windows/macOS «Форма» и «форма» — один файл)."""
+    p = _fname(name)
+    base, k = p[:-5], 2
+    while os.path.exists(p):
+        p, k = f"{base} ~{k}.json", k + 1
+    return p
+
+
 def save(t: Template) -> str:
-    p = _fname(t.name)
+    p = _path_of(t.name) or _free_path(t.name)
     tmp = p + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(t.to_dict(), f, ensure_ascii=False, indent=1)
@@ -133,8 +167,8 @@ def get(name: str) -> Optional[Template]:
 
 
 def delete(name: str) -> None:
-    p = _fname(name)
-    if os.path.exists(p):
+    p = _path_of(name)
+    if p and os.path.exists(p):
         os.remove(p)
 
 
@@ -144,10 +178,13 @@ def rename(old: str, new: str) -> Template:
         raise KeyError(old)
     if new != old and get(new) is not None:
         raise ValueError(f"Шаблон «{new}» уже есть")
+    old_path = _path_of(old)
+    if new == old:
+        return t
     t.name = new
-    save(t)
-    if _fname(old) != _fname(new):
-        delete(old)
+    new_path = save(t)
+    if old_path and os.path.normcase(old_path) != os.path.normcase(new_path) and os.path.exists(old_path):
+        os.remove(old_path)
     return t
 
 
