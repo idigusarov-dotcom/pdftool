@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QDialogBut
 
 from ..core import batch, compress
 from ..core import templates as tp
-from ..core.pdfutil import safe_output_path
+from ..core.pdfutil import PdfError, open_pdf, safe_output_path
 from . import style
 from .infra import UndoMixin, last_dir, remember_dir, run_task
 from .templbar import NONE
@@ -271,11 +271,28 @@ class BatchTab(QWidget, UndoMixin):
         self.last_results = [r for r in self.last_results if r["pair"] != row]
         self.status[row] = ""
 
+    def readable(self, paths: list[str]) -> list[str]:
+        """Только PDF, которые открываются; про остальные — сразу понятное сообщение, а не при запуске."""
+        ok, bad = [], []
+        for p in paths:
+            try:
+                open_pdf(p).close()
+                ok.append(p)
+            except PdfError as e:
+                bad.append(str(e))
+        if bad:
+            error(self, ("Не добавлен:\n" if len(bad) == 1 else f"Не добавлено файлов: {len(bad)}\n") + "\n".join(bad[:3]))
+        return ok
+
     def accept_files(self, paths: list[str]):
         if self._busy():
             return
         pdfs = [p for p in paths if p.lower().endswith(".pdf")]
         if not pdfs:
+            return
+        n = len(pdfs)
+        pdfs = self.readable(pdfs)
+        if not pdfs or (n == 2 and len(pdfs) != 2):
             return
         if len(pdfs) == 2:
             a, r = pair_order(*pdfs)
@@ -292,6 +309,9 @@ class BatchTab(QWidget, UndoMixin):
         if not paths:
             return
         remember_dir(paths[0])
+        paths = self.readable(list(paths))
+        if not paths:
+            return
         dlg = PairFilesDialog(self, paths)
         if dlg.exec() == QDialog.Accepted:
             for acts, receipts in dlg.pairs():
@@ -438,6 +458,8 @@ class BatchTab(QWidget, UndoMixin):
             return
         receipts = receipts or ask_open_pdf(self, "Пара: PDF назначения")
         if not receipts:
+            return
+        if len(self.readable([acts, receipts])) != 2:
             return
         self.append_pair(acts, receipts, template, out)
         self.fill()
