@@ -144,6 +144,14 @@ def _first_broken_page(doc: pymupdf.Document):
     return None
 
 
+def check_page(doc: pymupdf.Document, index: int, name: str = "") -> None:
+    """Номер страницы в пределах файла — иначе понятная ошибка (файл могли заменить более коротким)."""
+    if not 0 <= index < len(doc):
+        where = f"В файле «{os.path.basename(name)}»" if name else "В файле"
+        raise PdfError(f"{where} нет страницы {index + 1} (всего {len(doc)} стр.). "
+                       "Возможно, файл заменили, пока он был открыт. Откройте его заново.")
+
+
 MAX_RENDER_SIDE = 8000   # px: страница 5×5 м при 200 dpi иначе съедала бы гигабайты памяти
 
 

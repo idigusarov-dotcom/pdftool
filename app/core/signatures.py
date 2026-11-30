@@ -8,7 +8,7 @@ import numpy as np
 import pymupdf
 
 from .ink import extract_ink, has_ink, to_png_bytes
-from .pdfutil import NRect, PdfError, check_output_path, insert_png, open_pdf, render_page, save_doc
+from .pdfutil import NRect, PdfError, check_output_path, check_page, insert_png, open_pdf, render_page, save_doc
 
 # Значения по умолчанию подобраны по реальным актам/распискам (Кржижановского 5/1)
 DEFAULT_SRC_RECT = NRect(0.139, 0.770, 0.701, 0.840)   # блок «В чем и расписываемся» в акте
@@ -178,6 +178,7 @@ def preview_page(job: TransferJob, receipt_index: int, dpi: int = 100) -> np.nda
     acts = open_pdf(job.acts_path)
     rec = open_pdf(job.receipts_path)
     try:
+        check_page(rec, receipt_index, job.receipts_path)
         page = rec[receipt_index]
         a = _act_index(job, receipt_index, len(acts))
         if a is not None:
