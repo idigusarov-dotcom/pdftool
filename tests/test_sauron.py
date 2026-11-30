@@ -290,3 +290,11 @@ def test_load_rect_keeps_good_and_partly_outside(win):
         save_rect("sauron/rect", r)
         got = load_rect("sauron/rect", None)
         assert got is not None and abs(got.x1 - r.x1) < 1e-6
+
+
+def test_ocr_zero_or_outside_area_is_empty(tmp_path):
+    from app.core import textedit
+    p = _doc(str(tmp_path / "ocr.pdf"), n=1)
+    with pymupdf.open(p) as d:
+        assert textedit.recognize(d[0], pymupdf.Rect(100, 100, 100, 100)) == ""
+        assert textedit.recognize(d[0], pymupdf.Rect(5000, 5000, 5100, 5100)) == ""
