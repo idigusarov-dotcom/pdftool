@@ -75,7 +75,7 @@ def test_replacing_unsaved_sort_can_be_cancelled(win, tmp_path, monkeypatch):
 
 def test_import_odd_file_count_and_edit_pairs(win, tmp_path, monkeypatch):
     b = win.batch
-    names = [str(tmp_path / f"{name}.pdf") for name in ["Расписки", "Акты", "Контракт", "Приложение"]]
+    names = [str(make_pdf(tmp_path / f"{name}.pdf", ["1"])) for name in ["Расписки", "Акты", "Контракт", "Приложение"]]
     monkeypatch.setattr(PairFilesDialog, "exec", lambda dialog: QDialog.Rejected)
     b.accept_files(names[:3])
     assert not b.items

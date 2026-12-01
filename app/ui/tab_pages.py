@@ -14,7 +14,7 @@ from ..core.pdfutil import Cancelled, safe_output_path
 from .infra import UndoMixin, last_dir, remember_dir
 from .preview import open_preview
 from .thumbs import ThumbLoader, page_pixmap, placeholder_icon, visible_rows
-from .chrome import DropZone, FileStartPanel, ScreenHeader
+from .chrome import Collapsible, DropZone, FileStartPanel, ScreenHeader
 from .widgets import try_open_pdf, open_folder, ask_open_pdf, ask_save, big_button, error, info, progress_window
 
 
@@ -143,7 +143,7 @@ class PagesTab(QWidget, UndoMixin):
         ops.addWidget(self.btn_save)
         v2.addLayout(ops)
         sp = QHBoxLayout()
-        sp.addWidget(QLabel("Разделить исходник:"))
+        sp.addWidget(QLabel("Части:"))
         self.ed_ranges = QLineEdit()
         self.ed_ranges.setPlaceholderText("например 1-3, 4-6, 7")
         sp.addWidget(self.ed_ranges)
@@ -153,7 +153,10 @@ class PagesTab(QWidget, UndoMixin):
         self.btn_split_every = big_button("Каждая отдельно…", self.split_every, icon_name="scissors",
                                           tip="Сохранить каждую страницу исходного PDF отдельно")
         sp.addWidget(self.btn_split_every)
-        v2.addLayout(sp)
+        # Разделение нужно редко — свёрнуто, чтобы после открытия файла было меньше кнопок.
+        self.split_box = Collapsible("Разделить файл на части")
+        self.split_box.add(sp)
+        v2.addWidget(self.split_box)
         self.card_pages = g2
         workspace.addWidget(g2)
         self.modes.currentChanged.connect(self.update_workspace)
@@ -241,24 +244,23 @@ class PagesTab(QWidget, UndoMixin):
     def tour_steps(self):
         from .tour import Step
         return [
-            Step(self.modes, "Выберите задачу", "«Один PDF» открывает редактор страниц. В режиме «Объединить файлы» "
-                 "можно собрать несколько документов. Переключение сохраняет текущую работу."),
+            Step(None, "Страницы", "Здесь меняют страницы одного PDF или собирают несколько PDF в один. "
+                 "Исходные файлы не меняются."),
+            Step(self.modes, "Что делаем", "«Один PDF» — повернуть, удалить, переставить или разделить страницы. "
+                 "«Объединить файлы» — собрать несколько PDF в один. Работа в другом режиме сохраняется."),
             Step(self.start_one.button, "Открыть документ", "Выберите PDF или перетащите его в окно."),
             Step(self.start_merge.button, "Добавить документы", "Выберите несколько PDF для объединения."),
-            Step(self.dz_merge, "Объединить файлы", "Перетащите сюда несколько PDF (или нажмите и выберите)."),
-            Step(self.merge_list, "Порядок файлов", "Файлы склеятся сверху вниз. Порядок меняйте перетаскиванием."),
-            Step(self.btn_merge, "Сохранить объединённый", "Создаёт один новый PDF из всех файлов списка."),
+            Step(self.merge_list, "Порядок файлов", "Файлы склеятся сверху вниз, порядок меняется перетаскиванием. "
+                 "Затем нажмите «Объединить и сохранить»."),
             Step(self.dz, "Правка одного PDF", "Откройте файл, страницы которого нужно изменить."),
             Step(self.grid, "Страницы", "Щёлкните страницу, чтобы выделить (Ctrl — несколько). "
                  "Перетащите, чтобы поменять порядок."),
-            Step(self.btn_text, "Изменить текст", "Откройте выбранную страницу в текстовом редакторе."),
-            Step(self.btn_extract, "Извлечь страницы", "Выделите нужные листы и сохраните их одним PDF. "
-                 "Порядок и повороты берутся из редактора."),
-            Step(self.btn_rot, "Повернуть и удалить", "Кнопки работают с выделенными страницами."),
+            Step(self.btn_rot, "Действия со страницами", "Повернуть, удалить или извлечь выделенные страницы. "
+                 "«Изменить текст» откроет страницу в текстовом редакторе."),
             Step(self.ed_ranges, "Разделить файл", "Впишите части, например «1-3, 4-6», и нажмите «По диапазонам». "
-                 "Или «Каждая отдельно» — каждая страница станет отдельным файлом."),
-            Step(self.btn_save, "Сохраните", "Новый PDF со всеми изменениями. Исходный файл не меняется. "
-                 "Ctrl + Z отменяет последнее действие."),
+                 "Или «Каждая отдельно» — каждая страница станет отдельным файлом.",
+                 prepare=lambda: self.split_box.set_expanded(True)),
+            Step(self.btn_save, "Сохраните", "Новый PDF со всеми изменениями. Ctrl + Z отменяет последнее действие."),
         ]
 
     # --- объединение ---

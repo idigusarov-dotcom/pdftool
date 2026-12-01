@@ -212,17 +212,21 @@ def test_tour_keys_and_header_button(win):
 
 
 def test_first_visit_offer_once(win):
+    """Предложение тура — строка под заголовком экрана (в раскладке, не поверх кнопок), один раз."""
     from app.ui.infra import settings
     win._toasts.clear()
     win.offer_tour("image")               # ушли с экрана до появления предложения
     assert not settings().value("tour/image", False, type=bool)
     win.show_screen(win.pages)
-    n = len(win._toasts)
     win.offer_tour("pages")
-    assert len(win._toasts) == n + 1 and "Показать" in [b.text() for b in win._toasts[-1].findChildren(
-        __import__("PySide6.QtWidgets", fromlist=["QPushButton"]).QPushButton)]
+    offer = win.pages.header.offer
+    assert offer.isVisibleTo(win.pages) and not win._toasts
+    assert win.pages.header.offer_show.text() == "Показать" and "Впервые" in win.pages.header.offer_text.text()
+    win.pages.header.offer_show.click()   # «Показать» запускает тур и прячет строку
+    assert win.tour is not None and not offer.isVisibleTo(win.pages)
+    win.tour.close_tour()
     win.offer_tour("pages")               # второй раз не предлагаем
-    assert len(win._toasts) == n + 1
+    assert not offer.isVisibleTo(win.pages)
 
 
 def _sample_pdfs(tmp_path):

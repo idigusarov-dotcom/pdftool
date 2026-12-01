@@ -16,11 +16,19 @@ STRIPS = 3            # не больше трёх полос и не уже 300
 OVERLAP = 40         # px
 STRIP_R = 3          # px: насколько полоса может «уйти» от общего сдвига
 COVER = 0.8         # штрих целиком на бланке — печать; рукопись бланк лишь пересекает
+# Печать бланка — буквы размером с типографский шрифт. Рукописная отметка, которая у всех страниц одна
+# и та же (один человек расписывается везде одинаково), тоже «повторяется на одном месте», но она крупнее
+# букв бланка: такие штрихи как бланк не убираем — лучше перенести лишнее, чем стереть отметку.
+GLYPH_K = 2.0       # выше двух букв бланка — не печать
+MIN_GLYPHS = 5      # меньше — размер букв бланка неизвестен, берём типографский предел
+MAX_PRINT_PT = 16   # самый крупный текст бланка в рамке, пунктов
 
 
 def dark(rgb: np.ndarray) -> np.ndarray:
-    """Тёмные малонасыщенные пиксели (печать, чёрная ручка)."""
-    f = rgb.astype(np.float32)
+    """Тёмные малонасыщенные пиксели (печать, чёрная ручка). Снимок телефоном сначала выравниваем
+    (иначе на тёмной бумаге «тёмным» оказывается всё); скан не меняется."""
+    from .ink import normalize_photo
+    f = normalize_photo(rgb).astype(np.float32)
     mx, mn = f.max(-1), f.min(-1)
     return (f.mean(-1) < 150) & (mx - mn < 70)
 
@@ -61,7 +69,8 @@ def _best_shift(ref: np.ndarray, m: np.ndarray, center=(0, 0), radius: int = MAX
 class FormRef:
     """Бланк, найденный по нескольким актам. mask(crop) — маска печатного текста на любой странице."""
 
-    def __init__(self, crops: list[np.ndarray]):
+    def __init__(self, crops: list[np.ndarray], dpi: int = 200):
+        self.dpi = dpi
         crops = [c for c in crops if c is not None and c.size]
         self.ok = len(crops) >= MIN_PAGES and len({c.shape[:2] for c in crops}) == 1
         if not self.ok:
@@ -93,6 +102,24 @@ class FormRef:
                 e0, e1 = max(0, x0 - OVERLAP), min(w, x1 + OVERLAP)
                 ref[:, e0:e1] |= c[:, e0:e1] >= need
             self.ref = ref
+        self.glyph_h = self._glyph_height()
+
+    def _glyph_height(self) -> float | None:
+        """Типичная высота буквы бланка (медиана связных областей найденного бланка без длинных линий)."""
+        from .ink import _components, _remove_long_lines
+        h, w = self.shape
+        glyphs = _remove_long_lines(self.ref, max(40, int(0.35 * w)))
+        min_h = 3 / 72 * self.dpi        # меньше 3 пт — обрывки линий и пылинки, не буквы
+        hs = sorted(hh for hh in (int(ys.max() - ys.min() + 1) for ys, xs in _components(glyphs)) if hh >= min_h)
+        return float(np.median(hs)) if len(hs) >= MIN_GLYPHS else None
+
+    def _print_like(self, ys: np.ndarray, xs: np.ndarray) -> bool:
+        """Штрих высотой с печатную строку бланка (а не крупная рукописная отметка). Ширину не смотрим:
+        буквы печатного слова здесь слиты в одну область, и длинное слово бланка шире любой отметки."""
+        hh = int(ys.max() - ys.min() + 1)
+        if self.glyph_h:
+            return hh <= GLYPH_K * self.glyph_h
+        return hh <= MAX_PRINT_PT / 72 * self.dpi + 6      # +6 px: штрихи здесь расширены на 3+3 px
 
     def _shifts(self, m, bounds=None):
         g = _best_shift(self.ref, m)
@@ -123,7 +150,7 @@ class FormRef:
         own = _dilate(page & ~_dilate(lines, 3), 3)     # линии бланка не «склеивают» рукопись с печатью
         res = _dilate(lines, 3)
         for ys, xs in _components(own):
-            if m[ys, xs].mean() >= COVER:
+            if m[ys, xs].mean() >= COVER and self._print_like(ys, xs):
                 res[ys, xs] = True
         if (oh, ow) != self.shape:
             res = np.asarray(Image.fromarray(res.astype(np.uint8) * 255).resize((ow, oh), Image.NEAREST)) > 0

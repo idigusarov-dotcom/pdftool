@@ -95,7 +95,7 @@ cat "$ST/selftest.json" || fail "selftest.json не создан"
   "$ST/selftest.json" "$ARCH" || fail "самопроверка не подтвердила запуск собранной программы для $ARCH"
 
 echo "== обычный запуск через Finder (open) с PDF из папки с кириллицей"
-PDF="$ST/Проверка путей с пробелами/Акты кв 1-3.pdf"
+PDF="$ST/Проверка путей с пробелами/Источник 1-3.pdf"
 [ -s "$PDF" ] || { fail "нет тестового PDF"; exit 1; }
 open -n -a "$APP" "$PDF" || { fail "Launch Services не запустила тестовую копию"; exit 1; }
 opened=0

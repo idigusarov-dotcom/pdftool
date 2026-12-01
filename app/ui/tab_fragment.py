@@ -14,7 +14,7 @@ from ..core.ink import FRAGMENT_MODES
 from ..core.logsetup import log
 from ..core.pdfutil import NRect, render_page, safe_output_path
 from .chrome import DropZone, ScreenHeader
-from .infra import UndoMixin, settings
+from .infra import UndoMixin, confirm_discard, settings
 from .thumbs import page_pixmap
 from .widgets import (PageView, ask_open_pdf, ask_save, big_button, error, info, np_to_pixmap, open_folder,
                       try_open_pdf, zoom_bar, card)
@@ -92,10 +92,10 @@ class FragmentTab(QWidget, UndoMixin):
         for k, v in FRAGMENT_MODES.items():
             self.cb_mode.addItem(v, k)
         self.cb_mode.setCurrentIndex(max(0, self.cb_mode.findData(s.value("frag/mode", "none"))))
-        self.cb_mode.setToolTip("Синие чернила — подписи и надписи синей ручкой.\n"
-                                "Чёрные — чёрная ручка, карандаш (линии бланка убираются).\n"
-                                "Цветная печать — синие/фиолетовые/красные штампы (чёрный текст не берётся).\n"
-                                "Всё, кроме белого — и печать, и текст под ней.\n"
+        self.cb_mode.setToolTip("Синие чернила — надписи синей ручкой.\n"
+                                "Чёрные — чёрная ручка, карандаш (линии страницы убираются).\n"
+                                "Цветной штамп — синие, фиолетовые, красные оттиски (чёрный текст не берётся).\n"
+                                "Всё, кроме белого — и оттиск, и текст под ним.\n"
                                 "Без удаления фона — прямоугольник как есть, вместе с бумагой.")
         self.cb_mode.currentIndexChanged.connect(self.settings_changed)
         self.cb_mode.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
@@ -110,7 +110,7 @@ class FragmentTab(QWidget, UndoMixin):
         mv.addWidget(self.sl_sens)
         self.chk_keep = QCheckBox("Сохранить настоящий цвет")
         self.chk_keep.setChecked(str(s.value("frag/keep", "true")) == "true")
-        self.chk_keep.setToolTip("Для печатей и цветных надписей — оставить их цвет.\n"
+        self.chk_keep.setToolTip("Для штампов и цветных надписей — оставить их цвет.\n"
                                  "Если снять — всё станет одного цвета «синей ручки».")
         self.chk_keep.toggled.connect(self.settings_changed)
         mv.addWidget(self.chk_keep)
@@ -248,6 +248,9 @@ class FragmentTab(QWidget, UndoMixin):
             return
         doc = try_open_pdf(self, path)
         if doc is None:
+            return
+        if self.placed and not confirm_discard(self, f"вставленные фрагменты ({len(self.placed)})"):
+            doc.close()
             return
         self.dst_path, self.dst = path, doc
         self.dz_dst.set_loaded(f"{os.path.basename(path)} · {len(self.dst)} стр.")
@@ -409,6 +412,10 @@ class FragmentTab(QWidget, UndoMixin):
         pl = self.current_placement()
         if pl is None:
             return error(self, "Сначала обведите фрагмент на странице «Откуда» и откройте PDF «Куда».")
+        if self.cur_rgba is not None and int((self.cur_rgba[..., 3] > 30).sum()) < 10:
+            # рамка пустая, нулевая или за краем страницы — ставить нечего, а не «закреплено»
+            return error(self, "В рамке ничего не найдено. Обведите фрагмент на странице «Откуда» "
+                               "или выберите другой цвет в «Что вырезать».")
         self.placed.append(pl)
         self.view_src.remove_box("main")
         self.view_dst.remove_box("main")
@@ -462,27 +469,18 @@ class FragmentTab(QWidget, UndoMixin):
     def tour_steps(self):
         from .tour import Step
         return [
-            Step(None, "Вырезать и перенести", "Выделите часть страницы и поместите её в другой PDF. "
-                 "Можно перенести участок целиком или убрать фон."),
-            Step(self.dz_src, "1. Откуда", "Откройте PDF, в котором есть нужный фрагмент."),
-            Step(self.dz_dst, "…и куда", "Откройте PDF, в который нужно поместить фрагмент. Можно тот же самый файл."),
-            Step(self.card_src, "2. Обведите фрагмент", "Выберите страницу и обведите мышью то, что нужно "
-                 "вырезать. Рамку можно двигать и тянуть за синий уголок."),
-            Step(self.cb_mode, "Что вырезать", "<b>Синие чернила</b> — подписи синей ручкой. <b>Чёрные</b> — "
-                 "чёрная ручка. <b>Цветная печать</b> — штампы; чёрный печатный текст под печатью не попадёт, "
-                 "в этих местах в оттиске будут просветы. <b>Без удаления фона</b> — кусок вместе с бумагой."),
-            Step(self.chk_keep, "Цвет", "Для печатей оставьте галочку — сохранится их цвет. Если снять, всё "
-                 "станет цвета синей ручки."),
-            Step(self.lbl_prev, "Проверьте", "Здесь видно, что вырезалось. Клетки — прозрачный фон. Если "
-                 "попало лишнее — уменьшите рамку или чувствительность."),
-            Step(self.btn_retouch, "Доработать вручную", "Если осталась лишняя точка или линия бланка — "
-                 "<b>Ластик</b>. Если пропал кусок подписи — <b>Вернуть чернила</b>: кисть берёт штрихи из "
-                 "исходного скана. Размер кисти — клавиши [ и ], отмена — Ctrl + Z. Правки сохраняются, даже "
-                 "если потом поменять чувствительность. Можно и двойным щелчком по картинке."),
-            Step(self.card_dst, "Поставьте на место", "Фрагмент появился на странице «Куда». Перетащите его "
-                 "мышью или просто щёлкните нужное место. Размер — за синий уголок, «1:1» — исходный размер."),
-            Step(self.btn_place, "Ещё фрагмент", "Нужно несколько (подпись и печать)? Нажмите — текущий "
-                 "закрепится, и можно обвести следующий."),
+            Step(None, "Вырезать и перенести", "Выделите участок страницы и поставьте его в другой PDF — целиком "
+                 "или без белого фона."),
+            Step(self.dz_src, "1. Откуда", "Откройте PDF, в котором есть нужный участок."),
+            Step(self.dz_dst, "…и куда", "Откройте PDF, куда его поставить. Можно тот же самый файл."),
+            Step(self.card_src, "2. Обведите участок", "Выберите страницу и обведите участок мышью. Рамку можно "
+                 "двигать и тянуть за синий уголок."),
+            Step(self.cb_mode, "Что оставить", "Выберите, что вырезать: чернила определённого цвета, цветной "
+                 "штамп, всё кроме белого или участок как есть, вместе с бумагой."),
+            Step(self.lbl_prev, "Проверьте", "Здесь видно, что вырезалось; клетки — прозрачный фон. Лишнее "
+                 "убирается рамкой, ползунком чувствительности или кнопкой «Доработать»."),
+            Step(self.card_dst, "Поставьте на место", "Участок появился на странице «Куда». Перетащите его мышью "
+                 "или щёлкните нужное место. Размер — за синий уголок, «1:1» — исходный размер."),
             Step(self.btn_save, "3. Сохраните", "Создаётся новый PDF, исходные не меняются. "
                  "Ctrl + Z отменяет последнее действие."),
         ]

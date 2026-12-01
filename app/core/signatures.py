@@ -7,8 +7,8 @@ from typing import Callable, Optional
 import numpy as np
 import pymupdf
 
-from .ink import extract_ink, has_ink, to_png_bytes
-from .pdfutil import NRect, PdfError, check_output_path, insert_png, open_pdf, render_page, save_doc
+from .ink import extract_ink, has_ink, has_real_ink, to_png_bytes  # noqa: F401  (has_ink — для старых вызовов)
+from .pdfutil import NRect, PdfError, check_output_path, check_page, insert_png, open_pdf, render_page, save_doc
 
 # Значения по умолчанию подобраны по реальным актам/распискам (Кржижановского 5/1)
 DEFAULT_SRC_RECT = NRect(0.139, 0.770, 0.701, 0.840)   # блок «В чем и расписываемся» в акте
@@ -97,7 +97,8 @@ def _form_ref(job: "TransferJob", acts: pymupdf.Document):
         if len(pages) > formmask.MAX_PAGES:
             pages = [pages[int(i)] for i in np.linspace(0, len(pages) - 1, formmask.MAX_PAGES)]
         job._form = {"key": key,
-                     "ref": formmask.FormRef([_padded(acts, p, job.src_rect, job.dpi)[0] for p in pages])}
+                     "ref": formmask.FormRef([_padded(acts, p, job.src_rect, job.dpi)[0] for p in pages],
+                                             dpi=job.dpi)}
     return job._form["ref"]
 
 
@@ -111,6 +112,9 @@ def _cut_dpi(job: "TransferJob", acts: pymupdf.Document, a: int, src: NRect, dpi
             exclude = None if m is None else m[inner]
     if exclude is None:
         crop = _crop(acts, a, src, dpi)
+    if crop.shape[0] < 2 or crop.shape[1] < 2:
+        # рамку утащили за край страницы или она нулевая — чернил там нет (а не IndexError из numpy)
+        return np.zeros((1, 1, 4), np.uint8)
     return extract_ink(crop, uniform=job.uniform_color, mode=job.ink_mode, sensitivity=job.sensitivity,
                        exclude=exclude)
 
@@ -133,7 +137,7 @@ def fit_rect(src_w: float, src_h: float, target: pymupdf.Rect) -> pymupdf.Rect:
 def _act_index(job: TransferJob, i: int, n_acts: int) -> Optional[int]:
     a = job.mapping[i] if i < len(job.mapping) else None
     if a is not None and not (0 <= a < n_acts):
-        raise PdfError(f"Расписка стр. {i + 1}: в файле актов нет страницы {a + 1} (в нём {n_acts} стр.). "
+        raise PdfError(f"Страница назначения {i + 1}: в источнике нет страницы {a + 1} (в нём {n_acts} стр.). "
                        "Проверьте пары страниц.")
     return a
 
@@ -155,7 +159,7 @@ def apply_transfer(job: TransferJob, out_path: str,
                 continue
             src = job.src_overrides.get(a, job.src_rect)
             rgba = _cut(job, acts, a, src)
-            if not has_ink(rgba):
+            if not has_real_ink(rgba, job.dpi):     # одни крапинки шума — не «перенесено», и не переносим
                 report["empty_ink"].append(i)
                 continue
             dst = job.dst_overrides.get(i, job.dst_rect).to_points(page.rect)
@@ -175,12 +179,13 @@ def preview_page(job: TransferJob, receipt_index: int, dpi: int = 100) -> np.nda
     acts = open_pdf(job.acts_path)
     rec = open_pdf(job.receipts_path)
     try:
+        check_page(rec, receipt_index, job.receipts_path)
         page = rec[receipt_index]
         a = _act_index(job, receipt_index, len(acts))
         if a is not None:
             src = job.src_overrides.get(a, job.src_rect)
             rgba = _cut(job, acts, a, src)
-            if has_ink(rgba):
+            if has_real_ink(rgba, job.dpi):
                 dst = job.dst_overrides.get(receipt_index, job.dst_rect).to_points(page.rect)
                 _place(page, rgba, src.to_points(acts[a].rect), dst, job.trim_left)
         return render_page(rec, receipt_index, dpi)

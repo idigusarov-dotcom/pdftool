@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QCheckBox, QFileDialog, QHBoxLayout, QLabel, QLin
 from ..core import imageinsert, pages
 from ..core.logsetup import log
 from ..core.pdfutil import Cancelled, NRect, PdfError, safe_output_path
-from .infra import UndoMixin, last_dir, remember_dir
+from .infra import UndoMixin, confirm_discard, last_dir, remember_dir
 from .thumbs import page_pixmap
 from .chrome import DropZone, ScreenHeader
 from .widgets import try_open_pdf, open_folder, PageView, ask_open_pdf, ask_save, big_button, error, info, np_to_pixmap, zoom_bar, progress_window
@@ -149,6 +149,9 @@ class ImageTab(QWidget, UndoMixin):
         if path:
             doc = try_open_pdf(self, path)
             if doc is None:
+                return
+            if self.doc is not None and not confirm_discard(self, "положение картинки"):
+                doc.close()
                 return
             self.path, self.doc = path, doc
             self._saved = False

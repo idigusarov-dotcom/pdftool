@@ -175,6 +175,9 @@ def _group_lines(page):
 
 
 def recognize_lines(page, rect) -> list[OcrLine]:
+    r = pdf.Rect(rect) & page.rect
+    if r.is_empty or r.width < 2 or r.height < 2:     # нулевая область или за краем страницы — читать нечего
+        return []
     gray, clip, scale = _render(page, rect)
     img, angle = prepare(gray)
     with _ocr_page(img) as ocr:

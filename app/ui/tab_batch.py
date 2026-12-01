@@ -1,4 +1,4 @@
-"""Вкладка «Пакет»: несколько пар «акты + расписки» обрабатываются за один раз."""
+"""Экран «Много файлов»: перенос областей для нескольких пар PDF за один раз и сжатие пачки PDF."""
 from __future__ import annotations
 
 import copy
@@ -13,14 +13,14 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QDialogBut
 
 from ..core import batch, compress
 from ..core import templates as tp
-from ..core.pdfutil import safe_output_path
+from ..core.pdfutil import PdfError, open_pdf, safe_output_path
 from . import style
 from .infra import UndoMixin, last_dir, remember_dir, run_task
 from .templbar import NONE
 from .chrome import DropZone, ScreenHeader
 from .widgets import ask_open_pdf, big_button, error, info, open_folder, progress_window
 
-HELP = ("Пакетный режим: добавьте несколько пар (файл АКТОВ + файл РАСПИСОК), выберите для каждой шаблон бланка "
+HELP = ("Пакетный режим: добавьте несколько пар (PDF-источник + PDF назначения), выберите для каждой шаблон страниц "
         "и имя результата. Сопоставление по умолчанию — по порядку страниц; чтобы проверить и исправить его, "
         "нажмите «Проверить пару», поправьте таблицу и вернитесь — «Применить проверку». "
         "Затем «Обработать все». Исходные файлы никогда не перезаписываются.")
@@ -28,7 +28,7 @@ C_N, C_ACTS, C_REC, C_TPL, C_OUT, C_MAP, C_STAT = range(7)
 
 
 class _MiddleElide(QStyledItemDelegate):
-    """Путь результата сокращается посередине: «/Users/…/Расписки_с_подписями.pdf» — имя файла видно."""
+    """Путь результата сокращается посередине: «/Users/…/Отчёт_с_переносом.pdf» — имя файла видно."""
 
     def paint(self, painter, option, index):
         from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionViewItem
@@ -42,9 +42,9 @@ class _MiddleElide(QStyledItemDelegate):
 def pair_order(first, second):
     def role(path):
         name = os.path.splitext(os.path.basename(path))[0].casefold()
-        if re.search(r"(?:^|[^а-яё])акт(?:ы|ов|а)?(?:$|[^а-яё])", name):
+        if re.search(r"(?:^|[^а-яё])(?:акт(?:ы|ов|а)?|источник)(?:$|[^а-яё])", name):
             return "acts"
-        if re.search(r"(?:^|[^а-яё])расписк[аиу]?(?:$|[^а-яё])", name):
+        if re.search(r"(?:^|[^а-яё])(?:расписк[аиу]?|назначение)(?:$|[^а-яё])", name):
             return "receipts"
         return None
 
@@ -61,7 +61,7 @@ class PairFilesDialog(QDialog):
         self.setWindowTitle("Собрать пары файлов")
         self.resize(600, 380)
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("Расположите акты перед соответствующими расписками."))
+        layout.addWidget(QLabel("В каждой паре первым идёт PDF-источник, вторым — PDF назначения."))
         self.files = QListWidget()
         self.files.setAccessibleName("Файлы в порядке обработки")
         self.files.setDragDropMode(QAbstractItemView.InternalMove)
@@ -125,7 +125,7 @@ class PairFilesDialog(QDialog):
         n = self.files.count()
         for i in range(n):
             item = self.files.item(i)
-            role = "Расписки" if i % 2 else "Акты"
+            role = "Назначение" if i % 2 else "Источник"
             item.setText(f"{i // 2 + 1}. {role}  ·  {os.path.basename(item.data(Qt.UserRole))}")
         self.note.setText("Для последней пары нужен второй PDF." if n % 2 else f"Полных пар: {n // 2}")
         self.ok.setText(f"Добавить в пакет ({n // 2})")
@@ -155,7 +155,7 @@ class BatchTab(QWidget, UndoMixin):
         lay.setContentsMargins(24, 18, 24, 16)
         lay.setSpacing(12)
         self.header = ScreenHeader("Пакетная обработка",
-                                   "Сожмите несколько PDF со сканами или перенесите подписи для нескольких пар файлов.",
+                                   "Перенесите области сразу для нескольких пар PDF или сожмите много файлов за один раз.",
                                    ["Добавьте пары файлов", "Проверьте пары страниц", "Обработайте все"])
         lay.addWidget(self.header)
         top = QHBoxLayout()
@@ -176,17 +176,17 @@ class BatchTab(QWidget, UndoMixin):
         self.queue_label.setObjectName("Muted")
         actions.addWidget(self.queue_label, 1)
         self.btn_review = big_button("Проверить пару", self.review, icon_name="eye",
-                                     tip="Открыть выбранную пару на экране «Подписи», чтобы проверить пары страниц")
+                                     tip="Открыть выбранную пару на экране «Перенос областей», чтобы проверить пары страниц")
         actions.addWidget(self.btn_review)
         self.btn_take = big_button("Применить проверку", lambda: self.take_mapping(), icon_name="check",
-                                   tip="Взять сопоставление, рамки и настройки из экрана «Подписи»")
+                                   tip="Взять сопоставление, рамки и настройки с экрана «Перенос областей»")
         actions.addWidget(self.btn_take)
         self.table = QTableWidget(0, 7)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setSelectionMode(QTableWidget.SingleSelection)
         self.table.setTextElideMode(Qt.ElideMiddle)     # длинный путь: видно и начало, и имя файла
         self.table.setItemDelegateForColumn(C_OUT, _MiddleElide(self.table))
-        self.table.setHorizontalHeaderLabels(["№", "Акты", "Расписки", "Шаблон", "Результат", "Сопоставление", "Итог"])
+        self.table.setHorizontalHeaderLabels(["№", "Источник", "Назначение", "Шаблон", "Результат", "Сопоставление", "Итог"])
         for c, w in ((C_N, 36), (C_ACTS, 150), (C_REC, 150), (C_TPL, 170), (C_OUT, 210), (C_MAP, 115)):
             self.table.setColumnWidth(c, w)
         self.table.horizontalHeader().setStretchLastSection(True)
@@ -263,7 +263,7 @@ class BatchTab(QWidget, UndoMixin):
         self.btn_folder.setEnabled(any(r["status"] == "ok" for r in self.last_results))
         completed = sum(r["status"] == "ok" for r in self.last_results)
         self.queue_label.setText(f"Пар в очереди: {len(self.items)} · Файлов создано: {completed}"
-                                 if self.items else "Добавьте акты и соответствующие им расписки.")
+                                 if self.items else "Добавьте пары: PDF-источник и PDF назначения.")
         self.bar.setVisible(self.running)
         self.btn_cancel.setVisible(self.running)
 
@@ -271,16 +271,33 @@ class BatchTab(QWidget, UndoMixin):
         self.last_results = [r for r in self.last_results if r["pair"] != row]
         self.status[row] = ""
 
+    def readable(self, paths: list[str]) -> list[str]:
+        """Только PDF, которые открываются; про остальные — сразу понятное сообщение, а не при запуске."""
+        ok, bad = [], []
+        for p in paths:
+            try:
+                open_pdf(p).close()
+                ok.append(p)
+            except PdfError as e:
+                bad.append(str(e))
+        if bad:
+            error(self, ("Не добавлен:\n" if len(bad) == 1 else f"Не добавлено файлов: {len(bad)}\n") + "\n".join(bad[:3]))
+        return ok
+
     def accept_files(self, paths: list[str]):
         if self._busy():
             return
         pdfs = [p for p in paths if p.lower().endswith(".pdf")]
         if not pdfs:
             return
+        n = len(pdfs)
+        pdfs = self.readable(pdfs)
+        if not pdfs or (n == 2 and len(pdfs) != 2):
+            return
         if len(pdfs) == 2:
             a, r = pair_order(*pdfs)
             self.add_pair(a, r)
-            info(self, f"Пара добавлена: акты — {os.path.basename(a)}, расписки — {os.path.basename(r)}.")
+            info(self, f"Пара добавлена: источник — {os.path.basename(a)}, назначение — {os.path.basename(r)}.")
         else:
             self.import_files(pdfs)
 
@@ -292,6 +309,9 @@ class BatchTab(QWidget, UndoMixin):
         if not paths:
             return
         remember_dir(paths[0])
+        paths = self.readable(list(paths))
+        if not paths:
+            return
         dlg = PairFilesDialog(self, paths)
         if dlg.exec() == QDialog.Accepted:
             for acts, receipts in dlg.pairs():
@@ -340,21 +360,21 @@ class BatchTab(QWidget, UndoMixin):
     def tour_steps(self):
         from .tour import Step
         return [
-            Step(None, "Пакетный режим", "Когда пар «акты + расписки» много (например, по разным домам), их можно "
-                 "обработать за один раз. Нажимайте «Далее»."),
-            Step(self.btn_compress, "Сжать несколько PDF", "Выберите документы и степень сжатия. Копии появятся рядом с исходниками, а в конце откроется отчёт по каждому файлу."),
-            Step(self.btn_add, "1. Добавьте пару", "Нажмите и выберите сначала файл <b>актов</b>, потом файл "
-                 "<b>расписок</b>. Или перетащите оба файла на плашку ниже."),
-            Step(self.btn_import, "Несколько пар сразу", "Выберите PDF и расставьте их попарно. Для каждой пары первым идёт файл актов, вторым — файл расписок."),
-            Step(self.table, "Список пар", "Каждая строка — одна пара. В столбце «Шаблон» выберите шаблон бланка "
-                 "(если сохраняли). Путь результата можно изменить двойным щелчком."),
-            Step(self.btn_review, "2. Проверьте пары страниц", "Без проверки страницы сопоставляются по порядку. "
-                 "Нажмите — пара откроется на экране «Подписи», там поправьте таблицу и рамки…"),
-            Step(self.btn_take, "…и заберите обратно", "Вернитесь сюда и нажмите — исправления запишутся в пакет. "
-                 "В столбце «Сопоставление» появится «проверено ✓»."),
-            Step(self.btn_run, "3. Обработайте все", "Программа создаст файлы для всех пар по очереди. Можно "
-                 "остановить кнопкой «Отмена». Чтобы продолжить, нажмите «Обработать оставшиеся». В конце покажется итог по каждой паре."),
-            Step(self.btn_folder, "Готовые файлы", "Открывает папку, где лежат результаты."),
+            Step(None, "Много файлов сразу", "Здесь две задачи: перенос областей сразу для нескольких пар PDF и "
+                 "сжатие пачки PDF. Исходные файлы не меняются."),
+            Step(self.btn_compress, "Сжать несколько PDF", "Выберите файлы и степень сжатия. Копии появятся рядом "
+                 "с исходными, в конце откроется отчёт."),
+            Step(self.btn_add, "1. Добавьте пару", "Выберите сначала PDF-источник, потом PDF назначения. "
+                 "Можно перетащить оба файла на плашку ниже."),
+            Step(self.btn_import, "Несколько пар сразу", "Выберите все PDF и расставьте их попарно: источник, "
+                 "затем назначение."),
+            Step(self.table, "Список пар", "Каждая строка — одна пара. Шаблон страниц выбирается в столбце "
+                 "«Шаблон», имя результата меняется двойным щелчком."),
+            Step(self.btn_review, "2. Проверьте пару", "Без проверки страницы сопоставляются по порядку. Нажмите — "
+                 "пара откроется на экране «Перенос областей». Поправьте там пары и рамки, вернитесь и нажмите "
+                 "«Применить проверку»."),
+            Step(self.btn_run, "3. Обработайте все", "Файлы создаются по очереди, остановить можно кнопкой "
+                 "«Отмена». В конце — итог по каждой паре и кнопка «Папка результата»."),
         ]
 
     # ---------- Ctrl+Z ----------
@@ -408,7 +428,7 @@ class BatchTab(QWidget, UndoMixin):
             self.table.setItem(r, C_MAP, self._ro("по порядку" if it.mapping is None else "проверено ✓"))
             st = self.status[r] if r < len(self.status) else ""
             si = self._ro(st or "В очереди")
-            if st.startswith("готово") and "без подписи" not in st:
+            if st.startswith("готово") and "без переноса" not in st:
                 si.setBackground(style.mark("#c8e6c9"))
             elif st:
                 warn = st.startswith("готово") or st.startswith("проверьте")
@@ -433,11 +453,13 @@ class BatchTab(QWidget, UndoMixin):
     def add_pair(self, acts: str = "", receipts: str = "", template: str | None = None, out: str = ""):
         if self._busy():
             return
-        acts = acts or ask_open_pdf(self, "Пара: файл с АКТАМИ")
+        acts = acts or ask_open_pdf(self, "Пара: PDF-источник")
         if not acts:
             return
-        receipts = receipts or ask_open_pdf(self, "Пара: файл с РАСПИСКАМИ")
+        receipts = receipts or ask_open_pdf(self, "Пара: PDF назначения")
         if not receipts:
+            return
+        if len(self.readable([acts, receipts])) != 2:
             return
         self.append_pair(acts, receipts, template, out)
         self.fill()
@@ -445,7 +467,7 @@ class BatchTab(QWidget, UndoMixin):
         self.commit("пара добавлена")
 
     def append_pair(self, acts, receipts, template=None, out=""):
-        out = out or self._unique_out(safe_output_path(receipts, "с_подписями"))
+        out = out or self._unique_out(safe_output_path(receipts, "с_переносом"))
         self.items.append(batch.BatchItem(acts, receipts, out, template=template))
         self.status.append("")
 
@@ -509,7 +531,7 @@ class BatchTab(QWidget, UndoMixin):
         it = self.items[r]
         if it is not self._review_item or not st or os.path.abspath(st["acts"]) != os.path.abspath(it.acts_path) or \
                 os.path.abspath(st["receipts"]) != os.path.abspath(it.receipts_path):
-            return error(self, "Во вкладке «Подписи» открыта другая пара файлов. "
+            return error(self, "На экране «Перенос областей» открыта другая пара файлов. "
                                "Нажмите «Проверить пару» для этой пары.")
         it.mapping = st["mapping"]
         it.src_overrides, it.dst_overrides = st["src_overrides"], st["dst_overrides"]
@@ -585,15 +607,15 @@ class BatchTab(QWidget, UndoMixin):
         if res["status"] == "skipped":
             return "не обработано (отмена)"
         if not res["placed"]:
-            # файл создан, но подписей в нём нет — это не «готово», а повод проверить рамки
+            # файл создан, но перенесённых областей в нём нет — это не «готово», а повод проверить рамки
             if res["empty_ink"]:
-                return f"проверьте рамки: подписей 0 (пустая рамка на {len(res['empty_ink'])} стр.)"
-            return "проверьте сопоставление: подписей 0 (все расписки — «не ставить»)"
-        s = f"готово: подписей {res['placed']}"
+                return f"проверьте рамки: перенесено 0 (пустая рамка на {len(res['empty_ink'])} стр.)"
+            return "проверьте сопоставление: перенесено 0 (все страницы — «не переносить»)"
+        s = f"готово: перенесено {res['placed']}"
         if res["blank"]:
             s += f", пустых {len(res['blank'])}"
         if res["empty_ink"]:
-            s += ", без подписи (нет чернил): стр. " + ", ".join(str(i + 1) for i in res["empty_ink"])
+            s += ", без переноса (пустая рамка): стр. " + ", ".join(str(i + 1) for i in res["empty_ink"])
         return s
 
     def summary_text(self, results) -> str:
@@ -608,8 +630,8 @@ class BatchTab(QWidget, UndoMixin):
         head = f"Обработано пар: {ok} из {len(results)}"
         zero = [r["pair"] + 1 for r in results if r["status"] == "ok" and not r["placed"]]
         if zero:
-            head += (f"\n\n⚠ Без единой подписи: пары {', '.join(map(str, zero))}. Скорее всего красная рамка "
-                     "(откуда брать подпись) не попала на подпись в актах. Выделите пару и нажмите "
+            head += (f"\n\n⚠ Ничего не перенесено: пары {', '.join(map(str, zero))}. Скорее всего красная рамка "
+                     "(откуда брать область) не попала на нужное место в источнике. Выделите пару и нажмите "
                      "«Проверить пару», поправьте рамку и обработайте снова.")
         return head + "\n\n" + "\n".join(lines)
 
@@ -622,7 +644,7 @@ class BatchTab(QWidget, UndoMixin):
         self._summary_warn = None
         if zero:
             w = QLabel(f"Проверьте рамки: в {'паре' if len(zero) == 1 else 'парах'} {', '.join(map(str, zero))} "
-                       "не поставлено ни одной подписи.")
+                       "не перенесено ни одной области.")
             w.setObjectName("WarnBanner")
             w.setWordWrap(True)
             v.addWidget(w)

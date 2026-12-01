@@ -12,7 +12,7 @@ from PIL import Image
 
 from . import retouch as rt
 from .ink import extract_ink, to_png_bytes
-from .pdfutil import NRect, insert_png, render_page, save_doc, open_pdf
+from .pdfutil import NRect, PdfError, check_page, insert_png, render_page, save_doc, open_pdf
 
 CUT_DPI = 300
 
@@ -87,6 +87,7 @@ class Placement:
     def png(self) -> bytes:
         if self._png is None:
             with open_pdf(self.src_path) as d:
+                check_page(d, self.src_page, self.src_path)
                 rgba, _ = trim(cut(d, self.src_page, self.src_rect, self.mode, self.sensitivity, self.keep_colors,
                                      retouch=self.retouch))
             if self.opacity < 1:
@@ -159,6 +160,12 @@ def apply(target_path: str, placements: list[Placement], out_path: Optional[str]
     """Ставит все фрагменты. С out_path — сохраняет (исходники не перезаписываются), иначе возвращает документ
     в памяти (для предпросмотра)."""
     doc = open_pdf(target_path)
+    try:
+        for pl in placements:
+            check_page(doc, pl.dst_page, target_path)
+    except PdfError:
+        doc.close()
+        raise
     for pl in placements:
         page = doc[pl.dst_page]
         insert_png(page, pl.dst_rect.to_points(page.rect), *pl.pdf_image)

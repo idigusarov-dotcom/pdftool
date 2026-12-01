@@ -94,8 +94,9 @@ def test_click_rotated_page_edit_undo_search_and_save(win, tmp_path, monkeypatch
 
     source, out = map(str, (tmp_path / "generic.pdf", tmp_path / "copy.pdf"))
     contract(source)
-    assert win.current() is win.pages
+    assert win.current() is win.home          # первый экран — «Главная»; PDF открывается на «Страницах»
     win.open_files([source])
+    assert win.current() is win.pages
     win.pages.grid.setCurrentRow(1)
     win.pages.btn_text.click()
     tab = win.text

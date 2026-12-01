@@ -26,9 +26,20 @@ def save_rect(key: str, r: NRect | None):
 def load_rect(key: str, default: NRect | None) -> NRect | None:
     v = settings().value(key)
     try:
-        return NRect(*[float(x) for x in v]) if v else default
+        r = NRect(*[float(x) for x in v]) if v and not isinstance(v, str) else None
     except (TypeError, ValueError):
-        return default
+        r = None
+    return r if r is not None and valid_rect(r) else default
+
+
+def valid_rect(r: NRect) -> bool:
+    """Рамка из настроек/шаблона пригодна: числа конечные, не нулевая и хотя бы частично на странице."""
+    import math
+    v = (r.x0, r.y0, r.x1, r.y1)
+    if not all(math.isfinite(x) for x in v):
+        return False
+    n = r.normalized()
+    return n.x1 - n.x0 > 1e-3 and n.y1 - n.y0 > 1e-3 and n.x0 < 1 and n.y0 < 1 and n.x1 > 0 and n.y1 > 0
 
 
 def last_dir() -> str:
@@ -126,3 +137,14 @@ def run_task(fn, on_done, on_fail=None, on_progress=None) -> Task:
         t.sig.progress.connect(on_progress)
     QThreadPool.globalInstance().start(t)
     return t
+
+
+def confirm_discard(widget, what: str) -> bool:
+    """Перед открытием другого файла: есть несохранённая работа — спросить, а не терять молча."""
+    if not widget.is_dirty():
+        return True
+    from PySide6.QtWidgets import QMessageBox
+    return QMessageBox.question(
+        widget, "Открыть другой файл?",
+        f"Есть несохранённые изменения: {what}.\nЕсли открыть другой файл, они пропадут. Открыть?",
+        QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes

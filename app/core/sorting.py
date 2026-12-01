@@ -1,4 +1,4 @@
-"""Сортировка страниц по номеру квартиры."""
+"""Сортировка страниц по номеру или текстовой метке."""
 from __future__ import annotations
 
 import csv
@@ -10,13 +10,16 @@ import pymupdf
 
 from .pages import rebuild
 
-_APT_RE = re.compile(r"\bкв(?:артир[аыеу])?[.:]?\s*(?:№|N)?[\s_]*(\d+(?:[-/]\d+)*(?:-?[а-яёa-z])?)(?!\w)", re.IGNORECASE)
+_NUM = r"(\d+(?:[-/]\d+)*(?:-?[а-яёa-z])?)(?!\w)"
+_APT_RE = re.compile(r"\bкв(?:артир[аыеу])?[.:]?\s*(?:№|N)?[\s_]*" + _NUM, re.IGNORECASE)
+# общий вид: «№ 12», «No. 12», «Номер: 12» — если более точного шаблона на странице нет
+_NUM_RE = re.compile(r"(?:№|\bNo\.?|\bномер\b[:.]?)\s*" + _NUM, re.IGNORECASE)
 
 
 def guess_apartment(page: pymupdf.Page) -> Optional[str]:
-    """Номер квартиры из текстового слоя (если он есть). Сканы без текста → None."""
+    """Номер страницы из текстового слоя (если он есть). Сканы без текста → None."""
     text = page.get_text("text") or ""
-    m = _APT_RE.search(text)
+    m = _APT_RE.search(text) or _NUM_RE.search(text)
     return m.group(1) if m else None
 
 
@@ -59,7 +62,7 @@ def export_csv(values: list[Optional[str]], out_path: str, descending=False) -> 
     dup = duplicates(values)
     with open(out_path, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f, delimiter=";")
-        w.writerow(["№ п/п", "Квартира", "Исходная страница", "Повтор"])
+        w.writerow(["№ п/п", "Номер / метка", "Исходная страница", "Повтор"])
         for n, i in enumerate(sorted_order(values, descending), 1):
             v = (values[i] or "").strip()
             w.writerow([n, v, i + 1, "да" if v in dup else ""])

@@ -66,8 +66,15 @@ class Template:
 
     @staticmethod
     def from_dict(d: dict) -> "Template":
-        if d.get("format") != "PdfTool-template":
+        if not isinstance(d, dict) or d.get("format") != "PdfTool-template":
             raise ValueError("Это не файл шаблона PdfTool")
+        try:
+            return Template._from_dict(d)
+        except (KeyError, TypeError, ValueError, IndexError) as e:
+            raise ValueError("Файл шаблона повреждён или от другой программы") from e
+
+    @staticmethod
+    def _from_dict(d: dict) -> "Template":
         return Template(name=str(d["name"]), src_rect=_r(d.get("src_rect")), dst_rect=_r(d.get("dst_rect")),
                         zones_act=[_r(z) for z in d.get("zones_act") or []],
                         zones_rec=[_r(z) for z in d.get("zones_rec") or []],
@@ -77,19 +84,57 @@ class Template:
 
 
 # ---------- хранилище ----------
-_WIN_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+_WIN_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"{p}{i}" for p in ("COM", "LPT") for i in "123456789¹²³")}
+NAME_MAX = 80   # символов в имени файла: русская буква — 2 байта, а у файловых систем предел 255 байт
 
 
 def _fname(name: str) -> str:
     """Имя файла шаблона, допустимое и на Windows (без \\/:*?"<>|, не CON/NUL…)."""
     safe = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", name).strip() or "шаблон"
-    if safe.split(".")[0].upper() in _WIN_RESERVED:
+    if len(safe) > NAME_MAX:   # длинное имя: обрезаем, а хвост-хеш не даёт двум таким шаблонам совпасть
+        import hashlib
+        safe = safe[:NAME_MAX - 9].rstrip(". ") + "~" + hashlib.sha1(name.encode("utf-8")).hexdigest()[:8]
+    if safe.split(".")[0].strip().upper() in _WIN_RESERVED:
         safe = "_" + safe
     return os.path.join(templates_dir(), safe + ".json")
 
 
+def _name_in(path: str) -> Optional[str]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return str(d.get("name")) if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _path_of(name: str) -> Optional[str]:
+    """Файл, в котором лежит шаблон с ТАКИМ именем (у «a/b» и «a:b» имя файла одинаковое — «a_b»)."""
+    p = _fname(name)
+    if os.path.exists(p) and _name_in(p) == name:
+        return p
+    try:
+        folder = templates_dir()
+        for fn in os.listdir(folder):
+            q = os.path.join(folder, fn)
+            if fn.endswith(".json") and _name_in(q) == name:
+                return q
+    except OSError:
+        pass
+    return None
+
+
+def _free_path(name: str) -> str:
+    """Новое имя файла, не занятое другим шаблоном (на Windows/macOS «Форма» и «форма» — один файл)."""
+    p = _fname(name)
+    base, k = p[:-5], 2
+    while os.path.exists(p):
+        p, k = f"{base} ~{k}.json", k + 1
+    return p
+
+
 def save(t: Template) -> str:
-    p = _fname(t.name)
+    p = _path_of(t.name) or _free_path(t.name)
     tmp = p + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(t.to_dict(), f, ensure_ascii=False, indent=1)
@@ -122,8 +167,8 @@ def get(name: str) -> Optional[Template]:
 
 
 def delete(name: str) -> None:
-    p = _fname(name)
-    if os.path.exists(p):
+    p = _path_of(name)
+    if p and os.path.exists(p):
         os.remove(p)
 
 
@@ -133,10 +178,13 @@ def rename(old: str, new: str) -> Template:
         raise KeyError(old)
     if new != old and get(new) is not None:
         raise ValueError(f"Шаблон «{new}» уже есть")
+    old_path = _path_of(old)
+    if new == old:
+        return t
     t.name = new
-    save(t)
-    if _fname(old) != _fname(new):
-        delete(old)
+    new_path = save(t)
+    if old_path and os.path.normcase(old_path) != os.path.normcase(new_path) and os.path.exists(old_path):
+        os.remove(old_path)
     return t
 
 
@@ -147,8 +195,14 @@ def export_to(t: Template, path: str) -> str:
 
 
 def import_from(path: str, overwrite: bool = False) -> Template:
-    with open(path, encoding="utf-8") as f:
-        t = Template.from_dict(json.load(f))
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except UnicodeDecodeError as e:
+        raise ValueError("Это не файл шаблона PdfTool") from e
+    except json.JSONDecodeError as e:
+        raise ValueError("Файл шаблона повреждён (не читается как JSON)") from e
+    t = Template.from_dict(data)
     if not overwrite and get(t.name) is not None:
         base, k = t.name, 2
         while get(f"{base} ({k})") is not None:

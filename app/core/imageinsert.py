@@ -6,7 +6,7 @@ import os
 from PIL import Image, ImageOps
 
 from .ink import remove_white_background, to_png_bytes
-from .pdfutil import NRect, PdfError, insert_png, open_pdf, save_doc
+from .pdfutil import NRect, PdfError, check_page, insert_png, open_pdf, save_doc
 
 
 MAX_SIDE = 3000   # px: для печати/подписи на листе A4 этого с запасом (≈ 350 dpi на всю ширину)
@@ -43,6 +43,7 @@ def insert_image(pdf_path: str, img: Image.Image, rect: NRect, pages: list[int],
         for k, i in enumerate(pages):
             if progress:
                 progress(k, len(pages))
+            check_page(doc, i, pdf_path)
             page = doc[i]
             insert_png(page, rect.to_points(page.rect), data)
         if progress:

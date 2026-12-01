@@ -107,8 +107,18 @@ class StepBar(QWidget):
         return self.items[i].property("state")
 
 
+def plural_steps(n: int) -> str:
+    if n % 10 == 1 and n % 100 != 11:
+        return f"{n} шаг"
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return f"{n} шага"
+    return f"{n} шагов"
+
+
 class ScreenHeader(QWidget):
-    """Заголовок экрана: название, пояснение, шаги и кнопка «?» (тур по экрану)."""
+    """Заголовок экрана: название, пояснение, шаги и кнопка «Как пользоваться» (тур по экрану).
+    При первом посещении под пояснением появляется строка-предложение тура: она стоит в раскладке,
+    поэтому ничего на экране не закрывает."""
     help_clicked = Signal()
 
     def __init__(self, title: str, subtitle: str, steps: list[str], parent=None):
@@ -134,11 +144,50 @@ class ScreenHeader(QWidget):
         self.sub.setObjectName("ScreenSub")
         self.sub.setWordWrap(True)
         v.addWidget(self.sub)
+        self.offer = QFrame()
+        self.offer.setObjectName("TourOffer")
+        oh = QHBoxLayout(self.offer)
+        oh.setContentsMargins(12, 6, 6, 6)
+        oh.setSpacing(8)
+        self.offer_icon = QLabel()
+        self.offer_icon.setFixedSize(18, 18)
+        oh.addWidget(self.offer_icon)
+        self.offer_text = QLabel()
+        self.offer_text.setWordWrap(True)
+        oh.addWidget(self.offer_text, 1)
+        self.offer_show = QPushButton("Показать")
+        self.offer_show.setProperty("kind", "primary")
+        self.offer_show.setCursor(Qt.PointingHandCursor)
+        self.offer_show.setToolTip("Начать пошаговую подсказку по этому экрану")
+        self.offer_show.clicked.connect(self._offer_accept)
+        oh.addWidget(self.offer_show)
+        self.offer_skip = QPushButton("Не нужно")
+        self.offer_skip.setProperty("kind", "ghost")
+        self.offer_skip.setCursor(Qt.PointingHandCursor)
+        self.offer_skip.setToolTip("Скрыть. Подсказка всегда доступна по кнопке «Как пользоваться»")
+        self.offer_skip.clicked.connect(self.hide_offer)
+        oh.addWidget(self.offer_skip)
+        self.offer.hide()
+        v.addWidget(self.offer)
         self.steps = StepBar(steps)
         v.addWidget(self.steps)
+        self.retheme()
+
+    def show_offer(self, n_steps: int):
+        self.offer_text.setText(f"Впервые на этом экране? Короткая подсказка покажет, куда нажимать "
+                                f"({plural_steps(n_steps)}, можно закрыть в любой момент).")
+        self.offer.show()
+
+    def hide_offer(self):
+        self.offer.hide()
+
+    def _offer_accept(self):
+        self.hide_offer()
+        self.help_clicked.emit()
 
     def retheme(self):
         self.help.setIcon(style.icon("circle-help", style.colors()["accent"]))
+        self.offer_icon.setPixmap(style.icon("sparkles", style.colors()["accent"]).pixmap(18, 18))
 
 
 class Collapsible(QFrame):
@@ -329,6 +378,11 @@ class DropZone(PdfDropFrame):
         self.setAccessibleDescription(self.s.text())
         self.retheme()
         _repolish(self)
+        # Рабочая часть экрана (chrome.Workspace) появляется сразу, а не на следующем такте таймера шагов.
+        win = self.window()
+        if hasattr(win, "refresh_workspaces"):
+            win.refresh_workspaces()
+            QTimer.singleShot(0, win, win.refresh_workspaces)   # если документ запомнят чуть позже
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
@@ -410,3 +464,98 @@ class Toast(QFrame):
         if win is not None and hasattr(win, "_toasts"):
             win._toasts = [t for t in win._toasts if t is not self]
             win.place_toasts()
+
+
+class EmptyHint(QFrame):
+    """Спокойная подсказка вместо пустых таблиц и окон предпросмотра, пока файлы не открыты."""
+
+    def __init__(self, title: str, text: str, icon_name: str = "arrow-up-down", parent=None):
+        super().__init__(parent)
+        self.setObjectName("EmptyHint")
+        v = QVBoxLayout(self)
+        v.setContentsMargins(28, 24, 28, 24)
+        v.setSpacing(8)
+        v.addStretch()
+        self.ico = QLabel()
+        self.ico.setAlignment(Qt.AlignCenter)
+        self._icon = icon_name
+        v.addWidget(self.ico)
+        self.title = QLabel(title)
+        self.title.setObjectName("EmptyTitle")
+        self.title.setAlignment(Qt.AlignCenter)
+        self.title.setWordWrap(True)
+        v.addWidget(self.title)
+        self.text = QLabel(text)
+        self.text.setObjectName("ScreenSub")
+        self.text.setAlignment(Qt.AlignCenter)
+        self.text.setWordWrap(True)
+        v.addWidget(self.text)
+        v.addStretch()
+        self.retheme()
+
+    def retheme(self):
+        self.ico.setPixmap(style.icon(self._icon, style.colors()["muted"]).pixmap(QSize(30, 30)))
+
+
+def _layout_widgets(layout):
+    """Виджеты верхнего уровня в дереве раскладок (внутрь самих виджетов не заходим)."""
+    out = []
+    for i in range(layout.count()):
+        item = layout.itemAt(i)
+        if item.widget() is not None:
+            out.append(item.widget())
+        elif item.layout() is not None:
+            out.extend(_layout_widgets(item.layout()))
+    return out
+
+
+class Workspace:
+    """Рабочая часть экрана появляется, когда есть с чем работать.
+
+    До открытия файлов на экране остаются заголовок, плашки «перетащите PDF» и кнопки с
+    property("always") — остальное (пустые таблицы, предпросмотр, «Дополнительно», «Сохранить…»)
+    скрыто, вместо него — одна строка подсказки. Ни одна функция не убирается: всё возвращается,
+    как только открыт первый файл. Виджеты, которые экран прячет сам (полоса прогресса, «Отмена»),
+    не трогаем.
+    """
+
+    KEEP = ("ScreenHeader", "DropZone", "FileStartPanel", "EmptyHint")
+
+    def __init__(self, screen: QWidget, ready, title: str, text: str, icon_name: str = "file-plus"):
+        self.screen, self.ready = screen, ready
+        layout = screen.layout()
+        self.items = [w for w in _layout_widgets(layout)
+                      if type(w).__name__ not in self.KEEP and not w.property("always") and not w.isHidden()]
+        self.hint = EmptyHint(title, text, icon_name)
+        # подсказка — сразу под строкой с плашками «перетащите PDF»
+        index = 0
+        for i in range(layout.count()):
+            item = layout.itemAt(i)
+            ws = [item.widget()] if item.widget() is not None else (
+                _layout_widgets(item.layout()) if item.layout() is not None else [])
+            if any(type(w).__name__ == "DropZone" for w in ws):
+                index = i + 1
+        layout.insertWidget(index, self.hint, 1)
+        self.shown = None
+        self.update()
+
+    def update(self):
+        on = bool(self.ready())
+        if on == self.shown:
+            return
+        self.shown = on
+        for w in self.items:
+            w.setVisible(on)
+        self.hint.setVisible(not on)
+
+
+def reachable(target: QWidget, root: QWidget) -> bool:
+    """Элемент можно показать в подсказке: он виден или спрятан только в свёрнутом «Дополнительно»."""
+    w = target
+    while w is not None and w is not root:
+        if w.isHidden():
+            parent = w.parentWidget()
+            if not (isinstance(parent, Collapsible) and w is parent.body):
+                return False
+        w = w.parentWidget()
+    return True
