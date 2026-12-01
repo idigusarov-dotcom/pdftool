@@ -225,6 +225,7 @@ def staged_pdf(doc: pymupdf.Document, out_path: str, inputs=()):
     try:
         with tempfile.NamedTemporaryFile(dir=d, prefix="~pdftool.", suffix=".tmp", delete=False) as f:
             tmp = f.name
+        _repair_smasks(doc)
         doc.save(tmp, garbage=3, deflate=True)
         yield tmp
     except PermissionError as e:
@@ -257,6 +258,25 @@ def insert_png(page: pymupdf.Page, display_rect: pymupdf.Rect, png: bytes, mask:
     xref = page.insert_image(target, stream=png, mask=mask, keep_proportion=False, overlay=True, rotate=rot)
     if mask is not None:
         _smask_device_gray(page.parent, xref)
+
+
+def _repair_smasks(doc: pymupdf.Document) -> None:
+    """Перед любым сохранением: у всех масок прозрачности картинок — /DeviceGray. Файлы, сохранённые 1.5.0
+    (маска ICCBased после ручной доработки), так чинятся при любой следующей операции: сжатие, объединение,
+    текст, новая вставка. Трогаются только картинки (/SMask в ExtGState — другое и не меняется)."""
+    for xref in range(1, doc.xref_length()):
+        try:
+            if doc.xref_get_key(xref, "Subtype") != ("name", "/Image"):
+                continue
+            kind, val = doc.xref_get_key(xref, "SMask")
+            if kind != "xref":
+                continue
+            mask = int(val.split()[0])
+            if (doc.xref_get_key(mask, "Subtype") == ("name", "/Image")
+                    and doc.xref_get_key(mask, "ColorSpace") != ("name", "/DeviceGray")):
+                doc.xref_set_key(mask, "ColorSpace", "/DeviceGray")
+        except (RuntimeError, ValueError):
+            continue                      # битый объект — не наш случай, сохраняем как есть
 
 
 def _smask_device_gray(doc: pymupdf.Document, xref: int) -> None:

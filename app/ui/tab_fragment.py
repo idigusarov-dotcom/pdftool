@@ -444,12 +444,20 @@ class FragmentTab(QWidget, UndoMixin):
                              f"({FRAGMENT_MODES.get(p.mode, p.mode)})" + (" · вручную" if p.retouch else ""))
 
     # ---------- сохранение ----------
+    def _cur_empty(self) -> bool:
+        """В рамке «Откуда» ничего не вырезалось (тот же порог, что у «Поставить и взять ещё»)."""
+        return self.cur_rgba is not None and int((self.cur_rgba[..., 3] > 30).sum()) < 10
+
     def all_placements(self) -> list[fr.Placement]:
-        cur = self.current_placement()
+        cur = None if self._cur_empty() else self.current_placement()
         return self.placed + ([cur] if cur else [])
 
     def save(self, out: str = ""):
         pls = self.all_placements()
+        if self.dst is not None and not pls and self._cur_empty():
+            # иначе сохранялся файл без видимой вставки, а сообщение говорило «Поставлено фрагментов: 1»
+            return error(self, "В рамке ничего не найдено. Обведите фрагмент на странице «Откуда» "
+                               "или выберите другой цвет в «Что вырезать».")
         if self.dst is None or not pls:
             return error(self, "Нечего сохранять: откройте оба PDF и обведите фрагмент.")
         out = out or ask_save(self, safe_output_path(self.dst_path, "с_фрагментами"))
