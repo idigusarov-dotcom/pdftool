@@ -254,4 +254,12 @@ def insert_png(page: pymupdf.Page, display_rect: pymupdf.Rect, png: bytes, mask:
     display_rect — в координатах отображаемой (повёрнутой) страницы."""
     rot = page.rotation % 360
     target = display_rect * page.derotation_matrix if rot else display_rect
-    page.insert_image(target, stream=png, mask=mask, keep_proportion=False, overlay=True, rotate=rot)
+    # У повёрнутой страницы MuPDF может потерять смещение CropBox при вставке.
+    # В системе координат без поворота смещение учитывается один раз.
+    if rot:
+        page.set_rotation(0)
+    try:
+        page.insert_image(target, stream=png, mask=mask, keep_proportion=False, overlay=True, rotate=rot)
+    finally:
+        if rot:
+            page.set_rotation(rot)

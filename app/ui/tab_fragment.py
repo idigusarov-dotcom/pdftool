@@ -4,19 +4,19 @@ from __future__ import annotations
 import os
 
 import numpy as np
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QListWidget,
                                QSlider, QSpinBox, QSplitter, QVBoxLayout, QWidget)
 
 from ..core import fragment as fr
 from ..core.ink import FRAGMENT_MODES
 from ..core.logsetup import log
-from ..core.pdfutil import NRect, render_page, safe_output_path
+from ..core.pdfutil import NRect, PdfError, render_page, safe_output_path
 from .chrome import DropZone, ScreenHeader
 from .infra import UndoMixin, confirm_discard, settings
 from .thumbs import page_pixmap
-from .widgets import (PageView, ask_open_pdf, ask_save, big_button, error, info, np_to_pixmap, open_folder,
+from .widgets import (PageView, ask_open_pdf, ask_save, big_button, error, info, np_to_pixmap,
                       try_open_pdf, zoom_bar, card, show_ink_sample)
 
 PREVIEW_DPI = 150
@@ -395,6 +395,9 @@ class FragmentTab(QWidget, UndoMixin):
 
     # ---------- список ----------
     def current_placement(self) -> fr.Placement | None:
+        if self._timer.isActive():
+            self._timer.stop()
+            self.recut()
         s, d = self.view_src.get_nrect(), self.view_dst.get_nrect()
         if self.src is None or self.dst is None or s is None or d is None or self.cur_rgba is None:
             return None
@@ -410,6 +413,12 @@ class FragmentTab(QWidget, UndoMixin):
             # рамка пустая, нулевая или за краем страницы — ставить нечего, а не «закреплено»
             return error(self, "В рамке ничего не найдено. Обведите фрагмент на странице «Откуда» "
                                "или выберите другой цвет в «Что вырезать».")
+        if not pl.dst_rect.to_points(self.dst[pl.dst_page].rect).intersects(self.dst[pl.dst_page].rect):
+            return error(self, "Фрагмент за краем страницы «Куда». Передвиньте его внутрь.")
+        try:
+            pl.png()  # Проверяем выделение в разрешении экспорта до закрепления.
+        except (OSError, RuntimeError, PdfError) as exc:
+            return error(self, str(exc))
         self.placed.append(pl)
         self.view_src.remove_box("main")
         self.view_dst.remove_box("main")
@@ -457,7 +466,7 @@ class FragmentTab(QWidget, UndoMixin):
         self.mark_saved()
         self._saved = True
         info(self, f"Готово! Поставлено фрагментов: {len(pls)}. Файл: {os.path.basename(out)}",
-             action=("Открыть папку", lambda: open_folder(out)))
+             action=("Открыть готовый PDF", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.abspath(out)))))
 
     # ---------- подсказка ----------
     def tour_steps(self):

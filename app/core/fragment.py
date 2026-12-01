@@ -93,6 +93,9 @@ class Placement:
             if self.opacity < 1:
                 rgba = rgba.copy()
                 rgba[..., 3] = (rgba[..., 3] * self.opacity).astype(np.uint8)
+            if not rgba[..., 3].any():
+                raise PdfError(f"На странице {self.src_page + 1} источник дал полностью прозрачный фрагмент. "
+                               "Проверьте рамку или выберите «Без удаления фона (как есть)».")
             self._png = to_png_bytes(rgba)
         return self._png
 
@@ -163,12 +166,14 @@ def apply(target_path: str, placements: list[Placement], out_path: Optional[str]
     try:
         for pl in placements:
             check_page(doc, pl.dst_page, target_path)
-    except PdfError:
+            page = doc[pl.dst_page]
+            rect = pl.dst_rect.to_points(page.rect)
+            if not rect.intersects(page.rect):
+                raise PdfError(f"Фрагмент находится за краем страницы {pl.dst_page + 1}. Передвиньте его внутрь.")
+            insert_png(page, rect, *pl.pdf_image)
+        if out_path:
+            save_doc(doc, out_path, inputs=tuple({target_path, *[p.src_path for p in placements]}))
+        return doc
+    except Exception:
         doc.close()
         raise
-    for pl in placements:
-        page = doc[pl.dst_page]
-        insert_png(page, pl.dst_rect.to_points(page.rect), *pl.pdf_image)
-    if out_path:
-        save_doc(doc, out_path, inputs=tuple({target_path, *[p.src_path for p in placements]}))
-    return doc
