@@ -120,6 +120,7 @@ class ScreenHeader(QWidget):
     При первом посещении под пояснением появляется строка-предложение тура: она стоит в раскладке,
     поэтому ничего на экране не закрывает."""
     help_clicked = Signal()
+    state_changed = Signal()
 
     def __init__(self, title: str, subtitle: str, steps: list[str], parent=None):
         super().__init__(parent)
@@ -378,11 +379,11 @@ class DropZone(PdfDropFrame):
         self.setAccessibleDescription(self.s.text())
         self.retheme()
         _repolish(self)
-        # Рабочая часть экрана (chrome.Workspace) появляется сразу, а не на следующем такте таймера шагов.
+        # Показываем рабочую часть сразу, шаги обновляем после окончания загрузки.
         win = self.window()
         if hasattr(win, "refresh_workspaces"):
             win.refresh_workspaces()
-            QTimer.singleShot(0, win, win.refresh_workspaces)   # если документ запомнят чуть позже
+            win.schedule_refresh()
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:

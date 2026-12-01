@@ -456,8 +456,8 @@ def test_close_during_batch_and_with_unsaved(win, fake, tmp_path, monkeypatch):
     ev = QCloseEvent()
     win.closeEvent(ev)
     assert asked and "пакет" in asked[0].lower()
-    assert ev.isAccepted()
-    assert not b.running or wait_until(app, lambda: not b.running, 60)
+    # Закрытие завершается после сигнала рабочего потока, без блокировки интерфейса.
+    assert wait_until(app, lambda: not b.running and not win.isVisible(), 60)
     done = [o for o in outs if os.path.exists(o)]
     for o in done:
         assert page_count(o) == 5, "готовые файлы целые"

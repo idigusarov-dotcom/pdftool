@@ -233,10 +233,10 @@ def apply(page, edit):
 def paper_color(page, rect, margin=6):
     """Цвет бумаги вокруг участка скана: белая заплатка на тонированном скане заметна."""
     import numpy as np
-    area = (pdf.Rect(rect) + (-margin, -margin, margin, margin)) & page.rect
-    if area.is_empty:
+    area = pdf.Rect(rect) + (-margin, -margin, margin, margin)
+    clip = (area * page.rotation_matrix).normalize() & page.rect
+    if clip.is_empty:
         return (1, 1, 1)
-    clip = (area * page.rotation_matrix).normalize()
     inner = (pdf.Rect(rect) * page.rotation_matrix).normalize()
     scale = min(2.0, 600 / max(clip.width, clip.height, 1))
     pix = page.get_pixmap(matrix=pdf.Matrix(scale, scale).prerotate(0), clip=clip, alpha=False,
@@ -244,7 +244,7 @@ def paper_color(page, rect, margin=6):
     rgb = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.stride)[:, :pix.width * 3]
     rgb = rgb.reshape(pix.height, pix.width, 3).astype(float)
     ys, xs = np.mgrid[0:pix.height, 0:pix.width]
-    px, py = clip.x0 + (xs + .5) / scale, clip.y0 + (ys + .5) / scale
+    px, py = (pix.x + xs + .5) / scale, (pix.y + ys + .5) / scale
     ring = ~((px >= inner.x0) & (px <= inner.x1) & (py >= inner.y0) & (py <= inner.y1))
     sample = rgb[ring] if ring.any() else rgb.reshape(-1, 3)
     light = sample.mean(axis=1)

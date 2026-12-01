@@ -17,7 +17,7 @@ from .chrome import DropZone, ScreenHeader
 from .infra import UndoMixin, confirm_discard, settings
 from .thumbs import page_pixmap
 from .widgets import (PageView, ask_open_pdf, ask_save, big_button, error, info, np_to_pixmap, open_folder,
-                      try_open_pdf, zoom_bar, card)
+                      try_open_pdf, zoom_bar, card, show_ink_sample)
 
 PREVIEW_DPI = 150
 VIEW_DPI = 90
@@ -312,6 +312,7 @@ class FragmentTab(QWidget, UndoMixin):
                       retouch=self.cur_retouch)
         self.cur_rgba, self.cur_frac = fr.trim(rgba)
         self._show_preview()
+        self.header.state_changed.emit()
         self._retouch_ui()
         if self.dst is None:
             return
@@ -339,14 +340,7 @@ class FragmentTab(QWidget, UndoMixin):
             self.commit("фрагмент")
 
     def _show_preview(self):
-        a = self.cur_rgba
-        h, w = a.shape[:2]
-        yy, xx = np.mgrid[:h, :w]
-        bg = np.where(((yy // 8 + xx // 8) % 2)[..., None] == 0, 240, 210).astype(np.float32)
-        al = a[..., 3:4] / 255.0
-        img = (bg * (1 - al) + a[..., :3] * al).astype(np.uint8)
-        pm = np_to_pixmap(img)
-        self.lbl_prev.setPixmap(pm.scaled(self.lbl_prev.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        show_ink_sample(self.lbl_prev, self.cur_rgba, checkered=True)
 
     # ---------- ручная доработка ----------
     def _retouch_ui(self):

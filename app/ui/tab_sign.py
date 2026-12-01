@@ -4,8 +4,8 @@ from __future__ import annotations
 import os
 
 import pymupdf
-from PySide6.QtCore import QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QIcon, QPixmap
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QIcon, QPixmap, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QHBoxLayout,
                                QLabel, QProgressDialog, QRadioButton, QSlider, QSplitter, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
@@ -22,7 +22,7 @@ from .chrome import Collapsible, DropZone, ScreenHeader
 from .preview import open_preview
 from .templbar import NONE, TemplateBar
 from .thumbs import ThumbLoader, page_pixmap, placeholder_icon, visible_rows
-from .widgets import (try_open_pdf, open_folder, PageView, ask_open_pdf, ask_save, big_button, error, info, np_to_pixmap, zoom_bar, card, progress_window)
+from .widgets import (show_ink_sample, try_open_pdf, open_folder, PageView, ask_open_pdf, ask_save, big_button, error, info, np_to_pixmap, zoom_bar, card, progress_window)
 
 HELP = ("1) Откройте PDF-источник и PDF назначения.  2) Сопоставьте страницы: вручную в таблице или кнопкой "
         "«Распознать номера» (сначала задайте зелёную «зону номера» на обоих файлах).  3) Красная рамка — откуда "
@@ -46,6 +46,7 @@ class SignTab(QWidget, UndoMixin):
         self.conf: list = []
         self._loading = False
         self._recog = None          # текущее распознавание номеров (Task) — чтобы не применить устаревший результат
+        self._source_choices = None
         self.loader: ThumbLoader | None = None
         s = settings()
         self.zone_act = load_rect("sign/zone_act", DEFAULT_ZONE_ACT)
@@ -213,41 +214,37 @@ class SignTab(QWidget, UndoMixin):
     # ---------- загрузка ----------
     def open_acts(self, path: str = "") -> bool:
         path = path or ask_open_pdf(self, "PDF-источник")
-        if path:
-            doc = try_open_pdf(self, path)
-            if doc is None:
-                return False
-            if self.job and not confirm_discard(self, "пары страниц и рамки"):
-                doc.close()
-                return False
-            self._cancel_recognize()
-            old, self.acts_path, self.acts = self.acts, path, doc
-            self._close_doc(old)
-            self.dz_acts.set_loaded(f"{os.path.basename(path)} · {len(self.acts)} стр.")
-            self.nums_act = []
-            self.page_tpl = {"act": {}, "rec": {}}
-            self.rebuild()
-            return True
-        return False
+        return bool(path) and self._open_documents(acts=path)
 
     def open_receipts(self, path: str = "") -> bool:
         path = path or ask_open_pdf(self, "PDF назначения")
-        if path:
-            doc = try_open_pdf(self, path)
-            if doc is None:
-                return False
-            if self.job and not confirm_discard(self, "пары страниц и рамки"):
-                doc.close()
-                return False
-            self._cancel_recognize()
-            old, self.rec_path, self.rec = self.rec, path, doc
+        return bool(path) and self._open_documents(receipts=path)
+
+    def _open_documents(self, acts=None, receipts=None):
+        # Обе части пары должны открыться до замены любой из них.
+        source = try_open_pdf(self, acts) if acts else None
+        if acts and source is None:
+            return False
+        target = try_open_pdf(self, receipts) if receipts else None
+        if (receipts and target is None) or (self.job and not confirm_discard(self, "пары страниц и рамки")):
+            for doc in (source, target):
+                if doc is not None:
+                    doc.close()
+            return False
+        self._cancel_recognize()
+        if source is not None:
+            old, self.acts_path, self.acts = self.acts, acts, source
             self._close_doc(old)
-            self.dz_rec.set_loaded(f"{os.path.basename(path)} · {len(self.rec)} стр.")
+            self.dz_acts.set_loaded(f"{os.path.basename(acts)} · {len(source)} стр.")
+            self.nums_act = []
+        if target is not None:
+            old, self.rec_path, self.rec = self.rec, receipts, target
+            self._close_doc(old)
+            self.dz_rec.set_loaded(f"{os.path.basename(receipts)} · {len(target)} стр.")
             self.nums_rec = []
-            self.page_tpl = {"act": {}, "rec": {}}
-            self.rebuild()
-            return True
-        return False
+        self.page_tpl = {"act": {}, "rec": {}}
+        self.rebuild()
+        return True
 
     def _cancel_recognize(self):
         if self._recog is not None:
@@ -278,6 +275,12 @@ class SignTab(QWidget, UndoMixin):
                                    sensitivity=float(s.value("sign/sens", 50)) / 100,
                                    uniform_color=str(s.value("sign/keep", "true")) != "true")
         self.conf = [None] * len(self.rec)
+        choices = QStandardItemModel(self)
+        choices.appendRow(QStandardItem("— не переносить —"))
+        for a in range(len(self.acts)):
+            choice = QStandardItem(f"Источник, стр. {a + 1}")
+            choice.setData(a, Qt.UserRole)
+            choices.appendRow(choice)
         self.table.setRowCount(len(self.rec))
         ph = placeholder_icon()
         for i in range(len(self.rec)):
@@ -289,22 +292,24 @@ class SignTab(QWidget, UndoMixin):
                 x.setFlags(x.flags() & ~Qt.ItemIsEditable)
                 self.table.setItem(i, c, x)
             cb = QComboBox()
-            cb.addItem("— не переносить —", None)
-            for a in range(len(self.acts)):
-                cb.addItem(f"Источник, стр. {a + 1}", a)
+            cb.setModel(choices)
             m = self.job.mapping[i]
             cb.setCurrentIndex(0 if m is None else m + 1)
             cb.currentIndexChanged.connect(lambda _=0, row=i, c=cb: self.map_changed(row, c))
             self.table.setCellWidget(i, C_ACT, cb)
+        if self._source_choices is not None:
+            self._source_choices.deleteLater()
+        self._source_choices = choices
         self._loading = False
         if self.loader:
             self.loader.stop()
         self.loader = ThumbLoader(self.rec_path, 25)
         self.loader.ready.connect(self.thumb_ready)
         self.refresh_marks()
-        self.table.setCurrentCell(0, C_ACT)
+        with QSignalBlocker(self.table):
+            self.table.setCurrentCell(0, C_ACT)
         self.show_row(0)
-        QTimer.singleShot(0, self.request_thumbs)
+        QTimer.singleShot(0, self, self.request_thumbs)
         self.reset_undo()
 
     def request_thumbs(self, *_):
@@ -317,23 +322,31 @@ class SignTab(QWidget, UndoMixin):
 
     def set_mapping(self, mapping):
         """Для тестов/скриптов: задать соответствие (0-based, None — пусто)."""
-        for i, m in enumerate(mapping):
-            self.table.cellWidget(i, C_ACT).setCurrentIndex(0 if m is None else m + 1)
+        for i, m in enumerate(mapping[:self.table.rowCount()]):
+            cb = self.table.cellWidget(i, C_ACT)
+            with QSignalBlocker(cb):
+                cb.setCurrentIndex(m + 1 if m is not None and 0 <= m < len(self.acts) else 0)
+            if self.job.mapping[i] != cb.currentData():
+                self.job.mapping[i] = cb.currentData()
+                self.conf[i] = None
+        self.refresh_marks()
+        self.show_row(self.table.currentRow())
+        self.commit("соответствие страниц")
 
     def map_changed(self, row, cb):
         if self._loading:
             return
         self.job.mapping[row] = cb.currentData()
         self.conf[row] = None
-        self.refresh_marks()
+        self.refresh_marks([row])
         if row == self.table.currentRow():
             self.show_row(row)
         self.commit("соответствие")
 
-    def refresh_marks(self):
+    def refresh_marks(self, rows=None):
         if not self.job:
             return
-        for r in range(self.table.rowCount()):
+        for r in range(self.table.rowCount()) if rows is None else rows:
             m = self.job.mapping[r]
             rn = self.nums_rec[r].text if r < len(self.nums_rec) else ""
             an = self.nums_act[m].text if (m is not None and m < len(self.nums_act)) else ""
@@ -445,11 +458,13 @@ class SignTab(QWidget, UndoMixin):
 
     def accept_files(self, paths: list[str]):
         """Файлы, брошенные на экран: первый — источник (если ещё нет), затем назначение."""
-        for p in paths[:2]:
-            if self.acts is None or (len(paths) == 2 and p == paths[0]):
-                self.open_acts(p)
+        if len(paths) >= 2:
+            self._open_documents(paths[0], paths[1])
+        elif paths:
+            if self.acts is None:
+                self.open_acts(paths[0])
             else:
-                self.open_receipts(p)
+                self.open_receipts(paths[0])
 
     def tour_steps(self):
         from .tour import Step
@@ -516,7 +531,7 @@ class SignTab(QWidget, UndoMixin):
     # ---------- для пакетного режима ----------
     def load_pair(self, acts: str, receipts: str, template: str | None = None, mapping=None,
                   src_overrides=None, dst_overrides=None, reviewed_settings=None):
-        if not (self.open_acts(acts) and self.open_receipts(receipts)):
+        if not self._open_documents(acts, receipts):
             return False
         self.tbar.reload(template or NONE)
         if template:
@@ -556,7 +571,7 @@ class SignTab(QWidget, UndoMixin):
         self.view_act.active = self.view_rec.active = key
 
     def show_row(self, r):
-        if not self.job or r is None or r < 0:
+        if self._loading or not self.job or r is None or not 0 <= r < len(self.job.mapping):
             return
         self._loading = True
         a = self.job.mapping[r]
@@ -630,12 +645,7 @@ class SignTab(QWidget, UndoMixin):
         rgba = sig.preview_cut(self.job, self.acts, a, src, 110)
         if rgba.size == 0:
             return
-        # показываем на белом фоне
-        import numpy as np
-        al = rgba[..., 3:4].astype(np.float32) / 255
-        rgb = (255 * (1 - al) + rgba[..., :3] * al).astype(np.uint8)
-        pm = np_to_pixmap(rgb)
-        self.lbl_ink.setPixmap(pm.scaled(self.lbl_ink.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        show_ink_sample(self.lbl_ink, rgba)
 
     def reset_rects(self):
         if self.job:
@@ -655,6 +665,7 @@ class SignTab(QWidget, UndoMixin):
             act = job.mapping[index]
             if job is self.job:
                 self._reviewed = True
+                self.header.state_changed.emit()
             return pixmap, "Без переноса" if act is None else f"Область из источника, стр. {act + 1}"
 
         open_preview(self, "Предпросмотр результата", "ReceiptPreview", "Страница", len(self.rec), render)

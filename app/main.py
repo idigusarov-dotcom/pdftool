@@ -128,8 +128,12 @@ class MainWindow(QMainWindow):
         if IS_MAC:
             self._build_menubar()
             self.macify()
-        self._step_timer = QTimer(self, interval=400, timeout=self.refresh_steps)
-        self._step_timer.start()
+        self._step_timer = QTimer(self, singleShot=True, timeout=self.refresh_steps)
+        for tab in self.all_tabs():
+            tab.undo_stack.indexChanged.connect(self.schedule_refresh)
+            tab.header.state_changed.connect(self.schedule_refresh)
+        self._close_after_batch = False
+        self.batch.finished.connect(self._batch_finished)
         self._build_workspaces()
         self.resize(1366, 768)
         self.show_screen(self.home)
@@ -454,13 +458,16 @@ class MainWindow(QMainWindow):
         if key in NAV_MORE and not self.more_tools.isChecked():
             self.show_more_tools(True, remember=False)
         self.nav[key].setChecked(True)
-        self.refresh_workspaces()
         self.save_action.setEnabled(hasattr(self.current(), "btn_save"))
         self._sync_history_buttons()
         self.refresh_steps()
         if key == "help":
             self.helppage.refresh()
         QTimer.singleShot(300, self, lambda: self.offer_tour(key))
+
+    def schedule_refresh(self, *_):
+        if isValid(self._step_timer):
+            self._step_timer.start(0)
 
     def refresh_steps(self):
         self.refresh_workspaces()
@@ -699,32 +706,45 @@ class MainWindow(QMainWindow):
                           f"Журнал: {log_file() or 'недоступен'}\nПапка данных: {data_dir()}\n\n"
                           "Шрифт Inter (SIL OFL 1.1), иконки Lucide (ISC).")
 
+    def _batch_finished(self):
+        if self._close_after_batch:
+            QTimer.singleShot(0, self, self.close)
+
     def closeEvent(self, e):
-        if self.batch.running:
-            ans = QMessageBox.question(self, "Идёт обработка пакета",
-                                       "Пакет ещё обрабатывается. Остановить и закрыть программу?\n"
-                                       "Готовые файлы останутся, недоделанный не сохранится.",
-                                       QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-            if ans != QMessageBox.Yes:
-                e.ignore()
-                return
-            from PySide6.QtCore import QThreadPool
-            self.batch.cancel()
-            QThreadPool.globalInstance().waitForDone(60000)
-            for t in self.all_tabs():
-                t.undo_stack.setClean()
         names = {self.sign: "Перенос областей", self.batch: "Много файлов", self.sort: "Сортировка", self.image: "Картинка",
                  self.pages: "Страницы", self.text: "Текст", self.fragment: "Вырезать и перенести", self.compress: "Сжатие"}
         dirty = [names[t] for t in self.all_tabs() if t.is_dirty()]
-        if dirty:
-            ans = QMessageBox.question(
-                self, "Есть несохранённые изменения",
-                "Изменения не сохранены на экранах:\n• " + "\n• ".join(dirty) + "\n\nВсё равно закрыть программу?",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-            if ans != QMessageBox.Yes:
+        details = "Несохранённые изменения на экранах:\n• " + "\n• ".join(dirty) if dirty else ""
+        if self._close_after_batch and self.batch.running:
+            e.ignore()
+            return
+        if not self._close_after_batch and (self.batch.running or dirty):
+            title = "Идёт обработка пакета" if self.batch.running else "Есть несохранённые изменения"
+            question = ("Остановить пакет и закрыть программу? Готовые файлы сохранятся."
+                        if self.batch.running else "Закрыть программу?")
+            answer = QMessageBox.question(self, title, "\n\n".join(filter(None, [details, question])),
+                                          QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer != QMessageBox.Yes:
                 e.ignore()
                 return
-        for tab in (self.pages, self.sort):
+            if self.batch.running:
+                self._close_after_batch = True
+                self.setEnabled(False)
+                self.batch.cancel(closing=True)
+                e.ignore()
+                return
+        if self._close_after_batch:
+            self._close_after_batch = False
+            self.setEnabled(True)
+        self.sign._cancel_recognize()
+        if self.sort._reading is not None:
+            self.sort._reading.cancelled = True
+            self.sort._reading = None
+        self.sign._ink_timer.stop()
+        self.fragment._timer.stop()
+        self.text.thumb_timer.stop()
+        self._step_timer.stop()
+        for tab in (self.pages, self.sort, self.sign):
             if tab.loader is not None:
                 tab.loader.stop()
                 tab.loader = None

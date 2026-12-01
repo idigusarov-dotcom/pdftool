@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import csv
+import os
+import tempfile
+from contextlib import suppress
 import re
 from collections import Counter
 from typing import Optional
@@ -60,9 +63,19 @@ def export_sorted(src_path: str, values: list[Optional[str]], out_path: str, des
 
 def export_csv(values: list[Optional[str]], out_path: str, descending=False) -> None:
     dup = duplicates(values)
-    with open(out_path, "w", newline="", encoding="utf-8-sig") as f:
-        w = csv.writer(f, delimiter=";")
-        w.writerow(["№ п/п", "Номер / метка", "Исходная страница", "Повтор"])
-        for n, i in enumerate(sorted_order(values, descending), 1):
-            v = (values[i] or "").strip()
-            w.writerow([n, v, i + 1, "да" if v in dup else ""])
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=os.path.dirname(os.path.abspath(out_path)),
+                                         prefix="~pdftool.", suffix=".tmp", delete=False,
+                                         newline="", encoding="utf-8-sig") as f:
+            temp_path = f.name
+            w = csv.writer(f, delimiter=";")
+            w.writerow(["№ п/п", "Номер / метка", "Исходная страница", "Повтор"])
+            for n, i in enumerate(sorted_order(values, descending), 1):
+                v = (values[i] or "").strip()
+                w.writerow([n, v, i + 1, "да" if v in dup else ""])
+        os.replace(temp_path, out_path)
+    finally:
+        if temp_path is not None:
+            with suppress(FileNotFoundError):
+                os.unlink(temp_path)

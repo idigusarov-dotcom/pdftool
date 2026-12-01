@@ -36,10 +36,12 @@ LEVELS = {
 DEFAULT_LEVEL = "medium"
 
 
-def _image_usage(doc: pymupdf.Document) -> dict[int, tuple[int, float]]:
+def _image_usage(doc: pymupdf.Document, progress=None) -> dict[int, tuple[int, float]]:
     """xref картинки → (страница, наибольшая площадь показа в кв. дюймах)."""
     use: dict[int, tuple[int, float]] = {}
     for pno, page in enumerate(doc):
+        if progress:
+            progress(pno, 2 * len(doc))
         for info in page.get_image_info(xrefs=True):
             x = info.get("xref", 0)
             if not x:
@@ -95,12 +97,12 @@ def compress(path: str, out_path: str, level: str = DEFAULT_LEVEL,
     before = os.path.getsize(path)
     doc = open_pdf(path)
     try:
-        use = _image_usage(doc)
+        use = _image_usage(doc, progress)
         changed = 0
         items = sorted(use.items())
         for i, (xref, (pno, area)) in enumerate(items):
             if progress:
-                progress(i, len(items))
+                progress(len(items) + i, 2 * len(items))
             try:
                 new = _recode(doc, xref, area, lv)
             except (RuntimeError, ValueError, OSError):

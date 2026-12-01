@@ -47,11 +47,11 @@ class ThumbLoader(QObject):
 
     def request(self, indices):
         with self._cv:
-            for i in indices:
-                if i not in self._seen:
-                    self._seen.add(i)
-                    self._stack.append(i)
-            self._cv.notify()
+            # Очередь отражает текущий вид. Далеко прокрученные страницы ещё можно
+            # запросить заново, когда пользователь к ним вернётся.
+            self._stack = list(dict.fromkeys(i for i in indices if i not in self._seen))
+            if self._stack:
+                self._cv.notify()
 
     def stop(self):
         with self._cv:
@@ -72,8 +72,9 @@ class ThumbLoader(QObject):
                 if self._stop:
                     break
                 i = self._stack.pop()
+                self._seen.add(i)
             try:
-                arr = np.ascontiguousarray(render_page(doc, i, self.dpi))
+                arr = np.ascontiguousarray(render_page(doc, i, self.dpi, max_side=300))
                 h, w = arr.shape[:2]
                 img = QImage(arr.data, w, h, 3 * w, QImage.Format_RGB888).copy()
             except Exception:  # noqa: BLE001

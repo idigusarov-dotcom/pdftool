@@ -70,6 +70,7 @@ class CompressTab(QWidget, UndoMixin):
 
         self.btn_save = big_button("Сжать и сохранить…", self.save, primary=True, icon_name="file-down",
                                    tip="Сохранить уменьшенную копию PDF рядом с исходным")
+        self.btn_save.setEnabled(False)
         outer.addWidget(self.btn_save)
 
         # итог: было → стало
@@ -149,16 +150,15 @@ class CompressTab(QWidget, UndoMixin):
             return
         try:
             self.pages = doc.page_count
-            n_img = len({x[0] for p in doc for x in p.get_images(full=True)})
         finally:
             doc.close()
         self.path = path
+        self.btn_save.setEnabled(True)
         self._saved = False
         self.result.hide()
         self.dz.set_loaded(os.path.basename(path))
         size = cz.human_size(os.path.getsize(path))
-        self.lbl_file.setText(f"Сейчас: {size} · страниц: {self.pages} · картинок (сканов): {n_img}"
-                              + ("" if n_img else " — сжимать нечего, в файле только текст и линии."))
+        self.lbl_file.setText(f"Сейчас: {size} · страниц: {self.pages}")
 
     def save(self, out: str = ""):
         if not self.path:
@@ -184,8 +184,9 @@ class CompressTab(QWidget, UndoMixin):
         before, after = rep["before"], rep["after"]
         self.result.show()
         self.lbl_warn.hide()
-        if not rep["saved"]:
-            self._saved = False
+        self._saved = rep["saved"]
+        self.header.state_changed.emit()
+        if not self._saved:
             self.last_out = self.path
             self.lbl_sizes.setText("Меньше не стало")
             self.lbl_detail.setText(f"Файл {cz.human_size(before)} уже хорошо сжат для этой степени. "

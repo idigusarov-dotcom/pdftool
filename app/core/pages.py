@@ -142,7 +142,7 @@ def parse_ranges(text: str, n_pages: int) -> list[list[int]]:
     return groups
 
 
-def split(path: str, groups: list[list[int]], out_dir: str, progress=None) -> list[str]:
+def split(path: str, groups: list[list[int]], out_dir: str, progress=None, *, order=None, rotations=None) -> list[str]:
     src = open_pdf(path)
     base = os.path.splitext(os.path.basename(path))[0]
     outs = []
@@ -152,8 +152,16 @@ def split(path: str, groups: list[list[int]], out_dir: str, progress=None) -> li
                 progress(k, len(groups))
             out = pymupdf.open()
             try:
-                _copy_pages(out, src, os.path.basename(path), g)
-                _carry_over(out, src, g, files=False)
+                if order is not None and any(i < 0 or i >= len(order) for i in g):
+                    raise PdfError("Выберите страницы в пределах документа.")
+                originals = [order[i] for i in g] if order is not None else g
+                _copy_pages(out, src, os.path.basename(path), originals)
+                _carry_over(out, src, originals, files=False)
+                for page_index, source_index in enumerate(originals):
+                    angle = (rotations or {}).get(source_index, 0)
+                    if angle:
+                        page = out[page_index]
+                        page.set_rotation((page.rotation + angle) % 360)
                 name = f"{base}_стр{g[0] + 1}" + (f"-{g[-1] + 1}" if len(g) > 1 else "") + ".pdf"
                 op = os.path.join(out_dir, name)
                 k2 = 2

@@ -87,6 +87,30 @@ def np_to_pixmap(arr: np.ndarray) -> QPixmap:
     return QPixmap.fromImage(img.copy())
 
 
+def show_ink_sample(label, rgba: np.ndarray, *, checkered=False):
+    """Сначала уменьшаем чернила до размера образца. Фон рисуем только в пределах метки."""
+    rgba = np.ascontiguousarray(rgba)
+    h, w = rgba.shape[:2]
+    image = QImage(rgba.data, w, h, rgba.strides[0], QImage.Format_RGBA8888)
+    ratio = label.devicePixelRatioF()
+    small = image.scaled(label.contentsRect().size() * ratio, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    if small.isNull():
+        label.clear()
+        return
+    result = QPixmap(small.size())
+    result.fill(QColor("#f0f0f0") if checkered else Qt.white)
+    painter = QPainter(result)
+    if checkered:
+        cell = max(1, round(8 * ratio))
+        for y in range(0, result.height(), cell):
+            for x in range(cell if y // cell % 2 == 0 else 0, result.width(), cell * 2):
+                painter.fillRect(x, y, cell, cell, QColor("#d2d2d2"))
+    painter.drawImage(0, 0, small)
+    painter.end()
+    result.setDevicePixelRatio(ratio)
+    label.setPixmap(result)
+
+
 def ask_open_pdf(parent: QWidget, title="Выберите PDF") -> str:
     from .infra import last_dir, remember_dir
     p, _ = QFileDialog.getOpenFileName(parent, title, last_dir(), "PDF (*.pdf)")

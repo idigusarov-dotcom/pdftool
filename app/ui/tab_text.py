@@ -609,7 +609,6 @@ class TextTab(QWidget, UndoMixin):
         self.refresh_steps()
 
     def refresh_steps(self):
-        # Шаги сверху обновляются по таймеру раз в 0,4 с; после открытия файла показываем сразу.
         if self.header.steps.items:
             self.header.steps.set_done(self.step_index())
 

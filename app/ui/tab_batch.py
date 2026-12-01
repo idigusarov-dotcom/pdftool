@@ -5,7 +5,7 @@ import copy
 import os
 import re
 
-from PySide6.QtCore import QSize, Qt, QUrl
+from PySide6.QtCore import QSize, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
                                QListWidget, QListWidgetItem, QMessageBox, QProgressBar, QPushButton, QStyledItemDelegate, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout,
@@ -141,6 +141,8 @@ class PairFilesDialog(QDialog):
 
 
 class BatchTab(QWidget, UndoMixin):
+    finished = Signal()
+
     def __init__(self, sign_tab=None, show_sign=None):
         super().__init__()
         self.init_undo()
@@ -150,6 +152,7 @@ class BatchTab(QWidget, UndoMixin):
         self.status: list[str] = []
         self._review_item = None
         self.task = None
+        self._closing = False
         self.last_results: list[dict] = []
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 18, 24, 16)
@@ -239,6 +242,7 @@ class BatchTab(QWidget, UndoMixin):
 
     def _set_running(self, on: bool):
         self.running = on
+        self.header.state_changed.emit()
         self.table.setEnabled(not on)
         self.dz.setEnabled(not on)
         self.btn_cancel.setEnabled(on)
@@ -570,6 +574,7 @@ class BatchTab(QWidget, UndoMixin):
                 return
         items = copy.deepcopy([self.items[row] for row in rows])
         temps = tp.load_all()
+        self._closing = False
         self._set_running(True)
         self.bar.setValue(0)
 
@@ -582,17 +587,22 @@ class BatchTab(QWidget, UndoMixin):
             self.last_results = sorted(previous + results, key=lambda r: r["pair"])
             self._set_running(False)
             self.fill()
-            self.show_summary(self.last_results)
+            if not self._closing:
+                self.show_summary(self.last_results)
+            self.finished.emit()
 
         def fail(msg):
             self.task = None
             self._set_running(False)
-            error(self, "Нельзя начать обработку: " + msg)
+            if not self._closing:
+                error(self, "Нельзя начать обработку: " + msg)
+            self.finished.emit()
 
         self.task = run_task(lambda prog: batch.run_batch(items, temps, prog, pair_numbers=[row + 1 for row in rows]), done, fail,
                              lambda i, n: self.bar.setValue(int(100 * i / max(n, 1))))
 
-    def cancel(self):
+    def cancel(self, *, closing=False):
+        self._closing = closing
         if self.task:
             self.task.cancelled = True
             self.btn_cancel.setEnabled(False)
