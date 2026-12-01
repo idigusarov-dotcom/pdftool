@@ -254,4 +254,14 @@ def insert_png(page: pymupdf.Page, display_rect: pymupdf.Rect, png: bytes, mask:
     display_rect — в координатах отображаемой (повёрнутой) страницы."""
     rot = page.rotation % 360
     target = display_rect * page.derotation_matrix if rot else display_rect
-    page.insert_image(target, stream=png, mask=mask, keep_proportion=False, overlay=True, rotate=rot)
+    xref = page.insert_image(target, stream=png, mask=mask, keep_proportion=False, overlay=True, rotate=rot)
+    if mask is not None:
+        _smask_device_gray(page.parent, xref)
+
+
+def _smask_device_gray(doc: pymupdf.Document, xref: int) -> None:
+    """Отдельную маску (mask=…) PyMuPDF 1.28 и 2.1 записывают с /ColorSpace ICCBased, а по стандарту PDF у SMask
+    должен быть /DeviceGray: poppler (и всё, что на нём) пишет «Bad image parameters» и не рисует вставку."""
+    kind, val = doc.xref_get_key(xref, "SMask")
+    if kind == "xref":
+        doc.xref_set_key(int(val.split()[0]), "ColorSpace", "/DeviceGray")
