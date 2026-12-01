@@ -304,6 +304,7 @@ class FragmentTab(QWidget, UndoMixin):
         return self.cb_mode.currentData(), self.sl_sens.value() / 100, self.chk_keep.isChecked()
 
     def recut(self, keep_dst: NRect | None = None):
+        self._timer.stop()
         nr = self.view_src.get_nrect()
         if self.src is None or nr is None:
             return
@@ -396,7 +397,6 @@ class FragmentTab(QWidget, UndoMixin):
     # ---------- список ----------
     def current_placement(self) -> fr.Placement | None:
         if self._timer.isActive():
-            self._timer.stop()
             self.recut()
         s, d = self.view_src.get_nrect(), self.view_dst.get_nrect()
         if self.src is None or self.dst is None or s is None or d is None or self.cur_rgba is None:
