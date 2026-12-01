@@ -237,6 +237,42 @@ def test_dialog_erase_restore_undo_redo_reset(src):
     assert dlg.view.radius < 14
 
 
+def test_cursor_colors_are_per_tool_and_survive_reopening(src, tmp_path, monkeypatch):
+    from PySide6.QtCore import QSettings
+    from PySide6.QtGui import QColor
+    from app.ui import retouch_dialog, style
+
+    prefs = QSettings(str(tmp_path / "preferences.ini"), QSettings.IniFormat)
+    prefs.setValue("retouch/cursor/erase", "invalid")
+    monkeypatch.setattr(retouch_dialog, "settings", lambda: prefs)
+    selected = iter([QColor("#f8c010"), QColor("#18bb78"), QColor()])
+    initial = []
+
+    def pick_color(current, parent, title):
+        initial.append(current.name())
+        return next(selected)
+
+    monkeypatch.setattr(retouch_dialog.QColorDialog, "getColor", pick_color)
+    dlg = _dialog(src, EDITS)
+    before = dlg.composed().copy()
+    dlg.btn_cursor_color.click()
+    assert dlg.view.cursor_item.pen().color().name() == "#f8c010"
+    dlg.btn_restore.click()
+    dlg.btn_cursor_color.click()
+    dlg.btn_cursor_color.click()  # Отмена в палитре
+    assert dlg.view.cursor_item.pen().color().name() == "#18bb78"
+    assert initial == ["#e53935", QColor(style.colors()["accent"]).name(), "#18bb78"]
+    assert dlg.strokes() == EDITS and dlg.pos == 0
+    assert np.array_equal(dlg.composed(), before)
+    dlg.close()
+
+    reopened = _dialog(src)
+    assert reopened.view.cursor_item.pen().color().name() == "#f8c010"
+    reopened.btn_restore.click()
+    assert reopened.view.cursor_item.pen().color().name() == "#18bb78"
+    reopened.close()
+
+
 def test_pinch_in_retouch_dialog(src):
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QNativeGestureEvent, QPointingDevice

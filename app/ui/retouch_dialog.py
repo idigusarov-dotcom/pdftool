@@ -7,14 +7,15 @@ from __future__ import annotations
 
 import numpy as np
 from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QKeySequence, QPainter, QPen, QShortcut
-from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QDialog, QGraphicsEllipseItem, QGraphicsPixmapItem,
+from PySide6.QtGui import QColor, QKeySequence, QPainter, QPen, QShortcut
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QColorDialog, QDialog, QGraphicsEllipseItem, QGraphicsPixmapItem,
                                QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel, QPushButton, QSlider,
                                QVBoxLayout)
 
 from ..core import fragment as fr
 from ..core import retouch as rt
 from . import style
+from .infra import settings
 from .widgets import big_button, np_to_pixmap
 
 DLG_DPI = 200
@@ -50,11 +51,10 @@ class RetouchView(QGraphicsView):
         self.radius = BRUSH_DEFAULT
         self.setMinimumSize(320, 200)
 
-    def set_cursor_color(self, color: str):
-        pen = QPen(QColor(color), 1.5)
+    def set_cursor_color(self, color: QColor):
+        pen = QPen(color, 1.5)
         pen.setCosmetic(True)
         self.cursor_item.setPen(pen)
-        self.cursor_item.setBrush(QBrush(QColor(color).lighter(150), Qt.NoBrush))
 
     def place_cursor(self, p: QPointF):
         r = self.radius
@@ -174,21 +174,26 @@ class RetouchDialog(QDialog):
         for b in (self.btn_erase, self.btn_restore):
             self.grp.addButton(b)
             tools.addWidget(b)
-        self.grp.buttonToggled.connect(lambda *_: self._tool_changed())
-        tools.addSpacing(10)
-        tools.addWidget(QLabel("Размер:"))
+        self.grp.buttonToggled.connect(lambda _, checked: checked and self._tool_changed())
+        tools.addStretch(1)
+        self.chk_orig = QCheckBox("Исходник под фрагментом")
+        self.chk_orig.setToolTip("Бледно показать исходный скан под фрагментом, чтобы видеть, что можно вернуть (O)")
+        self.chk_orig.toggled.connect(self._show_orig)
+        tools.addWidget(self.chk_orig)
+        lay.addLayout(tools)
+
+        brush = QHBoxLayout()
+        brush.addWidget(QLabel("Размер кисти"))
         self.sl_size = QSlider(Qt.Horizontal)
         self.sl_size.setRange(BRUSH_MIN, BRUSH_MAX)
         self.sl_size.setValue(BRUSH_DEFAULT)
         self.sl_size.setMinimumWidth(90)
         self.sl_size.setToolTip("Размер кисти: [ — меньше, ] — больше (или Alt + колесо мыши)")
         self.sl_size.valueChanged.connect(self._size_changed)
-        tools.addWidget(self.sl_size, 1)
-        self.chk_orig = QCheckBox("Исходник под фрагментом")
-        self.chk_orig.setToolTip("Бледно показать исходный скан под фрагментом, чтобы видеть, что можно вернуть (O)")
-        self.chk_orig.toggled.connect(self._show_orig)
-        tools.addWidget(self.chk_orig)
-        lay.addLayout(tools)
+        brush.addWidget(self.sl_size, 1)
+        self.btn_cursor_color = big_button("Цвет курсора…", self._choose_cursor_color)
+        brush.addWidget(self.btn_cursor_color)
+        lay.addLayout(brush)
 
         self.view = RetouchView()
         sc = self.view.scene()
@@ -284,7 +289,24 @@ class RetouchDialog(QDialog):
         self._update_cursor_color()
 
     def _update_cursor_color(self):
-        self.view.set_cursor_color("#e53935" if self.tool() == rt.ERASE else style.colors()["accent"])
+        tool = self.tool()
+        default = "#e53935" if tool == rt.ERASE else style.colors()["accent"]
+        color = QColor(str(settings().value(f"retouch/cursor/{tool}", default)))
+        if not color.isValid():
+            color = QColor(default)
+        self.view.set_cursor_color(color)
+        self.btn_cursor_color.setIcon(style.icon("color-swatch", color.name()))
+        title = f"Цвет курсора — {self.grp.checkedButton().text()}"
+        self.btn_cursor_color.setAccessibleName(title)
+        self.btn_cursor_color.setToolTip(f"{title} ({color.name()})")
+
+    def _choose_cursor_color(self):
+        tool = self.tool()
+        current = self.view.cursor_item.pen().color()
+        color = QColorDialog.getColor(current, self, self.btn_cursor_color.accessibleName())
+        if color.isValid():
+            settings().setValue(f"retouch/cursor/{tool}", color.name())
+            self._update_cursor_color()
 
     def _size_changed(self, v):
         self.view.radius = v
