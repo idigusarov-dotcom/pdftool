@@ -149,6 +149,11 @@ class RetouchDialog(QDialog):
         self.pos = 0
         self._cur: list = []          # точки текущего мазка (в пикселях фрагмента)
         self._lab_cache = None
+        self._cursor_colors = {}
+        prefs = settings()
+        for tool, default in ((rt.ERASE, "#e53935"), (rt.RESTORE, style.colors()["accent"])):
+            color = QColor(str(prefs.value(f"retouch/cursor/{tool}", default)))
+            self._cursor_colors[tool] = color if color.isValid() else QColor(default)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 14, 16, 14)
@@ -289,11 +294,7 @@ class RetouchDialog(QDialog):
         self._update_cursor_color()
 
     def _update_cursor_color(self):
-        tool = self.tool()
-        default = "#e53935" if tool == rt.ERASE else style.colors()["accent"]
-        color = QColor(str(settings().value(f"retouch/cursor/{tool}", default)))
-        if not color.isValid():
-            color = QColor(default)
+        color = self._cursor_colors[self.tool()]
         self.view.set_cursor_color(color)
         self.btn_cursor_color.setIcon(style.icon("color-swatch", color.name()))
         title = f"Цвет курсора — {self.grp.checkedButton().text()}"
@@ -305,6 +306,7 @@ class RetouchDialog(QDialog):
         current = self.view.cursor_item.pen().color()
         color = QColorDialog.getColor(current, self, self.btn_cursor_color.accessibleName())
         if color.isValid():
+            self._cursor_colors[tool] = color
             settings().setValue(f"retouch/cursor/{tool}", color.name())
             self._update_cursor_color()
 
