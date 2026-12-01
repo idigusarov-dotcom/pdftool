@@ -1,5 +1,6 @@
 """Выгрузка: старые файлы с маской ICCBased чинятся при любом сохранении; пустой фрагмент не сохраняется
 как «поставленный». Все PDF выдуманные."""
+import io
 import os
 import shutil
 import subprocess
@@ -21,9 +22,9 @@ def _scan_jpeg(seed=1):
     for y in range(60, 640, 28):
         a[y:y + 6, 40:460] = 40                                    # «строки текста» скана
     a = np.clip(a + rng.normal(0, 6, a.shape), 0, 255).astype(np.uint8)
-    path = "/tmp/_pdftool_scan_%d.jpg" % os.getpid()
-    Image.fromarray(a).convert("L").save(path, quality=80)   # серый скан
-    return open(path, "rb").read()
+    buf = io.BytesIO()
+    Image.fromarray(a).convert("L").save(buf, "JPEG", quality=80)   # серый скан, в памяти (без /tmp — Windows)
+    return buf.getvalue()
 
 
 def _legacy_pdf(path):
