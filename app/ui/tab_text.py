@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDialog, QDia
                                QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QProgressDialog,
                                QPushButton, QSpinBox, QToolButton, QVBoxLayout, QWidget)
 
+from ..core import ocr
 from ..core import textedit as editor
 from ..core.pdfutil import Cancelled, PdfError, human_error, safe_output_path
 from .chrome import DropZone, FileStartPanel, ScreenHeader
@@ -438,6 +439,9 @@ class TextTab(QWidget, UndoMixin):
         self.source = None
         self.number = 0
         self.edits = []
+        self.turns: dict[int, int] = {}
+        self.opened_layout = None
+        self.page_layout = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 18, 24, 16)
         self.header = ScreenHeader("Текст", "Редактируйте текст на странице, исправляйте сканы и заполняйте формы.",
@@ -461,6 +465,12 @@ class TextTab(QWidget, UndoMixin):
         for key, (name, _) in MODES.items():
             self.mode.addItem(name, key)
         toolbar.addWidget(self.mode)
+        self.btn_left = big_button("Влево", lambda: self.rotate_current(-90), icon_name="rotate-ccw",
+                                   tip="Повернуть эту страницу против часовой стрелки")
+        self.btn_rot = big_button("Вправо", lambda: self.rotate_current(90), icon_name="rotate-cw",
+                                  tip="Повернуть эту страницу по часовой стрелке")
+        toolbar.addWidget(self.btn_left)
+        toolbar.addWidget(self.btn_rot)
         self.query = QLineEdit()
         self.query.setPlaceholderText("Найти текст в документе")
         self.query.setClearButtonEnabled(True)
@@ -511,24 +521,49 @@ class TextTab(QWidget, UndoMixin):
         self.reset_undo()
 
     def get_state(self):
-        return tuple(self.edits)
+        return {"edits": tuple(self.edits), "turns": {k: v for k, v in self.turns.items() if v % 360}}
 
-    def set_state(self, edits):
+    def _sync_layout(self):
+        """page_layout для сохранения: поворот с экрана «Страницы» плюс поворот отсюда."""
+        base = self.opened_layout
+        n = len(self.doc) if self.doc is not None else 0
+        if base is None:
+            items = [(i, self.turns.get(i, 0) % 360) for i in range(n)]
+        else:
+            items = [(orig, (rot + self.turns.get(pos, 0)) % 360) for pos, (orig, rot) in enumerate(base)]
+        identity = [i for i, _ in items] == list(range(len(items))) and all(rot % 360 == 0 for _, rot in items)
+        self.page_layout = None if identity else tuple(items)
+
+    def set_state(self, state):
         # Снимок исходника позволяет отменять правки и после перемещения файла на диске.
+        if isinstance(state, dict):
+            edits = list(state["edits"])
+            turns = {int(k): int(v) % 360 for k, v in state.get("turns", {}).items() if int(v) % 360}
+        else:
+            edits = list(state)
+            turns = {k: v for k, v in self.turns.items() if v % 360}
         doc = pdf.open("pdf", self.source)
         try:
+            for index, deg in turns.items():
+                page = doc[index]
+                page.set_rotation((page.rotation + deg) % 360)
             for edit in edits:
                 editor.apply(doc[edit.page], edit)
             self.view.display(doc, self.number)
         except Exception:
             doc.close()
             raise
-        for number in {edit.page for edit in (*self.edits, *edits)}:
-            self.thumbs.item(number).setIcon(QIcon())
+        touched = {edit.page for edit in (*self.edits, *edits)} | set(self.turns) | set(turns)
+        for number in touched:
+            item = self.thumbs.item(number)
+            if item is not None:
+                item.setIcon(QIcon())
         self.thumb_timer.start()
         self.doc.close()
         self.doc = doc
-        self.edits = list(edits)
+        self.edits = edits
+        self.turns = turns
+        self._sync_layout()
         self.update_mode()
 
     def change(self, additions):
@@ -536,6 +571,19 @@ class TextTab(QWidget, UndoMixin):
             self.source = self.doc.tobytes()
         self.set_state(self.edits + additions)
         self.commit("правка текста")
+        self.refresh_steps()
+
+    def rotate_current(self, deg):
+        if self.doc is None:
+            return
+        if self.source is None:
+            self.source = self.doc.tobytes()
+        turns = dict(self.turns)
+        turns[self.number] = (turns.get(self.number, 0) + deg) % 360
+        if turns[self.number] % 360 == 0:
+            turns.pop(self.number, None)
+        self.set_state({"edits": tuple(self.edits), "turns": turns})
+        self.commit("поворот")
         self.refresh_steps()
 
     def accept_files(self, paths):
@@ -572,6 +620,8 @@ class TextTab(QWidget, UndoMixin):
         if self.doc is not None:
             self.doc.close()
         self.path, self.doc, self.stamp, self.source = path, doc, stamp, None
+        self.turns = {}
+        self.opened_layout = layout
         self.page_layout = layout
         self.number = number
         self.edits = []
@@ -594,7 +644,8 @@ class TextTab(QWidget, UndoMixin):
         ready = self.doc is not None
         self.editor.setVisible(ready)
         self.start.setVisible(not ready)
-        for widget in (self.mode, self.query, self.btn_search, self.btn_save, self.page_num):
+        for widget in (self.mode, self.query, self.btn_search, self.btn_left, self.btn_rot,
+                       self.btn_save, self.page_num):
             widget.setEnabled(ready)
         key = self.mode.currentData()
         self.view.mode = key
@@ -736,9 +787,20 @@ class TextTab(QWidget, UndoMixin):
                 progress.setValue(page.number)
                 if progress.wasCanceled():
                     return
-                for t in editor.spans(page):
-                    for match in pattern.finditer(t.text):
-                        matches.append((page.number, t, match.span()))
+                spans = editor.spans(page)
+                if spans:
+                    for t in spans:
+                        for match in pattern.finditer(t.text):
+                            matches.append((page.number, t, match.span(), "line"))
+                    continue
+                # Скан без текстового слоя: то же распознавание, что у «Исправить скан».
+                progress.setLabelText(f"Распознаю скан, страница {page.number + 1}…")
+                for line in ocr.recognize_lines(page, editor.bounds(page)):
+                    if not line.text.strip():
+                        continue
+                    target = editor.Target(tuple(line.rect), line.text, size=max(line.height, 1.0))
+                    for match in pattern.finditer(line.text):
+                        matches.append((page.number, target, match.span(), "scan"))
         except Exception as exc:
             error(self, human_error(exc))
             return
@@ -746,7 +808,7 @@ class TextTab(QWidget, UndoMixin):
             progress.close()
             progress.deleteLater()
         if not matches:
-            self.hint.setText("Совпадений в текстовом слое нет.")
+            self.hint.setText("Совпадений не найдено.")
             return
         dlg = QDialog(self)
         dlg.setWindowTitle(f"Совпадений в документе — {len(matches)}")
@@ -754,7 +816,7 @@ class TextTab(QWidget, UndoMixin):
         layout = QVBoxLayout(dlg)
         layout.addWidget(QLabel("Выберите совпадение для перехода или отметьте нужные для замены."))
         rows = QListWidget()
-        for num, target, (start, end) in matches:
+        for num, target, (start, end), _kind in matches:
             context = target.text[:start] + "【" + target.text[start:end] + "】" + target.text[end:]
             item = QListWidgetItem(f"Стр. {num+1} · {context}", rows)
             item.setCheckState(Qt.Unchecked)
@@ -770,10 +832,10 @@ class TextTab(QWidget, UndoMixin):
         layout.addLayout(actions)
 
         def jump():
-            num, target, _ = matches[rows.currentRow()]
+            num, target, _, kind = matches[rows.currentRow()]
             dlg.accept()
             self.page_num.setValue(num + 1)
-            self.mode.setCurrentIndex(self.mode.findData("line"))
+            self.mode.setCurrentIndex(self.mode.findData(kind))
             self.edit(target)
 
         def replace():
@@ -782,14 +844,14 @@ class TextTab(QWidget, UndoMixin):
                 message.setText("Отметьте хотя бы одно совпадение.")
                 return
             grouped = {}
-            for num, target, span in selected:
-                grouped.setdefault((num, target), []).append(span)
+            for num, target, span, kind in selected:
+                grouped.setdefault((num, target, kind), []).append(span)
             changes = []
-            for (num, target), ranges in grouped.items():
+            for (num, target, kind), ranges in grouped.items():
                 value = target.text
                 for start, end in reversed(ranges):
                     value = value[:start] + replacement.text() + value[end:]
-                changes.append(editor.Edit(num, "line", target, value, size=target.size, color=target.color))
+                changes.append(editor.Edit(num, kind, target, value, size=target.size, color=target.color))
             try:
                 self.change(changes)
             except Exception as exc:
@@ -809,7 +871,7 @@ class TextTab(QWidget, UndoMixin):
     def step_index(self):
         if self.doc is None:
             return 0
-        if self.edits:
+        if self.edits or self.turns:
             return 2 if self.is_dirty() else 3
         return 1
 
@@ -821,5 +883,6 @@ class TextTab(QWidget, UndoMixin):
                 Step(self.mode, "Выбрать инструмент", "Щёлкните строку или поле формы. Для абзаца и скана обведите область."),
                 Step(self.thumbs, "Страницы", "Выберите страницу по миниатюре или введите её номер внизу."),
                 Step(self.view, "Проверить правку", "После применения правка видна на странице. Кнопка отмены вернёт предыдущий вариант."),
-                Step(self.query, "Найти и заменить", "Введите текст и нажмите Enter. Отметьте совпадения для замены."),
+                Step(self.btn_rot, "Повернуть лист", "Если страница лежит боком, поверните её здесь — так же, как на экране «Страницы»."),
+                Step(self.query, "Найти и заменить", "Введите текст и нажмите Enter. На скане без текстового слоя фраза ищется распознаванием."),
                 Step(self.btn_save, "Сохранить копию", "Сохраните результат под новым именем.")]

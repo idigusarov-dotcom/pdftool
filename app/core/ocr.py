@@ -52,12 +52,18 @@ def _flatten(gray):
 def _otsu(img):
     hist = np.bincount(img.astype(np.uint8).ravel(), minlength=256).astype(np.float64)
     total = hist.sum()
+    if total <= 0:
+        return 0
     w0 = np.cumsum(hist)
     m0 = np.cumsum(hist * np.arange(256))
     w1 = total - w0
     with np.errstate(divide="ignore", invalid="ignore"):
         between = (m0[-1] * w0 / total - m0) ** 2 / (w0 * w1)
-    return int(np.nanargmax(between[:-1]))
+    scores = between[:-1]
+    # Однотонное поле: все оценки порога — NaN, nanargmax бросает «All-NaN slice encountered».
+    if not np.isfinite(scores).any():
+        return 0
+    return int(np.nanargmax(scores))
 
 
 def _despeckle(ink, flat, loose=None):
@@ -174,11 +180,21 @@ def _group_lines(page):
     return result
 
 
+def _content_rect(page):
+    """Страница в координатах без /Rotate — в них хранится рамка с экрана.
+
+    page.rect уже повёрнут. У листа с /Rotate 90 или 270 около трети видимой страницы
+    (левый край при 90°, правый при 270°) в page.rect не попадает, и проверка решала,
+    что выделять нечего, не глядя на пиксели.
+    """
+    return page.rect * page.derotation_matrix
+
+
 def recognize_lines(page, rect) -> list[OcrLine]:
-    r = pdf.Rect(rect) & page.rect
+    r = pdf.Rect(rect) & _content_rect(page)
     if r.is_empty or r.width < 2 or r.height < 2:     # нулевая область или за краем страницы — читать нечего
         return []
-    gray, clip, scale = _render(page, rect)
+    gray, clip, scale = _render(page, r)
     img, angle = prepare(gray)
     with _ocr_page(img) as ocr:
         grouped = _group_lines(ocr[0])

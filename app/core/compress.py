@@ -87,6 +87,39 @@ def _write_jpeg(doc: pymupdf.Document, xref: int, data: bytes, w: int, h: int, c
         doc.xref_set_key(xref, k, v)
 
 
+def render_preview(path: str, page_index: int, level: str = DEFAULT_LEVEL, dpi: int = 110, progress=None):
+    """Одна страница так, как она будет выглядеть после сжатия. Файл не записывается."""
+    from .pdfutil import render_page
+    lv = LEVELS[level]
+    doc = open_pdf(path)
+    try:
+        if page_index < 0 or page_index >= len(doc):
+            raise PdfError("Нет такой страницы.")
+        if progress:
+            progress(0, 1)
+        use = _image_usage(doc)
+        seen: list[int] = []
+        for info in doc[page_index].get_image_info(xrefs=True):
+            xref = info.get("xref") or 0
+            if xref and xref in use and xref not in seen:
+                seen.append(xref)
+        for xref in seen:
+            try:
+                new = _recode(doc, xref, use[xref][1], lv)
+            except (RuntimeError, ValueError, OSError):
+                new = None
+            if new is None:
+                continue
+            old_len = len(doc.xref_stream_raw(xref) or b"")
+            if old_len and len(new[0]) < old_len * 0.9:
+                _write_jpeg(doc, xref, *new)
+        if progress:
+            progress(1, 1)
+        return render_page(doc, page_index, dpi)
+    finally:
+        doc.close()
+
+
 def compress(path: str, out_path: str, level: str = DEFAULT_LEVEL,
              progress: Callable[[int, int], None] | None = None, *, only_if_smaller: bool = False) -> dict:
     """Сжимает PDF в новый файл. progress(i, n) может бросить Cancelled — тогда ничего не сохраняется.

@@ -28,7 +28,9 @@ def test_sort_marks_and_exports_same_page_order(win, tmp_path):
     s.open(path)
     assert s.values_by_page() == ["12А", "2", None, "012а", None]
     s.table.item(2, 1).setText("Раздел 10")
-    s.table.setCurrentCell(1, 1)
+    # Правка метки сразу ставит строку в порядок сохранения, поэтому страницу 1 ищем по номеру, а не по строке.
+    row = next(i for i in range(s.table.rowCount()) if s.table.item(i, 0).data(Qt.UserRole) == 1)
+    s.table.setCurrentCell(row, 1)
     s.direction.setCurrentIndex(1)
     assert s.table.item(s.table.currentRow(), 0).data(Qt.UserRole) == 1
     assert s.issue_pages == {0, 3, 4}
@@ -57,6 +59,57 @@ def test_sort_marks_and_exports_same_page_order(win, tmp_path):
     s.table.item(4, 1).setText("Раздел 2")
     s.direction.setCurrentIndex(0)
     assert [s.table.item(i, 1).text() for i in range(5)] == ["2", "12А", "012а", "Раздел 2", "Раздел 10"]
+
+
+def test_editing_a_label_reorders_like_the_saved_pdf(win, tmp_path):
+    path = make_pdf(tmp_path / "номера.pdf", ["№ 10", "№ 3", "№ 1", ""])
+    s = win.sort
+    win.show_screen(s)
+    s.open(path)
+    assert s.values_by_page() == ["10", "3", "1", None]
+    assert [s.table.item(i, 0).data(Qt.UserRole) for i in range(4)] == [0, 1, 2, 3]
+    s.table.item(0, 1).setText("2")
+    assert [s.table.item(i, 1).text() for i in range(4)] == ["1", "2", "3", ""]
+    assert [s.table.item(i, 0).data(Qt.UserRole) for i in range(4)] == [2, 0, 1, 3]
+    out = str(tmp_path / "порядок.pdf")
+    s.save(out)
+    with pymupdf.open(out) as doc:
+        assert [page.get_text().split()[0] for page in doc] == ["ID2", "ID0", "ID1", "ID3"]
+    s.set_values(["10", "2", "1", None])
+    assert [s.table.item(i, 1).text() for i in range(4)] == ["1", "2", "10", ""]
+
+
+def test_sort_rotate_is_saved_with_the_page(win, tmp_path, monkeypatch):
+    from app.core import numbers
+    from app.core.digits import DigitResult
+    from app.core.pdfutil import render_page
+
+    path = make_pdf(tmp_path / "бок.pdf", ["№ 1", "№ 2"])
+    s = win.sort
+    win.show_screen(s)
+    s.open(path)
+    s.table.setCurrentCell(1, 1)
+    s.rotate_current(90)
+    assert s.doc[1].rotation == 90
+    s.undo_stack.undo()
+    assert s.doc[1].rotation == 0
+    s.rotate_current(270)
+    seen = []
+
+    def wrap(doc, i, dpi=150):
+        seen.append(doc[i].rotation)
+        return render_page(doc, i, dpi)
+
+    monkeypatch.setattr(numbers, "render_page", wrap)
+    monkeypatch.setattr(numbers, "read_best", lambda *a, **k: DigitResult("", 0, 0))
+    numbers.read_document(path, [NRect(0.1, 0.1, 0.3, 0.2)], pages=[1], rotations=dict(s.rotations))
+    assert seen == [270]
+    out = str(tmp_path / "повёрнут.pdf")
+    s.save(out)
+    with pymupdf.open(out) as doc:
+        assert [page.rotation for page in doc] == [0, 270]
+    with pymupdf.open(path) as doc:
+        assert [page.rotation for page in doc] == [0, 0]
 
 
 def test_sort_recognize_uses_template_ink(win, tmp_path, monkeypatch):

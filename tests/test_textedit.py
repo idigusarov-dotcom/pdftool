@@ -19,6 +19,42 @@ def contract(path):
         doc.save(path)
 
 
+@pytest.mark.parametrize("rotation", [90, 180, 270])
+def test_line_edit_on_visible_horizontal(rotation):
+    """Строка, которая на экране горизонтальна, правится, даже если в PDF она не dir (1, 0)."""
+    with pdf.open() as doc:
+        page = doc.new_page(width=500, height=400)
+        page.set_rotation(rotation)
+        box = pdf.Rect(40, 50, 400, 110) * page.derotation_matrix
+        shape = page.new_shape()
+        assert shape.insert_textbox(pdf.Rect(box), "Invoice", fontsize=16, rotate=rotation) >= 0
+        shape.commit()
+        target = text.spans(page)[0]
+        assert target.horizontal
+        text.apply(page, text.Edit(0, "line", target, "Report"))
+        assert page.search_for("Invoice") == []
+        assert page.search_for("Report")
+        line = [b for b in page.get_text("dict")["blocks"] if b.get("lines")][-1]["lines"][0]
+        dx, dy = line["dir"]
+        matrix = page.rotation_matrix
+        vx = matrix.a * dx + matrix.c * dy
+        vy = matrix.b * dx + matrix.d * dy
+        assert abs(vx - 1) < 1e-3 and abs(vy) < 1e-3
+        assert line["spans"][0]["text"] == "Report"
+
+
+def test_pdf_horizontal_line_on_rotated_page_still_edits():
+    """Строка вдоль оси X файла по-прежнему правится, даже если лист уже повёрнут."""
+    with pdf.open() as doc:
+        page = doc.new_page(width=400, height=300)
+        page.insert_text((30, 40), "Invoice", fontsize=14)
+        page.set_rotation(90)
+        target = text.spans(page)[0]
+        assert target.horizontal and tuple(target.writing) == (1, 0)
+        text.apply(page, text.Edit(0, "line", target, "Report"))
+        assert page.search_for("Report") and not page.search_for("Invoice")
+
+
 def test_contract_roundtrip_and_overflow(tmp_path):
     source, out = map(str, (tmp_path / "original.pdf", tmp_path / "edited.pdf"))
     contract(source)
@@ -183,6 +219,66 @@ def test_rotated_region_custom_font_and_checked_matches(win, tmp_path):
     assert line["dir"] == (0, -1)
     assert "Medium" in line["spans"][0]["font"]
     assert line["spans"][0]["text"] == "Новый заголовок"
+
+
+def test_search_on_scan_lists_the_phrase(win, tmp_path):
+    import ocr_samples as samples
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication, QListWidget
+
+    source = str(tmp_path / "скан.pdf")
+    with pdf.open() as doc:
+        samples.scan_page(doc, condition="clean_300")
+        doc.save(source)
+    tab = win.text
+    win.show_screen(tab)
+    assert tab.open(source)
+    assert text.spans(tab.doc[0]) == []
+    tab.query.setText("Invoice")
+    found = {}
+
+    def grab():
+        dialog = QApplication.activeModalWidget()
+        rows = dialog.findChild(QListWidget)
+        found["n"] = rows.count()
+        found["text"] = "\n".join(rows.item(i).text() for i in range(rows.count()))
+        dialog.reject()
+
+    QTimer.singleShot(0, grab)
+    tab.search()
+    assert found.get("n", 0) >= 1
+    assert "Invoice" in found["text"]
+    assert "Стр. 1" in found["text"]
+
+
+def test_text_rotate_survives_undo_and_save(win, tmp_path, monkeypatch):
+    from app.ui import tab_text
+
+    source, out = map(str, (tmp_path / "лист.pdf", tmp_path / "копия.pdf"))
+    with pdf.open() as doc:
+        doc.new_page().insert_text((40, 80), "Invoice", fontsize=16)
+        doc.save(source)
+    tab = win.text
+    win.show_screen(tab)
+    assert tab.open(source)
+    tab.rotate_current(90)
+    assert tab.doc[0].rotation == 90
+    page = tab.doc[0]
+    area = pdf.Rect(70, 80, 320, 140) * page.derotation_matrix
+    tab.change([text.Edit(0, "add", text.Target(tuple(area)), "Note", size=16)])
+    assert tab.doc[0].rotation == 90 and "Note" in tab.doc[0].get_text()
+    win.undo()
+    assert "Note" not in tab.doc[0].get_text() and tab.doc[0].rotation == 90
+    win.undo()
+    assert tab.doc[0].rotation == 0
+    tab.rotate_current(90)
+    monkeypatch.setattr(tab_text, "ask_save", lambda *_: out)
+    tab.btn_save.click()
+    with pdf.open(out) as doc:
+        assert doc[0].rotation == 90
+        assert "Invoice" in doc[0].get_text()
+    with pdf.open(source) as doc:
+        assert doc[0].rotation == 0
 
 
 def test_handoff_keeps_page_changes(win, tmp_path, monkeypatch):

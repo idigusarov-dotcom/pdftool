@@ -348,6 +348,41 @@ def test_fragment_screen_flow(win, tmp_path):
         raise RuntimeError("save over input must be refused")
 
 
+def test_fragment_one_piece_on_listed_pages(win, tmp_path):
+    """Тот же выбор страниц, что у вставки картинки: эта / все / список."""
+    import pymupdf
+    from app.core.pdfutil import NRect
+    src, dst = tmp_path / "откуда.pdf", tmp_path / "куда.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.draw_rect(pymupdf.Rect(70, 80, 200, 150), fill=(0.1, 0.2, 0.8))
+        doc.save(src)
+    with pymupdf.open() as doc:
+        for _ in range(4):
+            doc.new_page()
+        doc.save(dst)
+    f = win.fragment
+    win.show_screen(f)
+    f.open_src(str(src))
+    f.open_dst(str(dst))
+    f.cb_mode.setCurrentIndex(f.cb_mode.findData("none"))
+    f.view_src.set_nrect(NRect(0.08, 0.08, 0.4, 0.24))
+    f.recut()
+    f.r_all.setChecked(True)
+    assert f.target_pages() == [0, 1, 2, 3]
+    f.r_sel.setChecked(True)
+    f.ed_pages.setText("1-2, 4, 2")
+    assert f.target_pages() == [0, 1, 3]
+    f.place_current()
+    assert [p.dst_page for p in f.placed] == [0, 1, 3]
+    out = str(tmp_path / "на_страницах.pdf")
+    f.save(out)
+    with pymupdf.open(out) as doc:
+        images = [len(page.get_images()) for page in doc]
+    assert images[0] >= 1 and images[1] >= 1 and images[3] >= 1
+    assert images[2] == 0
+
+
 def test_fragment_needs_files(win):
     f = win.fragment
     n = len(win._toasts)

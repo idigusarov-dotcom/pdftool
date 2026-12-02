@@ -40,6 +40,57 @@ def test_ocr_lines_keep_positions(rotation):
     assert min(abs(a - b) for a, b in zip(centres, centres[1:])) > 8
 
 
+@pytest.mark.parametrize("rotation", [90, 270])
+def test_rotated_edge_is_read_and_keeps_paper_colour(rotation):
+    """Край листа с /Rotate 90/270 не пересекает page.rect, но это не пустое место."""
+    paper = (232 / 255, 220 / 255, 190 / 255)
+    with pdf.open() as doc:
+        page = doc.new_page(width=595, height=842)
+        page.draw_rect(page.rect, color=None, fill=paper)
+        page.set_rotation(rotation)
+        vis = page.rect
+        if rotation == 90:
+            shown = pdf.Rect(vis.x0 + 4, vis.y0 + 4, vis.x0 + vis.width * 0.2, vis.y1 - 4)
+        else:
+            shown = pdf.Rect(vis.x1 - vis.width * 0.2, vis.y0 + 4, vis.x1 - 4, vis.y1 - 4)
+        area = shown * page.derotation_matrix
+        assert (pdf.Rect(area) & page.rect).is_empty
+        got = text.paper_color(page, area)
+    for channel, expected in zip(got, paper):
+        assert abs(channel - expected) < 0.04
+
+    import io
+    from PIL import Image, ImageDraw, ImageFont
+    face = ImageFont.truetype(samples.INTER, 48)
+    image = Image.new("RGB", (420, 80), "white")
+    ImageDraw.Draw(image).text((8, 12), "EDGEWORD", fill="black", font=face)
+    buf = io.BytesIO()
+    image.save(buf, "PNG")
+    with pdf.open() as doc:
+        page = doc.new_page(width=595, height=842)
+        page.set_rotation(rotation)
+        vis = page.rect
+        if rotation == 90:
+            shown = pdf.Rect(12, 40, vis.width * 0.22, vis.height - 40)
+        else:
+            shown = pdf.Rect(vis.width * 0.78, 40, vis.width - 12, vis.height - 40)
+        area = (shown * page.derotation_matrix).normalize()
+        assert (pdf.Rect(area) & page.rect).is_empty
+        page.insert_image(pdf.Rect(area), stream=buf.getvalue(), rotate=rotation)
+        lines = ocr.recognize_lines(page, tuple(area))
+    assert [line.text for line in lines] == ["EDGEWORD"]
+
+
+def test_blank_ocr_region_is_empty_text():
+    """Однотонный участок не должен показывать ошибку NumPy."""
+    import numpy as np
+    assert ocr._otsu(np.full((24, 24), 232, np.float32)) == 0
+    with pdf.open() as doc:
+        page = doc.new_page()
+        page.draw_rect(pdf.Rect(0, 0, 220, 90), fill=(0.91, 0.86, 0.75))
+        assert ocr.recognize(page, (12, 12, 200, 70)) == ""
+
+
 def test_scan_patch_takes_paper_colour():
     paper = (0.93, 0.89, 0.78)
     with pdf.open() as doc:

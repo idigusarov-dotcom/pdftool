@@ -25,6 +25,10 @@ class Target:
     horizontal: bool = True
     # Узкая полоса пересекает знаки строки, не захватывая выносные элементы соседней.
     cuts: tuple = ()
+    # Точка опоры и направление строки в неповёрнутых координатах. Нужны, чтобы замена
+    # легла вдоль строки, которая на экране горизонтальна, а в PDF идёт не вдоль оси X.
+    origin: tuple | None = None
+    writing: tuple = (1, 0)
 
 
 @dataclass(frozen=True)
@@ -44,6 +48,22 @@ def bounds(page):
     return page.rect * page.derotation_matrix
 
 
+def _reads_across(page, direction) -> bool:
+    """Строку можно править как строку: она идёт вдоль оси X файла или слева направо на экране.
+
+    dir == (1, 0) — направление в неповёрнутом PDF, его правят и на повёрнутом листе.
+    Строка, вставленная так, чтобы читаться горизонтально при /Rotate 90, 180 или 270,
+    имеет другой dir, но на экране это обычная строка — её тоже можно заменить.
+    """
+    if tuple(direction) == (1, 0):
+        return True
+    dx, dy = direction
+    m = page.rotation_matrix
+    vx = m.a * dx + m.c * dy
+    vy = m.b * dx + m.d * dy
+    return abs(vx - 1) <= 1e-3 and abs(vy) <= 1e-3
+
+
 def spans(page):
     flags = pdf.TEXTFLAGS_RAWDICT & ~pdf.TEXT_PRESERVE_IMAGES
     result = []
@@ -61,8 +81,10 @@ def spans(page):
                         continue
                     y = (box.y0 + box.y1) / 2
                     cuts.append(((box.x0 + box.x1) / 2, y))
+                direction = tuple(line["dir"])
                 result.append(Target(tuple(s["bbox"]), text, s["font"], s["size"], s["color"],
-                                     s["origin"][1], tuple(line["dir"]) == (1, 0), tuple(cuts)))
+                                     s["origin"][1], _reads_across(page, direction), tuple(cuts),
+                                     tuple(s["origin"]), direction))
     return result
 
 
@@ -151,6 +173,60 @@ def line_limits(page, target, neighbours):
     return left, right
 
 
+def _display_limits(page, box, y, neighbours):
+    """Левый и правый край строки в координатах экрана (строка там горизонтальна)."""
+    left, right = page.rect.x0, page.rect.x1
+    for other in neighbours:
+        ob = (pdf.Rect(other.rect) * page.rotation_matrix).normalize()
+        if ob.y0 < y < ob.y1:
+            if ob.x0 >= box.x1 - .2:
+                right = min(right, ob.x0)
+            if ob.x1 <= box.x0 + .2:
+                left = max(left, ob.x1)
+    for path in page.get_drawings():
+        for item in path["items"]:
+            if item[0] == "l":
+                a, b = item[1] * page.rotation_matrix, item[2] * page.rotation_matrix
+                xs = [a.x] if abs(a.x - b.x) < .5 and min(a.y, b.y) <= y <= max(a.y, b.y) else []
+            elif item[0] == "re":
+                rr = (item[1] * page.rotation_matrix).normalize()
+                xs = (rr.x0, rr.x1) if rr.y0 <= y <= rr.y1 else []
+            else:
+                continue
+            for x in xs:
+                if x >= box.x1 - .1:
+                    right = min(right, x)
+                if x <= box.x0 + .1:
+                    left = max(left, x)
+    return left, right
+
+
+def _place_upright(page, edit, font, size, others):
+    """Куда поставить замену строки, которая на экране горизонтальна, а в PDF — нет.
+
+    Считает место в координатах экрана (как для обычной строки) и возвращает точку
+    в неповёрнутых координатах и рамку чернил там же."""
+    box = (pdf.Rect(edit.target.rect) * page.rotation_matrix).normalize()
+    if edit.target.origin:
+        y = (pdf.Point(edit.target.origin) * page.rotation_matrix).y
+    else:
+        y = box.y1 - size * 0.2
+    left, right = _display_limits(page, box, y, others)
+    width = font.text_length(edit.text, fontsize=size)
+    x = (box.x0, (box.x0 + box.x1 - width) / 2, box.x1 - width)[edit.align]
+    ink_disp = pdf.Rect(x, y - size * .8, x + width, y + size * .2)
+    page_box = page.rect
+    if ("\n" in edit.text or x < left - .1 or x + width > right + .1
+            or ink_disp.y0 < page_box.y0 - .1 or ink_disp.y1 > page_box.y1 + .1
+            or any(ink_disp.intersects((pdf.Rect(t.rect) * page.rotation_matrix).normalize())
+                   for t in others
+                   if not box.intersects((pdf.Rect(t.rect) * page.rotation_matrix).normalize()))):
+        raise PdfError("Текст не помещается. Уменьшите размер или выберите область для абзаца.")
+    point = pdf.Point(x, y) * page.derotation_matrix
+    ink = (ink_disp * page.derotation_matrix).normalize()
+    return (point.x, point.y), ink
+
+
 def _protect(page, areas):
     for annot in page.annots() or ():
         if annot.type[0] == pdf.PDF_ANNOT_REDACT:
@@ -177,6 +253,8 @@ def apply(page, edit):
         raise PdfError("Размер текста должен быть от 1 до 400 пунктов.")
     rgb = tuple(((edit.color >> shift) & 255) / 255 for shift in (16, 8, 0))
     areas = []
+    text_at = None
+    text_rotate = 0
     if edit.mode == "line":
         if not edit.target.horizontal:
             raise PdfError("Для повёрнутой строки используйте выделение области.")
@@ -184,15 +262,20 @@ def apply(page, edit):
         if edit.target not in others:
             raise PdfError("Текст страницы изменился. Выберите строку заново.")
         others.remove(edit.target)
-        left, right = line_limits(page, edit.target, others)
-        width = font.text_length(edit.text, fontsize=size)
-        x = (r.x0, (r.x0 + r.x1 - width) / 2, r.x1 - width)[edit.align]
-        y = edit.target.baseline
-        ink = pdf.Rect(x, y - size * .8, x + width, y + size * .2)
-        if ("\n" in edit.text or x < left - .1 or x + width > right + .1
-                or ink.y0 < 0 or ink.y1 > bounds(page).y1
-                or any(ink.intersects(pdf.Rect(t.rect)) for t in others if not r.intersects(pdf.Rect(t.rect)))):
-            raise PdfError("Текст не помещается. Уменьшите размер или выберите область для абзаца.")
+        if page.rotation % 360 and tuple(edit.target.writing) != (1, 0):
+            text_at, ink = _place_upright(page, edit, font, size, others)
+            text_rotate = page.rotation % 360
+        else:
+            left, right = line_limits(page, edit.target, others)
+            width = font.text_length(edit.text, fontsize=size)
+            x = (r.x0, (r.x0 + r.x1 - width) / 2, r.x1 - width)[edit.align]
+            y = edit.target.baseline
+            ink = pdf.Rect(x, y - size * .8, x + width, y + size * .2)
+            if ("\n" in edit.text or x < left - .1 or x + width > right + .1
+                    or ink.y0 < 0 or ink.y1 > bounds(page).y1
+                    or any(ink.intersects(pdf.Rect(t.rect)) for t in others if not r.intersects(pdf.Rect(t.rect)))):
+                raise PdfError("Текст не помещается. Уменьшите размер или выберите область для абзаца.")
+            text_at = (x, y)
         areas = [pdf.Rect(cx-.02, cy-.02, cx+.02, cy+.02) for cx, cy in edit.target.cuts]
         if any(a.intersects(pdf.Rect(t.rect)) for t in others for a in areas):
             raise PdfError("В этой области строки перекрываются. Выделите область вручную.")
@@ -213,7 +296,8 @@ def apply(page, edit):
             page.insert_font(fontname=fontname, fontbuffer=buf)
         shape = page.new_shape()
         if edit.mode == "line":
-            shape.insert_text((x, y), edit.text, fontname=fontname, fontsize=size, color=rgb)
+            shape.insert_text(text_at, edit.text, fontname=fontname, fontsize=size, color=rgb,
+                              rotate=text_rotate)
         elif shape.insert_textbox(r, edit.text, fontname=fontname, fontsize=size,
                                   color=rgb, align=edit.align, rotate=page.rotation) < 0:
             raise PdfError("Текст не помещается в рамку. Увеличьте область или уменьшите размер.")
@@ -320,7 +404,7 @@ def _rejpeg_patched(page, jpegs):
 def paper_color(page, rect, margin=6):
     """Цвет бумаги вокруг участка скана: белая заплатка на тонированном скане заметна."""
     import numpy as np
-    area = (pdf.Rect(rect) + (-margin, -margin, margin, margin)) & page.rect
+    area = (pdf.Rect(rect) + (-margin, -margin, margin, margin)) & bounds(page)
     if area.is_empty:
         return (1, 1, 1)
     clip = (area * page.rotation_matrix).normalize()

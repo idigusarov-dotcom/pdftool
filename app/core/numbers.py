@@ -24,7 +24,8 @@ def ocr_ink_mode(ink: str) -> str:
 def read_document(path: str, zones: Sequence[NRect], mode: str = "blue", sensitivity: float = 0.5,
                   progress: Callable[[int, int], bool | None] | None = None,
                   pages: Optional[Sequence[int]] = None, temps: Sequence = (), role: str = "act",
-                  detected: Optional[list] = None, template_ink: bool = False) -> list[DigitResult]:
+                  detected: Optional[list] = None, template_ink: bool = False,
+                  rotations: dict | None = None) -> list[DigitResult]:
     """Читает номер на каждой странице. progress(i, n) может вернуть False — отмена.
     temps — шаблоны: для каждой страницы определяется бланк, его зоны сдвигаются по бланку.
     detected — сюда кладётся результат определения шаблона по каждой странице.
@@ -32,6 +33,12 @@ def read_document(path: str, zones: Sequence[NRect], mode: str = "blue", sensiti
     from . import templates as tp
     out: list[DigitResult] = []
     with open_pdf(path) as doc:
+        for index, extra in (rotations or {}).items():
+            extra = int(extra) % 360
+            index = int(index)
+            if extra and 0 <= index < len(doc):
+                page = doc[index]
+                page.set_rotation((page.rotation + extra) % 360)
         idx = list(pages) if pages is not None else list(range(len(doc)))
         for k, i in enumerate(idx):
             if progress and progress(k, len(idx)) is False:

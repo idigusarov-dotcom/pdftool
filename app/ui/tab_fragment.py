@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 
 import numpy as np
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QPixmap
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QListWidget,
-                               QSlider, QSpinBox, QSplitter, QVBoxLayout, QWidget)
+
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+                               QRadioButton, QSlider, QSpinBox, QSplitter, QVBoxLayout, QWidget)
 
 from ..core import fragment as fr
+from ..core import pages
 from ..core.ink import FRAGMENT_MODES
 from ..core.logsetup import log
 from ..core.pdfutil import NRect, render_page, safe_output_path
@@ -168,6 +171,23 @@ class FragmentTab(QWidget, UndoMixin):
         split.addWidget(g2)
         split.setSizes([420, 260, 420])
         lay.addWidget(split, 1)
+
+        where = QHBoxLayout()
+        where.addWidget(QLabel("Куда:"))
+        self.r_cur = QRadioButton("только эта страница")
+        self.r_cur.setChecked(True)
+        self.r_all = QRadioButton("все страницы")
+        self.r_sel = QRadioButton("страницы:")
+        self.ed_pages = QLineEdit()
+        self.ed_pages.setPlaceholderText("например 1-3, 5")
+        self.ed_pages.setMaximumWidth(160)
+        for w in (self.r_cur, self.r_all, self.r_sel, self.ed_pages):
+            where.addWidget(w)
+        where.addStretch()
+        self.r_cur.setToolTip("Фрагмент встанет только на показанную страницу")
+        self.r_all.setToolTip("Фрагмент встанет на каждую страницу файла «Куда»")
+        self.r_sel.setToolTip("Фрагмент встанет на перечисленные страницы")
+        lay.addLayout(where)
 
         bottom = QHBoxLayout()
         hint = QLabel("Размер — за синий квадратик в углу. Масштаб страницы — Ctrl + колесо мыши.")
@@ -404,6 +424,21 @@ class FragmentTab(QWidget, UndoMixin):
             self.commit("место фрагмента")
 
     # ---------- список ----------
+    def target_pages(self) -> list[int]:
+        """Куда ставить текущий фрагмент: эта страница, все или список «1-3, 5»."""
+        if self.dst is None:
+            return []
+        n = len(self.dst)
+        if self.r_all.isChecked():
+            return list(range(n))
+        if self.r_sel.isChecked():
+            # «1-3, 2» — вторая страница один раз
+            return sorted({i for g in pages.parse_ranges(self.ed_pages.text(), n) for i in g})
+        return [self.sp_dst.value() - 1]
+
+    def _copies(self, pl: fr.Placement) -> list[fr.Placement]:
+        return [replace(pl, dst_page=i) for i in self.target_pages()]
+
     def current_placement(self) -> fr.Placement | None:
         s, d = self.view_src.get_nrect(), self.view_dst.get_nrect()
         if self.src is None or self.dst is None or s is None or d is None or self.cur_rgba is None:
@@ -420,7 +455,11 @@ class FragmentTab(QWidget, UndoMixin):
             # рамка пустая, нулевая или за краем страницы — ставить нечего, а не «закреплено»
             return error(self, "В рамке ничего не найдено. Обведите фрагмент на странице «Откуда» "
                                "или выберите другой цвет в «Что вырезать».")
-        self.placed.append(pl)
+        try:
+            copies = self._copies(pl)
+        except ValueError as e:
+            return error(self, str(e))
+        self.placed.extend(copies)
         self.view_src.remove_box("main")
         self.view_dst.remove_box("main")
         self.cur_rgba = None
@@ -431,7 +470,10 @@ class FragmentTab(QWidget, UndoMixin):
         self.refresh_list()
         self.show_dst()
         self.commit("фрагмент поставлен")
-        info(self, "Фрагмент закреплён. Обведите следующий или сохраните PDF.")
+        if len(copies) == 1:
+            info(self, "Фрагмент закреплён. Обведите следующий или сохраните PDF.")
+        else:
+            info(self, f"Фрагмент закреплён на {len(copies)} стр. Обведите следующий или сохраните PDF.")
 
     def remove_placed(self):
         r = self.lst.currentRow()
@@ -454,10 +496,15 @@ class FragmentTab(QWidget, UndoMixin):
 
     def all_placements(self) -> list[fr.Placement]:
         cur = None if self._cur_empty() else self.current_placement()
-        return self.placed + ([cur] if cur else [])
+        if cur is None:
+            return list(self.placed)
+        return self.placed + self._copies(cur)
 
     def save(self, out: str = ""):
-        pls = self.all_placements()
+        try:
+            pls = self.all_placements()
+        except ValueError as e:
+            return error(self, str(e))
         if self.dst is not None and not pls and self._cur_empty():
             # иначе сохранялся файл без видимой вставки, а сообщение говорило «Поставлено фрагментов: 1»
             return error(self, "В рамке ничего не найдено. Обведите фрагмент на странице «Откуда» "
@@ -493,6 +540,8 @@ class FragmentTab(QWidget, UndoMixin):
                  "убирается рамкой, ползунком чувствительности или кнопкой «Доработать»."),
             Step(self.card_dst, "Поставьте на место", "Участок появился на странице «Куда». Перетащите его мышью "
                  "или щёлкните нужное место. Размер — за синий уголок, «1:1» — исходный размер."),
+            Step(self.r_cur, "На несколько страниц", "Тот же фрагмент можно поставить на эту страницу, на все "
+                 "или на список, например «1-3, 5» — как на экране «Картинка»."),
             Step(self.btn_save, "3. Сохраните", "Создаётся новый PDF, исходные не меняются. "
                  "Ctrl + Z отменяет последнее действие."),
         ]
