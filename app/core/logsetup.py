@@ -33,7 +33,9 @@ def short_path(path: str) -> str:
     ext = os.path.splitext(name)[1]
     if ext.lower() in (".py", ".pyc"):
         return name
-    digest = hashlib.sha1(raw.encode("utf-8", "surrogatepass")).hexdigest()[:4]
+    # «C:\\Users\\…» из repr() ошибки и «C:\Users\…» из сообщения — один и тот же файл, один код
+    key = re.sub(r"[\\/]+", "/", raw)
+    digest = hashlib.sha1(key.encode("utf-8", "surrogatepass")).hexdigest()[:4]
     return f"файл-{digest}{ext.lower() if len(ext) <= 6 else ''}"
 
 

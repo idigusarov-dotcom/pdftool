@@ -139,11 +139,12 @@ def test_insert_visible_over_fields_and_filled_annots(tmp_path, rotate):
             assert _close(_at(img, None, centre, size), RED), (render.__name__, pno)
 
 
-def test_flattened_annot_looks_the_same_outside_insert(tmp_path):
+def test_page_looks_the_same_outside_insert(tmp_path):
+    """Вне вставки — как было: белое поле остаётся белым (заливка ушла в страницу), аннотации — как были."""
     src, out = str(tmp_path / "forms.pdf"), str(tmp_path / "out.pdf")
     _forms_doc(src)
     _insert(src, out)
-    for pno in (1, 2):
+    for pno in (0, 1, 2, 3, 4):
         a, b = _mupdf(src, pno, 50), _mupdf(out, pno, 50)
         s = 50 / 72
         mask = np.ones(a.shape[:2], bool)
@@ -190,3 +191,27 @@ def test_uncover_ignores_far_objects(tmp_path):
     with pdf.open(src) as doc:
         assert uncover(doc[1], pdf.Rect(10, 10, 40, 40)) == 0
         assert [a.type[1] for a in doc[1].annots()] == ["Square"]
+
+
+def test_unusual_field_appearance_is_regenerated_without_background(tmp_path):
+    """Фон нарисован не прямоугольником, а контуром — внешний вид пересоздаётся без заливки, значение на месте."""
+    src, out = str(tmp_path / "forms.pdf"), str(tmp_path / "out.pdf")
+    _forms_doc(src)
+    with pdf.open(src) as doc:
+        page = doc[0]
+        w = next(w for w in page.widgets() if w.field_name == "amount")
+        ap = int(doc.xref_get_key(w.xref, "AP/N")[1].split()[0])
+        doc.update_stream(ap, b"q 1 1 1 rg 0 0 m 300 0 l 300 220 l 0 220 l h f "
+                              b"BT 0 0 0 rg /Helv 14 Tf 2 100 Td (Value 1234) Tj ET Q")
+        doc.save(str(tmp_path / "odd.pdf"))
+    _insert(str(tmp_path / "odd.pdf"), out)
+    with pdf.open(out) as doc:
+        page = doc[0]
+        w = next(w for w in page.widgets() if w.field_name == "amount")
+        assert w.field_value == "Value 1234"
+        assert "Value 1234" in page.get_text()
+    centre = pdf.Point((SPOT.x0 + SPOT.x1) / 2, (SPOT.y0 + SPOT.y1) / 2)
+    for render in (_mupdf, _poppler, _pdfium):
+        img = render(out, 0)
+        if img is not None:
+            assert _close(_at(img, None, centre, (W, H)), RED), render.__name__

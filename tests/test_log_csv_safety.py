@@ -55,6 +55,8 @@ def test_short_code_is_stable_and_keeps_extension():
     assert a != short_path(r"C:\Users\Пользователь\Desktop\скан2.pdf")
     assert a.startswith("файл-") and a.endswith(".pdf") and len(a) == len("файл-0000.pdf")
     assert short_path("/a/b/c.PNG").endswith(".png")
+    # путь из repr() ошибки на Windows (двойные «\\») даёт тот же код
+    assert short_path("C:\\\\Users\\\\Пользователь\\\\Desktop\\\\скан.pdf") == a
     # файлы программы в трассировке остаются под своим именем, но без папки
     assert hide_paths('File "C:\\Users\\Пользователь\\AppData\\Local\\Temp\\_MEI1\\app\\core\\pdfutil.py", line 3') \
         == 'File "pdfutil.py", line 3'
