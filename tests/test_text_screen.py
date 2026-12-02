@@ -81,6 +81,52 @@ def when_dialog(action, previous=None):
     return timer
 
 
+def _labeled_page(path, rotation):
+    with pdf.open() as doc:
+        page = doc.new_page(width=400, height=300)
+        page.insert_text((20, 40), "TOP-LEFT", fontsize=12)
+        page.insert_text((220, 40), "TOP-RIGHT", fontsize=12)
+        page.insert_text((20, 200), "BOT-LEFT", fontsize=12)
+        page.insert_text((220, 200), "BOT-RIGHT", fontsize=12)
+        page.set_rotation(rotation)
+        doc.save(path)
+
+
+def test_reading_order_follows_visible_rows(tmp_path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from app.core import textedit as editor
+    from app.ui.tab_text import reading_order
+    expected = {
+        90: ["BOT-LEFT", "TOP-LEFT", "BOT-RIGHT", "TOP-RIGHT"],
+        180: ["BOT-RIGHT", "BOT-LEFT", "TOP-RIGHT", "TOP-LEFT"],
+    }
+    for rotation, names in expected.items():
+        path = str(tmp_path / f"rot{rotation}.pdf")
+        _labeled_page(path, rotation)
+        with pdf.open(path) as doc:
+            order = [t.text for t in reading_order(editor.spans(doc[0]), doc[0])]
+        assert order == names, rotation
+
+
+def test_tab_on_rotated_page_follows_visible_rows(win, tmp_path):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    path = str(tmp_path / "повёрнут.pdf")
+    _labeled_page(path, 90)
+    tab = win.text
+    win.show_screen(tab)
+    assert tab.open(path)
+    view = tab.view
+    view.setFocus()
+    QTest.keyClick(view, Qt.Key_Tab)
+    assert view.current.text == "BOT-LEFT"
+    QTest.keyClick(view, Qt.Key_Tab)
+    assert view.current.text == "TOP-LEFT"
+    nxt = tab.neighbour(view.current, 1)
+    assert nxt.text == "BOT-RIGHT"
+
+
 def test_tab_enter_escape_and_marks(win, tmp_path):
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest

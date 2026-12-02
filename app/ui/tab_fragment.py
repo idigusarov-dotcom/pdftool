@@ -235,6 +235,8 @@ class FragmentTab(QWidget, UndoMixin):
         doc = try_open_pdf(self, path)
         if doc is None:
             return
+        if self.src is not None:
+            self.src.close()
         self.src_path, self.src = path, doc
         self.dz_src.set_loaded(f"{os.path.basename(path)} · {len(self.src)} стр.")
         self.sp_src.setMaximum(len(self.src))
@@ -252,6 +254,8 @@ class FragmentTab(QWidget, UndoMixin):
         if self.placed and not confirm_discard(self, f"вставленные фрагменты ({len(self.placed)})"):
             doc.close()
             return
+        if self.dst is not None:
+            self.dst.close()
         self.dst_path, self.dst = path, doc
         self.dz_dst.set_loaded(f"{os.path.basename(path)} · {len(self.dst)} стр.")
         self.sp_dst.setMaximum(len(self.dst))

@@ -495,7 +495,10 @@ class BatchTab(QWidget, UndoMixin):
         if self._filling or self.running or not (0 <= row < len(self.items)):
             return
         self.items[row].template = None if txt == NONE else txt
+        # Рамки прошлой проверки относятся к прежнему бланку. Иначе они перекрывают рамки нового.
         self.items[row].reviewed_settings = None
+        self.items[row].src_overrides = {}
+        self.items[row].dst_overrides = {}
         self.invalidate_result(row)
         self.fill()
         self.commit("шаблон пары")

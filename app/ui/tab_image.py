@@ -153,6 +153,8 @@ class ImageTab(QWidget, UndoMixin):
             if self.doc is not None and not confirm_discard(self, "положение картинки"):
                 doc.close()
                 return
+            if self.doc is not None:
+                self.doc.close()
             self.path, self.doc = path, doc
             self._saved = False
             self.spin.setMaximum(len(self.doc))

@@ -189,20 +189,20 @@ def read_number(rgb: np.ndarray, mode: str = "blue", sensitivity: float = 0.5, m
     return DigitResult(digits.lstrip("0") or digits, conf, len(batch), p)
 
 
-def ink_amount(rgb: np.ndarray, mode: str = "blue", sensitivity: float = 0.5) -> float:
-    return float((ink_alpha(rgb, mode, sensitivity) > 0.35).sum()) if rgb.size else 0.0
-
-
 def read_best(page_rgb: np.ndarray, zones, mode: str = "blue", sensitivity: float = 0.5) -> DigitResult:
-    """Несколько зон (разные бланки): читаем ту, где больше всего чернил."""
+    """Несколько зон (своя и сдвинутая из шаблона): берём более уверенный номер.
+
+    Сдвинутая зона бланка часто попадает на печатную строку. Чернил там больше, чем в двух
+    рукописных цифрах, но номер из такой строки менее уверенный — его не берём.
+    """
     h, w = page_rgb.shape[:2]
-    best, best_ink = DigitResult("", 0.0, 0), 0.0
+    best = DigitResult("", 0.0, 0)
     for z in zones:
         x0, y0, x1, y1 = z.to_pixels(w, h)
         crop = page_rgb[y0:y1, x0:x1]
         if crop.shape[0] < 2 or crop.shape[1] < 2:   # зона за краем страницы
             continue
-        ink = ink_amount(crop, mode, sensitivity)
-        if ink > best_ink:
-            best, best_ink = read_number(crop, mode, sensitivity), ink
+        found = read_number(crop, mode, sensitivity)
+        if found.confidence > best.confidence or (found.confidence == best.confidence and found.text and not best.text):
+            best = found
     return best

@@ -12,13 +12,23 @@ from .pdfutil import NRect, render_page, open_pdf
 OCR_DPI = 150
 
 
+def ocr_ink_mode(ink: str) -> str:
+    """Синие чернила — режим blue. Чёрная ручка и остальные цвета — any.
+
+    Так же на экране переноса: детектор синих чернил отбрасывает серые и чёрные штрихи
+    ещё до распознавания цифр, поэтому чёрную ручку ищут режимом any.
+    """
+    return "blue" if ink == "blue" else "any"
+
+
 def read_document(path: str, zones: Sequence[NRect], mode: str = "blue", sensitivity: float = 0.5,
                   progress: Callable[[int, int], bool | None] | None = None,
                   pages: Optional[Sequence[int]] = None, temps: Sequence = (), role: str = "act",
-                  detected: Optional[list] = None) -> list[DigitResult]:
+                  detected: Optional[list] = None, template_ink: bool = False) -> list[DigitResult]:
     """Читает номер на каждой странице. progress(i, n) может вернуть False — отмена.
     temps — шаблоны: для каждой страницы определяется бланк, его зоны сдвигаются по бланку.
-    detected — сюда кладётся результат определения шаблона по каждой странице."""
+    detected — сюда кладётся результат определения шаблона по каждой странице.
+    template_ink — у узнанного бланка брать его цвет чернил, а не общий mode (сортировка)."""
     from . import templates as tp
     out: list[DigitResult] = []
     with open_pdf(path) as doc:
@@ -28,12 +38,16 @@ def read_document(path: str, zones: Sequence[NRect], mode: str = "blue", sensiti
                 break
             img = render_page(doc, i, OCR_DPI)
             zs = list(zones)
+            page_mode = mode
             if temps:
                 det = tp.detect(tp.page_profile(img), temps, role)
                 if detected is not None:
                     detected.append(det)
-                zs = det.zones(role) + [z for z in zs if z not in det.zones(role)] if det.template else zs
-            out.append(read_best(img, zs, mode, sensitivity))
+                if det.template:
+                    zs = det.zones(role) + [z for z in zs if z not in det.zones(role)]
+                    if template_ink:
+                        page_mode = ocr_ink_mode(det.template.ink_mode)
+            out.append(read_best(img, zs, page_mode, sensitivity))
     return out
 
 

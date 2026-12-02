@@ -59,6 +59,98 @@ def test_sort_marks_and_exports_same_page_order(win, tmp_path):
     assert [s.table.item(i, 1).text() for i in range(5)] == ["2", "12А", "012а", "Раздел 2", "Раздел 10"]
 
 
+def test_sort_recognize_uses_template_ink(win, tmp_path, monkeypatch):
+    from PySide6.QtCore import QThreadPool
+
+    from app.core import numbers, templates as tp
+    from app.core.digits import DigitResult
+    from app.ui.templbar import NONE
+    from e2e_lib import pump
+
+    path = make_pdf(tmp_path / "номера.pdf", ["1"])
+    s = win.sort
+    win.show_screen(s)
+    s.open(path)
+    s.set_values([None])
+    seen = {}
+
+    def fake(path, zones, mode="blue", **kwargs):
+        seen["mode"] = mode
+        seen["template_ink"] = kwargs.get("template_ink", False)
+        pages = kwargs.get("pages")
+        return [DigitResult("27", 0.99, 2)] * (len(pages) if pages is not None else 1)
+
+    monkeypatch.setattr(numbers, "read_document", fake)
+    tp.save(tp.Template("Чёрная ручка", zones_rec=[s.zones["zone"]], ink_mode="black"))
+    s.tbar.reload("Чёрная ручка")
+    s.tbar._chosen()
+    s.set_values([None])
+    s.recognize()
+    QThreadPool.globalInstance().waitForDone(30000)
+    pump(app, 0.3)
+    assert seen == {"mode": "any", "template_ink": True}
+    assert s.values_by_page() == ["27"]
+
+    s.tbar.reload(NONE)
+    s.set_values([None])
+
+    def empty(path, zones, mode="blue", **kwargs):
+        seen["mode"] = mode
+        return [DigitResult("", 0.0, 0)]
+
+    monkeypatch.setattr(numbers, "read_document", empty)
+    n = len(win.toasts_seen)
+    s.recognize()
+    QThreadPool.globalInstance().waitForDone(30000)
+    pump(app, 0.3)
+    assert seen["mode"] == "blue"
+    assert any("синие чернила" in text for _, text in win.toasts_seen[n:])
+
+
+def test_detected_template_ink_overrides_blue_mode(tmp_path, monkeypatch):
+    from app.core import numbers
+    from app.core.digits import DigitResult
+    from app.core.templates import Detected, Template
+
+    modes = []
+    black = Template("чёрная", ink_mode="black", zones_rec=[NRect(0.1, 0.1, 0.4, 0.2)])
+    monkeypatch.setattr("app.core.templates.detect", lambda prof, temps, role: Detected(black, 0.99, 0.0))
+    monkeypatch.setattr(numbers, "read_best",
+                        lambda img, zones, mode="blue", sensitivity=0.5: modes.append(mode) or DigitResult("27", 0.99, 2))
+    path = make_pdf(tmp_path / "лист.pdf", ["1"])
+    numbers.read_document(path, [NRect(0.2, 0.2, 0.3, 0.3)], "blue", temps=[black], role="rec", template_ink=True)
+    assert modes == ["any"]
+    numbers.read_document(path, [NRect(0.2, 0.2, 0.3, 0.3)], "blue", temps=[black], role="rec")
+    assert modes == ["any", "blue"]
+
+
+def test_batch_template_change_drops_reviewed_frames(win, tmp_path):
+    from app.core import templates as tp
+    from app.ui.tab_batch import C_TPL
+
+    acts = make_pdf(tmp_path / "Акты.pdf", ["1"])
+    receipts = make_pdf(tmp_path / "Расписки.pdf", ["2"])
+    old_r, new_r = NRect(.10, .10, .40, .20), NRect(.50, .60, .90, .80)
+    own = NRect(.15, .15, .25, .25)
+    tp.save(tp.Template("Старый бланк", src_rect=old_r, dst_rect=old_r))
+    tp.save(tp.Template("Новый бланк", src_rect=new_r, dst_rect=new_r))
+    b = win.batch
+    win.show_screen(b)
+    b.add_pair(acts, receipts, template="Старый бланк", out=str(tmp_path / "итог.pdf"))
+    it = b.items[0]
+    it.mapping = [0]
+    it.src_overrides = {0: own}
+    it.dst_overrides = {0: own}
+    it.reviewed_settings = batch.ReviewedSettings(old_r, old_r, "blue", 0.5, False)
+    b.fill()
+    b.table.cellWidget(0, C_TPL).setCurrentText("Новый бланк")
+    assert it.template == "Новый бланк" and it.mapping == [0]
+    assert it.reviewed_settings is None and it.src_overrides == {} and it.dst_overrides == {}
+    job = batch.build_job(it, tp.load_all())
+    assert job.src_overrides == {} and job.dst_overrides == {}
+    assert job.src_rect == new_r and job.dst_rect == new_r
+
+
 def test_replacing_unsaved_sort_can_be_cancelled(win, tmp_path, monkeypatch):
     original = make_pdf(tmp_path / "Исходник.pdf", ["1"])
     other = make_pdf(tmp_path / "Другой.pdf", ["2"])

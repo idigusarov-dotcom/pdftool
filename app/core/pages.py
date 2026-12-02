@@ -105,7 +105,9 @@ def merge(paths: list[str], out_path: str, progress=None) -> int:
             with open_pdf(p) as d:
                 start = len(out)
                 _insert(out, d, os.path.basename(p))
-                _carry_over(out, d, list(range(len(d))), offset=start, toc=toc, meta=False)
+                # Название и автор — из первого файла. Иначе склейка остаётся без свойств,
+                # хотя закладки и вложения переносятся.
+                _carry_over(out, d, list(range(len(d))), offset=start, toc=toc, meta=(k == 0))
         try:
             _set_toc(out, toc)
         except Exception:  # noqa: BLE001
@@ -142,7 +144,8 @@ def parse_ranges(text: str, n_pages: int) -> list[list[int]]:
     return groups
 
 
-def split(path: str, groups: list[list[int]], out_dir: str, progress=None) -> list[str]:
+def split(path: str, groups: list[list[int]], out_dir: str, progress=None,
+          rotations: dict[int, int] | None = None) -> list[str]:
     src = open_pdf(path)
     base = os.path.splitext(os.path.basename(path))[0]
     outs = []
@@ -154,6 +157,12 @@ def split(path: str, groups: list[list[int]], out_dir: str, progress=None) -> li
             try:
                 _copy_pages(out, src, os.path.basename(path), g)
                 _carry_over(out, src, g, files=False)
+                if rotations:
+                    for n, i in enumerate(g):
+                        rot = rotations.get(i, 0) % 360
+                        if rot:
+                            p = out[n]
+                            p.set_rotation((p.rotation + rot) % 360)
                 name = f"{base}_стр{g[0] + 1}" + (f"-{g[-1] + 1}" if len(g) > 1 else "") + ".pdf"
                 op = os.path.join(out_dir, name)
                 k2 = 2

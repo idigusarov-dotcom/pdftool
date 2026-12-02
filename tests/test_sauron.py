@@ -68,6 +68,22 @@ def test_extract_ink_and_ocr_accept_empty_area():
     assert read_best(page, [OUTSIDE, TINY]).text == ""
 
 
+def test_read_best_prefers_confident_number_over_more_ink(monkeypatch):
+    """Сдвинутая зона с кучей чернил не должна перебивать уверенный номер в зоне пользователя."""
+    from app.core.digits import DigitResult, read_best
+
+    page = np.full((80, 160, 3), 255, np.uint8)
+    wide, narrow = NRect(0.0, 0.0, 0.75, 1.0), NRect(0.75, 0.0, 1.0, 1.0)
+
+    def fake_read(crop, mode="blue", sensitivity=0.5, max_digits=4):
+        if crop.shape[1] > 80:
+            return DigitResult("99", 0.15, 2)
+        return DigitResult("27", 0.97, 2)
+
+    monkeypatch.setattr("app.core.digits.read_number", fake_read)
+    assert read_best(page, [wide, narrow]).text == "27"
+
+
 # ---------- «Страницы»: закладки, свойства, вложения не теряются ----------
 def test_rebuild_keeps_bookmarks_metadata_attachments(tmp_path):
     src = _doc(str(tmp_path / "с закладками.pdf"))
@@ -98,6 +114,21 @@ def test_merge_keeps_bookmarks_and_attachments(tmp_path):
         toc = d.get_toc()
         assert [t[2] for t in toc] == [1, 2, 3, 4, 5]
         assert len(d.embfile_names()) == 2 and len(set(d.embfile_names())) == 2
+        assert d.metadata["title"] == "Пример документа" and d.metadata["author"] == "Тестов"
+
+
+def test_merge_keeps_first_file_properties_not_the_last(tmp_path):
+    a = _doc(str(tmp_path / "а.pdf"))
+    b = _doc(str(tmp_path / "б.pdf"), n=1)
+    changed = str(tmp_path / "б2.pdf")
+    with pymupdf.open(b) as doc:
+        doc.set_metadata({"title": "Второй файл", "author": "Другой автор"})
+        doc.save(changed)
+    out = str(tmp_path / "out.pdf")
+    pages.merge([a, changed], out)
+    with pymupdf.open(out) as doc:
+        assert doc.metadata["title"] == "Пример документа"
+        assert doc.metadata["author"] == "Тестов"
 
 
 def test_split_keeps_bookmarks(tmp_path):
@@ -243,6 +274,49 @@ def test_sign_reopen_closes_previous_document(win, tmp_path):
     old = s.acts
     s.open_acts(_doc(str(tmp_path / "и2.pdf")))
     assert old.is_closed and not s.acts.is_closed
+
+
+def test_review_pair_keeps_screen_when_second_file_fails(win, tmp_path):
+    from app.ui.tab_sign import C_ACT
+    s = win.sign
+    win.show_screen(s)
+    acts = _doc(str(tmp_path / "и.pdf"))
+    receipts = _doc(str(tmp_path / "н.pdf"))
+    s.open_acts(acts)
+    s.open_receipts(receipts)
+    before = list(s.job.mapping)
+    s.table.cellWidget(0, C_ACT).setCurrentIndex(3)
+    changed = list(s.job.mapping)
+    assert changed != before
+    old_acts, old_rec = s.acts, s.rec
+    empty = tmp_path / "пусто.pdf"
+    empty.write_bytes(b"")
+    assert s.load_pair(_doc(str(tmp_path / "новые.pdf"), n=2), str(empty)) is False
+    assert s.acts is old_acts and not old_acts.is_closed
+    assert s.rec is old_rec and not old_rec.is_closed
+    assert s.acts_path == acts and s.rec_path == receipts
+    assert list(s.job.mapping) == changed
+    s.undo_stack.undo()
+    assert list(s.job.mapping) == before
+
+
+def test_image_and_fragment_close_previous_pdf(win, tmp_path):
+    first, second, third = (_doc(str(tmp_path / name)) for name in ("а.pdf", "б.pdf", "в.pdf"))
+    image = win.image
+    win.show_screen(image)
+    image.open_pdf(first)
+    old = image.doc
+    image.open_pdf(second)
+    assert old.is_closed and image.path == second and not image.doc.is_closed
+    frag = win.fragment
+    win.show_screen(frag)
+    frag.open_src(first)
+    frag.open_dst(second)
+    old_src, old_dst = frag.src, frag.dst
+    frag.open_src(third)
+    assert old_src.is_closed and not frag.src.is_closed and not old_dst.is_closed
+    frag.open_dst(first)
+    assert old_dst.is_closed and not frag.dst.is_closed and not frag.src.is_closed
 
 
 # ---------- тур: горячие клавиши программы не срабатывают под подсказкой ----------
