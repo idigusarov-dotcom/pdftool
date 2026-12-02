@@ -58,6 +58,26 @@ def export_sorted(src_path: str, values: list[Optional[str]], out_path: str, des
     return order
 
 
+_SAFE_SIGNED = re.compile(r"[+-][0-9 ()\-.,]*")
+
+
+def csv_cell(value: str) -> str:
+    """Защита от формул при открытии CSV в Excel/LibreOffice: перед опасным началом ставится «'».
+
+    Опасно всё, что начинается с «=», «@», табуляции или перевода строки. «+» и «-» опасны, только если
+    дальше идёт что-то кроме цифр, пробелов, скобок, дефисов, точек и запятых: без букв и знаков «|», «!»,
+    «"» нельзя ни вызвать функцию, ни обратиться к другой программе. Поэтому «-5», «+3,5», «+7 (999) 123-45-67»
+    остаются как есть, а «-2+3+cmd|' /C calc'!A0» или «+SUM(A1)» получают «'».
+    """
+    if not value:
+        return value
+    if value[0] in "=@\t\r\n":
+        return "'" + value
+    if value[0] in "+-" and not _SAFE_SIGNED.fullmatch(value):
+        return "'" + value
+    return value
+
+
 def export_csv(values: list[Optional[str]], out_path: str, descending=False) -> None:
     dup = duplicates(values)
     with open(out_path, "w", newline="", encoding="utf-8-sig") as f:
@@ -65,4 +85,4 @@ def export_csv(values: list[Optional[str]], out_path: str, descending=False) -> 
         w.writerow(["№ п/п", "Номер / метка", "Исходная страница", "Повтор"])
         for n, i in enumerate(sorted_order(values, descending), 1):
             v = (values[i] or "").strip()
-            w.writerow([n, v, i + 1, "да" if v in dup else ""])
+            w.writerow([n, csv_cell(v), i + 1, "да" if v in dup else ""])

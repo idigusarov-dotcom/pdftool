@@ -350,3 +350,55 @@ def test_dialog_ui_builds_in_both_themes_small_window(src):
         assert dlg.view.width() > 200
         dlg.close()
     style.apply_theme(app, False)
+
+
+def test_cursor_colors_per_tool_presets_custom_and_saved(src, tmp_path, monkeypatch):
+    """Цвет круглого курсора: свой у ластика и у «Вернуть чернила», квадратики и «Другой…», запоминается."""
+    from PySide6.QtCore import QSettings
+    from PySide6.QtGui import QColor, QImage
+    from app.ui import retouch_dialog as rd
+
+    prefs = QSettings(str(tmp_path / "prefs.ini"), QSettings.IniFormat)
+    prefs.setValue(rd.CURSOR_KEY.format(rt.ERASE), "не цвет")      # испорченная настройка -> по умолчанию
+    monkeypatch.setattr(rd, "settings", lambda: prefs)
+    dlg = _dialog(src, EDITS)
+    pen = lambda: dlg.view.cursor_item.pen().color().name()  # noqa: E731
+    assert pen() == rd.CURSOR_DEFAULTS[rt.ERASE]
+    dlg.btn_restore.click()
+    assert pen() == rd.CURSOR_DEFAULTS[rt.RESTORE] != "#1e5bd8"     # не синий по умолчанию
+    assert dlg.swatches[rd.CURSOR_DEFAULTS[rt.RESTORE]].isChecked()
+    dlg.swatches["#2e9e44"].click()
+    assert pen() == "#2e9e44"
+    assert [b.isChecked() for b in dlg.swatches.values()].count(True) == 1
+    dlg.btn_erase.click()
+    assert pen() == rd.CURSOR_DEFAULTS[rt.ERASE]                     # у ластика свой цвет
+    monkeypatch.setattr(rd.QColorDialog, "getColor", staticmethod(lambda *a, **k: QColor("#00bcd4")))
+    dlg.btn_other_color.click()
+    assert pen() == "#00bcd4" and not any(b.isChecked() for b in dlg.swatches.values())
+    monkeypatch.setattr(rd.QColorDialog, "getColor", staticmethod(lambda *a, **k: QColor()))   # «Отмена»
+    dlg.btn_other_color.click()
+    assert pen() == "#00bcd4"
+    assert dlg.strokes() == EDITS                                    # цвет не трогает правки
+    # Курсор рисуется с тёмным и светлым контуром: на белом виден тёмный край, на чёрном — светлый.
+    ring = dlg.view.cursor_item
+    ring.setRect(10, 10, 40, 40)
+    for bg, want_dark in ((0xffffffff, True), (0xff000000, False)):
+        img = QImage(60, 60, QImage.Format_ARGB32)
+        img.fill(bg)
+        from PySide6.QtGui import QPainter
+        p = QPainter(img)
+        ring.paint(p, None)
+        p.end()
+        px = [QColor(img.pixel(x, 30)) for x in range(0, 60)]
+        if want_dark:
+            assert min(c.lightness() for c in px) < 80
+        else:
+            assert max(c.lightness() for c in px) > 200
+    dlg.close()
+    assert prefs.value(rd.CURSOR_KEY.format(rt.ERASE)) == "#00bcd4"
+    assert prefs.value(rd.CURSOR_KEY.format(rt.RESTORE)) == "#2e9e44"
+    again = _dialog(src)
+    assert again.view.cursor_item.pen().color().name() == "#00bcd4"
+    again.btn_restore.click()
+    assert again.view.cursor_item.pen().color().name() == "#2e9e44"
+    again.close()

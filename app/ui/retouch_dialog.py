@@ -7,18 +7,81 @@ from __future__ import annotations
 
 import numpy as np
 from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QKeySequence, QPainter, QPen, QShortcut
-from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QDialog, QGraphicsEllipseItem, QGraphicsPixmapItem,
+from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPen, QShortcut
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QColorDialog, QDialog, QGraphicsEllipseItem,
+                               QGraphicsPixmapItem,
                                QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel, QPushButton, QSlider,
                                QVBoxLayout)
 
 from ..core import fragment as fr
 from ..core import retouch as rt
 from . import style
+from .infra import settings
 from .widgets import big_button, np_to_pixmap
 
 DLG_DPI = 200
 BRUSH_MIN, BRUSH_MAX, BRUSH_DEFAULT = 2, 120, 14   # радиус кисти в пикселях фрагмента (200 dpi)
+
+# Цвета круглого курсора: контрастные на белой бумаге и на клетчатом фоне.
+CURSOR_PRESETS = (("Красный", "#e53935"), ("Зелёный", "#2e9e44"), ("Оранжевый", "#f57c00"),
+                  ("Пурпурный", "#c2189b"), ("Чёрный", "#111111"), ("Синий", "#1e5bd8"))
+CURSOR_DEFAULTS = {rt.ERASE: "#e53935", rt.RESTORE: "#f57c00"}   # синий «вернуть» плохо видно на белом
+CURSOR_KEY = "retouch/cursor_color/{}"
+
+
+def cursor_color(tool: str) -> QColor:
+    """Сохранённый цвет курсора инструмента (или цвет по умолчанию)."""
+    default = CURSOR_DEFAULTS[tool]
+    try:
+        color = QColor(str(settings().value(CURSOR_KEY.format(tool), default)))
+    except Exception:      # настройки недоступны — работаем с цветом по умолчанию
+        color = QColor()
+    return color if color.isValid() else QColor(default)
+
+
+def save_cursor_color(tool: str, color: QColor) -> None:
+    try:
+        settings().setValue(CURSOR_KEY.format(tool), color.name())
+    except Exception:
+        pass
+
+
+class CursorRing(QGraphicsEllipseItem):
+    """Круг кисти: цветное кольцо между тонкими тёмным и светлым контурами — видно на любом фоне."""
+
+    GAP = 1.6          # px экрана между цветным кольцом и контурами
+
+    def __init__(self):
+        super().__init__()
+        self.px = 1.0      # длина экранного пикселя в единицах сцены (обновляет RetouchView)
+
+    def set_px(self, px: float):
+        if px > 0 and abs(px - self.px) > 1e-9:
+            self.prepareGeometryChange()
+            self.px = px
+
+    def boundingRect(self):
+        d = (self.GAP + 3) * self.px
+        return self.rect().adjusted(-d, -d, d, d)
+
+    def shape(self):
+        from PySide6.QtGui import QPainterPath
+        path = QPainterPath()
+        path.addEllipse(self.boundingRect())
+        return path
+
+    def paint(self, painter, option, widget=None):
+        r, d = self.rect(), self.GAP * self.px
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setBrush(Qt.NoBrush)
+        for color, width, rect in ((QColor(0, 0, 0, 200), 1.2, r.adjusted(-d, -d, d, d)),
+                                   (QColor(255, 255, 255, 230), 1.2, r.adjusted(d, d, -d, -d))):
+            pen = QPen(color, width)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.drawEllipse(rect)
+        painter.setPen(self.pen())
+        painter.drawEllipse(r)
 
 
 def checker(h: int, w: int, dark: bool, cell: int = 10) -> np.ndarray:
@@ -42,7 +105,7 @@ class RetouchView(QGraphicsView):
         self.setBackgroundBrush(QColor(style.colors()["page"]))
         self.setMouseTracking(True)
         self.viewport().setCursor(Qt.BlankCursor)
-        self.cursor_item = QGraphicsEllipseItem()
+        self.cursor_item = CursorRing()
         self.cursor_item.setZValue(10)
         self._drawing = False
         self._pan = None
@@ -50,14 +113,16 @@ class RetouchView(QGraphicsView):
         self.radius = BRUSH_DEFAULT
         self.setMinimumSize(320, 200)
 
-    def set_cursor_color(self, color: str):
-        pen = QPen(QColor(color), 1.5)
+    def set_cursor_color(self, color):
+        pen = QPen(QColor(color), 2)
         pen.setCosmetic(True)
         self.cursor_item.setPen(pen)
-        self.cursor_item.setBrush(QBrush(QColor(color).lighter(150), Qt.NoBrush))
+        self.cursor_item.update()
 
     def place_cursor(self, p: QPointF):
         r = self.radius
+        scale = self.transform().m11()
+        self.cursor_item.set_px(1 / scale if scale > 0 else 1.0)
         self.cursor_item.setRect(QRectF(p.x() - r, p.y() - r, 2 * r, 2 * r))
         self.cursor_item.setVisible(True)
 
@@ -190,6 +255,35 @@ class RetouchDialog(QDialog):
         tools.addWidget(self.chk_orig)
         lay.addLayout(tools)
 
+        colors = QHBoxLayout()
+        colors.setSpacing(6)
+        self.lbl_cursor = QLabel()
+        colors.addWidget(self.lbl_cursor)
+        self.color_grp = QButtonGroup(self)
+        self.color_grp.setExclusive(False)   # «Другой…» — ни один квадратик не выбран
+        self.swatches = {}
+        for name, value in CURSOR_PRESETS:
+            b = QPushButton()
+            b.setCheckable(True)
+            b.setFixedSize(28, 28)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setToolTip(name)
+            b.setAccessibleName(f"Цвет курсора: {name.lower()}")
+            b.setProperty("swatch", value)
+            b.clicked.connect(lambda _=False, v=value: self.set_cursor_color(QColor(v)))
+            self.color_grp.addButton(b)
+            self.swatches[value] = b
+            colors.addWidget(b)
+        self.btn_other_color = QPushButton("Другой…")
+        self.btn_other_color.setProperty("kind", "ghost")
+        self.btn_other_color.setCursor(Qt.PointingHandCursor)
+        self.btn_other_color.setToolTip("Выбрать любой цвет курсора")
+        self.btn_other_color.clicked.connect(self._choose_other_color)
+        colors.addWidget(self.btn_other_color)
+        colors.addStretch(1)
+        lay.addLayout(colors)
+        self._cursor_colors = {t: cursor_color(t) for t in (rt.ERASE, rt.RESTORE)}
+
         self.view = RetouchView()
         sc = self.view.scene()
         self.bg_item = QGraphicsPixmapItem(np_to_pixmap(checker(h, w, style.is_dark())))
@@ -284,7 +378,35 @@ class RetouchDialog(QDialog):
         self._update_cursor_color()
 
     def _update_cursor_color(self):
-        self.view.set_cursor_color("#e53935" if self.tool() == rt.ERASE else style.colors()["accent"])
+        tool = self.tool()
+        color = self._cursor_colors[tool]
+        self.view.set_cursor_color(color)
+        self.lbl_cursor.setText("Цвет курсора ластика:" if tool == rt.ERASE else "Цвет курсора «Вернуть»:")
+        border = style.colors()["text"]
+        for value, b in self.swatches.items():
+            on = QColor(value).name() == color.name()
+            b.setChecked(on)
+            ring = f"3px solid {border}" if on else "1px solid rgba(128,128,128,.6)"
+            b.setStyleSheet(f"QPushButton {{ background: {value}; border: {ring}; border-radius: 14px;"
+                            " min-width: 0; padding: 0; }")
+        custom = not any(QColor(v).name() == color.name() for v in self.swatches)
+        self.btn_other_color.setIcon(style.icon("circle-check", color.name()) if custom else QIcon())
+
+    def set_cursor_color(self, color: QColor):
+        """Цвет курсора текущего инструмента; запоминается в настройках."""
+        if not color.isValid():
+            return
+        tool = self.tool()
+        self._cursor_colors[tool] = QColor(color)
+        save_cursor_color(tool, color)
+        self._update_cursor_color()
+
+    def _choose_other_color(self):
+        color = QColorDialog.getColor(self._cursor_colors[self.tool()], self, "Цвет курсора")
+        if color.isValid():
+            self.set_cursor_color(color)
+        else:
+            self._update_cursor_color()
 
     def _size_changed(self, v):
         self.view.radius = v

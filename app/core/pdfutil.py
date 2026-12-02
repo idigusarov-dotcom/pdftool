@@ -255,6 +255,7 @@ def insert_png(page: pymupdf.Page, display_rect: pymupdf.Rect, png: bytes, mask:
     display_rect — в координатах отображаемой (повёрнутой) страницы."""
     rot = page.rotation % 360
     target = display_rect * page.derotation_matrix if rot else display_rect
+    uncover(page, target)
     xref = page.insert_image(target, stream=png, mask=mask, keep_proportion=False, overlay=True, rotate=rot)
     if mask is not None:
         _smask_device_gray(page.parent, xref)
@@ -285,3 +286,241 @@ def _smask_device_gray(doc: pymupdf.Document, xref: int) -> None:
     kind, val = doc.xref_get_key(xref, "SMask")
     if kind == "xref":
         doc.xref_set_key(int(val.split()[0]), "ColorSpace", "/DeviceGray")
+
+
+# Аннотации, которые нельзя «вклеить» в страницу: заметки и вложения потеряли бы свой текст/файл,
+# ссылки и пометки удаления — не рисунок, поля формы обрабатываются отдельно.
+_KEEP_ANNOTS = {"Text", "FileAttachment", "Sound", "Link", "Popup", "Redact", "Widget", "Movie", "Screen",
+                "3D", "RichMedia", "PrinterMark", "TrapNet", "Watermark"}
+_HIDDEN = 2 | 32           # флаги Hidden и NoView: аннотацию не видно, она ничего не закрывает
+
+
+def uncover(page: pymupdf.Page, rect: pymupdf.Rect) -> int:
+    """Чтобы то, что сейчас добавится в содержимое страницы на место rect, было видно, как в окне программы.
+
+    Аннотации и поля формы любой программа просмотра рисует поверх содержимого страницы, и белая заливка
+    поля или прямоугольника закрыла бы вставку. Поэтому только для тех, что пересекают rect:
+    • поля формы (текст, флажки, списки) остаются полями со своим значением; их заливка (/MK /BG) переходит
+      в саму страницу под вставку, а внешний вид поля пересоздаётся без заливки;
+    • прочие видимые аннотации (прямоугольник, надпись, штамп…) вклеиваются в страницу ровно в том виде, как
+      выглядели, — уже под вставкой. Остальные аннотации и поля страницы не трогаются.
+    Возвращает, сколько объектов изменено. rect — в координатах неповёрнутой страницы (как annot.rect)."""
+    rect = pymupdf.Rect(rect)
+    changed = 0
+    for widget in list(page.widgets() or ()):
+        if widget.rect.intersects(rect) and _clear_widget_background(page, widget):
+            changed += 1
+    flatten = [a for a in (page.annots() or ())
+               if a.rect.intersects(rect) and not (a.flags & _HIDDEN) and a.type[1] not in _KEEP_ANNOTS]
+    for annot in flatten:
+        if _flatten_annot(page, annot):
+            changed += 1
+    return changed
+
+
+def _clear_widget_background(page, widget) -> bool:
+    doc = page.parent
+    if widget.field_type not in (pymupdf.PDF_WIDGET_TYPE_TEXT, pymupdf.PDF_WIDGET_TYPE_CHECKBOX,
+                                 pymupdf.PDF_WIDGET_TYPE_RADIOBUTTON, pymupdf.PDF_WIDGET_TYPE_COMBOBOX,
+                                 pymupdf.PDF_WIDGET_TYPE_LISTBOX):
+        return False          # кнопки с картинкой и поля подписи пересоздавать нельзя
+    flags = doc.xref_get_key(widget.xref, "F")
+    if doc.xref_get_key(widget.xref, "MK/BG")[0] != "array" or (flags[0] == "int" and int(flags[1]) & _HIDDEN):
+        return False
+    xref = widget.xref
+    # Заливка поля переходит в саму страницу (под вставку): страница выглядит как раньше, а поле
+    # остаётся полем со своим значением и больше ничего не закрывает.
+    found = _ap_background(doc, xref)
+    if found is not None:
+        paint, rect, stripped = found
+        _append_content(page, f"q {paint} {_rect_ops(rect)} re f Q\n".encode())
+        doc.xref_set_key(xref, "MK/BG", "null")
+        for sx, data in stripped.items():
+            doc.update_stream(sx, data)     # внешний вид тот же — значение, рамка, галочка, — без фона
+        return True
+    # Внешний вид необычный — пересоздаём его без заливки (значение остаётся, вид может чуть измениться).
+    try:
+        bg = _numbers(doc.xref_get_key(xref, "MK/BG")[1])
+        x0, y0, x1, y1 = _numbers(doc.xref_get_key(xref, "Rect")[1])
+    except (ValueError, TypeError):
+        return False
+    op = {1: "g", 3: "rg", 4: "k"}.get(len(bg))
+    if op is None:
+        return False
+    rect = pymupdf.Rect(x0, y0, x1, y1).normalize()
+    _append_content(page, f"q {' '.join(_num(v) for v in bg)} {op} {_rect_ops(rect)} re f Q\n".encode())
+    bs = doc.xref_get_key(xref, "BS")
+    doc.xref_set_key(xref, "MK/BG", "null")
+    fresh = next((w for w in page.widgets() if w.xref == xref), None)
+    if fresh is None:
+        return False
+    fresh.fill_color = None
+    fresh.update()
+    if bs[0] != "null":
+        doc.xref_set_key(xref, "BS", bs[1])     # PyMuPDF при update() меняет толщину рамки 0 → 1
+    return True
+
+
+def _rect_ops(rect) -> str:
+    return " ".join(_num(v) for v in (rect.x0, rect.y0, rect.width, rect.height))
+
+
+_NUM = r"[-+]?(?:\d+\.?\d*|\.\d+)"
+_BG_FILL = re.compile(rf"((?:{_NUM}\s+){{1,4}}(?:rg|g|k))\s+({_NUM})\s+({_NUM})\s+({_NUM})\s+({_NUM})\s+re\s+f\*?(?=\s|$)")
+
+
+def _ap_streams(doc, xref) -> dict:
+    """Потоки внешнего вида /AP /N: {состояние: xref}; у простого поля состояние — ""."""
+    kind, val = doc.xref_get_key(xref, "AP/N")
+    if kind == "xref":
+        return {"": int(val.split()[0])}
+    if kind == "dict":
+        return {k: int(n) for k, n in re.findall(r"/([^\s/<>\[\]()]+)\s+(\d+)\s+0\s+R", val)}
+    return {}
+
+
+def _form_matrix(doc, annot_xref, form) -> pymupdf.Matrix | None:
+    """Как внешний вид ложится на страницу (PDF 32000, 12.5.5): Matrix формы × подгонка BBox к /Rect."""
+    try:
+        x0, y0, x1, y1 = _numbers(doc.xref_get_key(annot_xref, "Rect")[1])
+        bbox = _numbers(doc.xref_get_key(form, "BBox")[1])
+        m = doc.xref_get_key(form, "Matrix")
+        mat = pymupdf.Matrix(*_numbers(m[1])) if m[0] == "array" else pymupdf.Matrix(1, 0, 0, 1, 0, 0)
+    except (ValueError, TypeError):
+        return None
+    x0, x1 = sorted((x0, x1))
+    y0, y1 = sorted((y0, y1))
+    box = (pymupdf.Rect(*bbox) * mat).normalize()
+    if box.is_empty or x1 <= x0 or y1 <= y0:
+        return None
+    sx, sy = (x1 - x0) / box.width, (y1 - y0) / box.height
+    return mat * pymupdf.Matrix(sx, 0, 0, sy, x0 - box.x0 * sx, y0 - box.y0 * sy)
+
+
+def _ap_background(doc, xref):
+    """Фон в готовом внешнем виде поля: первая крупная заливка прямоугольником в каждом состоянии.
+    → (цвет, прямоугольник на странице в координатах PDF, {xref: поток без фона}) или None."""
+    streams = _ap_streams(doc, xref)
+    state = doc.xref_get_key(xref, "AS")
+    current = streams.get("") or streams.get(state[1].lstrip("/") if state[0] == "name" else "")
+    if not current:
+        return None
+    result, stripped = None, {}
+    for sx in set(streams.values()):
+        try:
+            data = doc.xref_stream(sx).decode("latin-1")
+            bx0, by0, bx1, by1 = _numbers(doc.xref_get_key(sx, "BBox")[1])
+        except (ValueError, TypeError, RuntimeError, AttributeError):
+            return None
+        m = _BG_FILL.search(data)
+        if m is None:
+            if re.search(r"\bre\s+f", data):
+                return None                     # заливка есть, но не та, что мы понимаем
+            continue
+        x, y, w, h = (float(v) for v in m.groups()[1:])
+        if w * h < .5 * abs(bx1 - bx0) * abs(by1 - by0):
+            return None                         # маленькая заливка — это не фон
+        stripped[sx] = (data[:m.end(1)] + data[m.end():]).encode("latin-1")
+        if sx == current:
+            mat = _form_matrix(doc, xref, sx)
+            if mat is None:
+                return None
+            result = (m.group(1), (pymupdf.Rect(x, y, x + w, y + h) * mat).normalize())
+    if result is None:
+        return None
+    return result[0], result[1], stripped
+
+
+def _flatten_annot(page, annot) -> bool:
+    """Рисует внешний вид аннотации (/AP /N) в содержимое страницы и удаляет саму аннотацию."""
+    doc = page.parent
+    kind, val = doc.xref_get_key(annot.xref, "AP/N")
+    if kind == "dict":                                   # состояния (/AS) — берём текущее
+        state = doc.xref_get_key(annot.xref, "AS")
+        if state[0] != "name":
+            return False
+        kind, val = doc.xref_get_key(annot.xref, f"AP/N/{state[1].lstrip('/')}")
+    if kind != "xref":
+        return False
+    form = int(val.split()[0])
+    mat = _form_matrix(doc, annot.xref, form)
+    if mat is None:
+        return False
+    # Do сам применяет /Matrix формы, поэтому в cm — только подгонка BBox к /Rect
+    fm = doc.xref_get_key(form, "Matrix")
+    own = pymupdf.Matrix(*_numbers(fm[1])) if fm[0] == "array" else pymupdf.Matrix(1, 0, 0, 1, 0, 0)
+    fit = ~own * mat
+    if doc.xref_get_key(form, "Subtype")[1] != "/Form":
+        doc.xref_set_key(form, "Type", "/XObject")
+        doc.xref_set_key(form, "Subtype", "/Form")
+    name = f"PTannot{form}"
+    _add_xobject(page, name, form)
+    alpha = doc.xref_get_key(annot.xref, "CA")
+    gs = ""
+    if alpha[0] in ("int", "real") and float(alpha[1]) < 1:
+        gs_name = f"PTca{form}"
+        _add_resource(page, "ExtGState", gs_name, f"<</CA {_num(float(alpha[1]))}/ca {_num(float(alpha[1]))}>>")
+        gs = f"/{gs_name} gs "
+    nums = " ".join(_num(v) for v in fit)
+    _append_content(page, f"q {gs}{nums} cm /{name} Do Q\n".encode())
+    page.delete_annot(annot)
+    return True
+
+
+def _append_content(page, stream: bytes) -> None:
+    """Дописывает поток в конец содержимого страницы (в координатах PDF, без учёта /Rotate)."""
+    doc = page.parent
+    if not page.is_wrapped:
+        page.wrap_contents()
+    xref = doc.get_new_xref()
+    doc.update_object(xref, "<<>>")
+    doc.update_stream(xref, stream)
+    refs = " ".join(f"{x} 0 R" for x in page.get_contents())
+    doc.xref_set_key(page.xref, "Contents", f"[{refs} {xref} 0 R]")
+
+
+def _num(v: float) -> str:
+    """Число для потока PDF: без экспоненты (1e-05 PDF не понимает)."""
+    text = f"{v:.6f}".rstrip("0").rstrip(".")
+    return "0" if text in ("-0", "") else text
+
+
+def _numbers(text: str) -> list[float]:
+    return [float(v) for v in text.strip("[] ").split()]
+
+
+def _resources_xref(page) -> tuple[int, str]:
+    """(xref, путь) словаря ресурсов страницы. Унаследованные ресурсы привязываются к самой странице."""
+    doc = page.parent
+    kind, val = doc.xref_get_key(page.xref, "Resources")
+    if kind == "xref":
+        return int(val.split()[0]), ""
+    if kind == "dict":
+        return page.xref, "Resources/"
+    node = page.xref
+    while True:
+        parent = doc.xref_get_key(node, "Parent")
+        if parent[0] != "xref":
+            doc.xref_set_key(page.xref, "Resources", "<<>>")
+            return page.xref, "Resources/"
+        node = int(parent[1].split()[0])
+        kind, val = doc.xref_get_key(node, "Resources")
+        if kind in ("xref", "dict"):
+            doc.xref_set_key(page.xref, "Resources", val)
+            return _resources_xref(page)
+
+
+def _add_resource(page, category: str, name: str, value: str) -> None:
+    doc = page.parent
+    holder, prefix = _resources_xref(page)
+    kind, val = doc.xref_get_key(holder, prefix + category)
+    if kind == "xref":
+        doc.xref_set_key(int(val.split()[0]), name, value)
+    elif kind == "dict":
+        doc.xref_set_key(holder, f"{prefix}{category}/{name}", value)
+    else:
+        doc.xref_set_key(holder, prefix + category, f"<</{name} {value}>>")
+
+
+def _add_xobject(page, name: str, xref: int) -> None:
+    _add_resource(page, "XObject", name, f"{xref} 0 R")
