@@ -70,10 +70,13 @@ class SortTab(QWidget, UndoMixin):
         self.direction.currentIndexChanged.connect(self.sort_table)
         controls.addWidget(self.direction)
         controls.addWidget(self.btn_order)
-        self.btn_left = big_button("Влево", lambda: self.rotate_current(-90), icon_name="rotate-ccw",
+        # Без подписи: на узком окне macOS строка с «Следующая для проверки» уже упирается в край.
+        self.btn_left = big_button("", lambda: self.rotate_current(-90), icon_name="rotate-ccw",
                                    tip="Повернуть показанную страницу против часовой стрелки")
-        self.btn_rot = big_button("Вправо", lambda: self.rotate_current(90), icon_name="rotate-cw",
+        self.btn_left.setAccessibleName("Влево")
+        self.btn_rot = big_button("", lambda: self.rotate_current(90), icon_name="rotate-cw",
                                   tip="Повернуть показанную страницу по часовой стрелке")
+        self.btn_rot.setAccessibleName("Вправо")
         controls.addWidget(self.btn_left)
         controls.addWidget(self.btn_rot)
         controls.addStretch()
