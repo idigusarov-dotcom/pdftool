@@ -8,7 +8,7 @@ from functools import lru_cache
 
 import pymupdf as pdf
 
-from .pdfutil import Cancelled, PdfError, check_output_path, open_pdf, save_doc
+from .pdfutil import Cancelled, PdfError, check_output_path, open_pdf, save_doc, uncover
 from .resources import resource
 
 
@@ -222,12 +222,81 @@ def apply(page, edit):
         _protect(page, areas)
         for a in areas:
             page.add_redact_annot(a, fill=paper_color(page, a) if edit.mode == "scan" else False, cross_out=False)
+        jpegs = _jpeg_images(page) if edit.mode == "scan" else {}
         page.apply_redactions(images=2 if edit.mode == "scan" else 0, graphics=0, text=0)
+        if jpegs:
+            _rejpeg_patched(page, jpegs)
         if shape is not None:
             shape = layout()
     if shape is not None:
+        # белый фон поля формы или залитая аннотация иначе закрыли бы новый текст
+        uncover(page, ink if edit.mode == "line" else r)
         shape.commit()
     return font.name
+
+
+def _image_key(page, xref):
+    try:
+        return tuple(sorted((tuple(round(v, 2) for v in m) for _, m in page.get_image_rects(xref, transform=True))))
+    except (RuntimeError, ValueError):
+        return None
+
+
+def _jpeg_images(page):
+    """JPEG-картинки страницы до затирания: xref -> (ширина, высота, где стоит)."""
+    doc, found = page.parent, {}
+    for item in page.get_images(full=True):
+        xref, smask, w, h = item[:4]
+        if smask or "DCTDecode" not in doc.xref_get_key(xref, "Filter")[1]:
+            continue
+        key = _image_key(page, xref)
+        if key:
+            found[xref] = (w, h, key)
+    return found
+
+
+def _rejpeg_patched(page, jpegs):
+    """MuPDF после затирания участка скана пишет картинку без сжатия с потерями (Flate): +2–3 МБ на страницу
+    и другой цветовой профиль. Пережимаем её обратно в JPEG с таблицами квантования исходника и возвращаем
+    исходное цветовое пространство: размер как у исходной страницы, цвет бумаги не сдвигается. Затёртые
+    пиксели остаются затёртыми — старый текст из файла не достать."""
+    import io
+    from PIL import Image, JpegImagePlugin
+    doc = page.parent
+    items = page.get_images(full=True)
+    gone = {x: v for x, v in jpegs.items() if x not in {it[0] for it in items}}   # заменённые MuPDF
+    for item in items:
+        xref, smask, w, h = item[:4]
+        if xref in jpegs or smask or doc.xref_get_key(xref, "Filter")[1] not in ("null", "/FlateDecode"):
+            continue
+        same = [x for x, (ow, oh, _) in gone.items() if (ow, oh) == (w, h)]
+        if len(same) > 1 and hasattr(page, "_image_info"):
+            page._image_info = None        # PyMuPDF кэширует положения картинок до затирания
+            key = _image_key(page, xref)
+            same = [x for x in same if gone[x][2] == key]
+        if len(same) != 1:
+            continue
+        orig = same[0]
+        try:
+            src = Image.open(io.BytesIO(doc.xref_stream_raw(orig)))
+            if src.mode not in ("L", "RGB") or src.size != (w, h) or not getattr(src, "quantization", None):
+                continue
+            pix = pdf.Pixmap(doc, xref)
+            if pix.alpha or pix.n != len(src.mode) or (pix.w, pix.h) != (w, h):
+                continue
+            img = Image.frombytes(src.mode, (w, h), pix.samples)
+            buf = io.BytesIO()
+            sampling = JpegImagePlugin.get_sampling(src)
+            img.save(buf, "JPEG", qtables=src.quantization, optimize=True,
+                     subsampling=sampling if sampling >= 0 else 0)
+        except (OSError, ValueError, RuntimeError, SyntaxError):
+            continue      # оставляем то, что записал MuPDF
+        cs = doc.xref_get_key(orig, "ColorSpace")
+        doc.update_stream(xref, buf.getvalue(), compress=False)
+        doc.xref_set_key(xref, "Filter", "/DCTDecode")
+        doc.xref_set_key(xref, "DecodeParms", "null")
+        if cs[0] in ("xref", "name"):
+            doc.xref_set_key(xref, "ColorSpace", cs[1])
 
 
 def paper_color(page, rect, margin=6):
