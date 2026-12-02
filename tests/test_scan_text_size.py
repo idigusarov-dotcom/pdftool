@@ -113,3 +113,27 @@ def test_scan_text_on_shared_image_keeps_other_pages(tmp_path):
         assert len(doc.xref_stream_raw(own)) < 1.3 * len(data)
     for pno in (0, 2):
         assert np.abs(_render(src, pno) - _render(out, pno)).max() == 0
+
+
+def test_scan_text_on_flate_wrapped_jpeg_stays_small(tmp_path):
+    """Некоторые сканеры кладут JPEG внутрь Flate (/Filter [/FlateDecode /DCTDecode]) — вес не должен расти."""
+    import zlib
+    src, out = str(tmp_path / "flate_jpeg.pdf"), str(tmp_path / "out.pdf")
+    data = _scan_jpeg(3)
+    doc = pdf.open()
+    for _ in range(2):
+        page = doc.new_page(width=595.28, height=841.89)
+        xref = page.insert_image(page.rect, stream=data)
+        doc.update_stream(xref, zlib.compress(data), compress=False)
+        doc.xref_set_key(xref, "Filter", "[/FlateDecode /DCTDecode]")
+        doc.xref_set_key(xref, "ColorSpace", "/DeviceRGB")
+    doc.save(src)
+    doc.close()
+    only_text = _edit(src, str(tmp_path / "add.pdf"), [0], mode="add")      # шрифт и текст без затирания
+    grown = _edit(src, out, [0]) - only_text
+    assert grown < 1.0 * len(data), grown          # как одна страница-JPEG, а не Flate на мегабайты
+    with pdf.open(out) as doc:
+        (xref, *_), = doc[0].get_images(full=True)
+        assert doc.xref_get_key(xref, "Filter")[1] == "/DCTDecode"
+        assert doc.xref_get_key(xref, "ColorSpace")[1] == "/DeviceRGB"
+    assert np.abs(_render(src, 1) - _render(out, 1)).max() == 0
