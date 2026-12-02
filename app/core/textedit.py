@@ -42,6 +42,8 @@ class Edit:
     color: int = 0
     align: int = 0
     font_data: bytes | None = None
+    # Линии «Рисовать» в режиме исправления скана: каждая — точки (x, y) без поворота страницы.
+    strokes: tuple = ()
 
 
 def bounds(page):
@@ -237,7 +239,39 @@ def _protect(page, areas):
         raise PdfError("Область пересекает ссылку или поле формы. Уточните выделение.")
 
 
+def pack_color(rgb):
+    """(r, g, b) в долях 0..1 → целое, как у цвета текста в правке."""
+    channels = [max(0, min(255, int(round(float(c) * 255)))) for c in rgb]
+    return (channels[0] << 16) | (channels[1] << 8) | channels[2]
+
+
+def _draw_pen(page, edit):
+    """Линия поверх страницы цветом, взятым с ручки или маркера. Бумагу не закрашивает."""
+    lines = [tuple(line) for line in edit.strokes if line]
+    if not lines:
+        raise PdfError("Нечего рисовать.")
+    width = float(edit.size)
+    if not 0.4 <= width <= 24:
+        raise PdfError("Толщина линии должна быть от 0,4 до 24 пунктов.")
+    rgb = tuple(((edit.color >> shift) & 255) / 255 for shift in (16, 8, 0))
+    limit = bounds(page)
+    slack = pdf.Rect(limit.x0 - 1, limit.y0 - 1, limit.x1 + 1, limit.y1 + 1)
+    for line in lines:
+        for x, y in line:
+            if not slack.contains(pdf.Point(x, y)):
+                raise PdfError("Линия выходит за страницу.")
+    for line in lines:
+        if len(line) == 1:
+            page.draw_circle(pdf.Point(line[0]), width / 2, color=rgb, fill=rgb, width=0, overlay=True)
+        else:
+            page.draw_polyline([pdf.Point(p) for p in line], color=rgb, width=width,
+                               lineCap=1, lineJoin=1, closePath=False, overlay=True)
+
+
 def apply(page, edit):
+    if edit.mode == "pen":
+        _draw_pen(page, edit)
+        return
     if edit.mode == "field":
         for field in page.widgets() or ():
             if field.field_name == edit.target.text and field.rect == pdf.Rect(edit.target.rect):
@@ -421,6 +455,53 @@ def paper_color(page, rect, margin=6):
     light = sample.mean(axis=1)
     paper = sample[light >= np.percentile(light, 60)]       # буквы и пыль — темнее бумаги
     return tuple(float(v) / 255 for v in np.median(paper, axis=0))
+
+
+def ink_color(page, point, radius=8):
+    """Цвет ручки или маркера вокруг точки.
+
+    Участок читается так же, как цвет бумаги: картинка страницы в RGB и тот же учёт поворота.
+    Бумага — светлые и почти не цветные пиксели. Штрих — то, что темнее или цветнее.
+    Если под точкой только бумага, возвращает None. Цвет — в долях 0..1, как у paper_color.
+    """
+    import numpy as np
+    p = pdf.Point(point)
+    area = pdf.Rect(p.x - radius, p.y - radius, p.x + radius, p.y + radius) & bounds(page)
+    if area.is_empty or min(area.width, area.height) < 0.4:
+        return None
+    clip = (area * page.rotation_matrix).normalize()
+    if clip.is_empty or min(clip.width, clip.height) < 0.4:
+        return None
+    scale = min(4.0, 480 / max(clip.width, clip.height, 1))
+    pix = page.get_pixmap(matrix=pdf.Matrix(scale, scale).prerotate(0), clip=clip, alpha=False,
+                          colorspace=pdf.csRGB)
+    if pix.width < 2 or pix.height < 2:
+        return None
+    rgb = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.stride)[:, :pix.width * 3]
+    rgb = rgb.reshape(pix.height, pix.width, 3).astype(float)
+    light = rgb.mean(axis=2)
+    sat = rgb.max(axis=2) - rgb.min(axis=2)
+    paperish = (light >= 185) & (sat <= 48)
+    ys, xs = np.mgrid[0:pix.height, 0:pix.width]
+    cy, cx = (pix.height - 1) / 2.0, (pix.width - 1) / 2.0
+    near = (ys - cy) ** 2 + (xs - cx) ** 2 <= (3.5 * scale) ** 2
+    ink_near = near & ~paperish
+    if int(ink_near.sum()) >= 4:
+        chosen = ink_near
+    elif int((~paperish).sum()) >= 0.55 * paperish.size:
+        chosen = ~paperish
+    else:
+        return None
+    paper = rgb[paperish]
+    paper_med = np.median(paper, axis=0) if len(paper) else np.array([255.0, 255.0, 255.0])
+    sel = rgb[chosen]
+    dist = np.sqrt(((sel - paper_med) ** 2).sum(axis=1))
+    if float(np.median(dist)) < 16:
+        return None
+    core = sel[dist >= np.median(dist)]
+    if len(core) == 0:
+        return None
+    return tuple(float(v) / 255 for v in np.median(core, axis=0))
 
 
 def file_stamp(path):

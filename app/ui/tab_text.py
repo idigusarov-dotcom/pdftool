@@ -5,9 +5,9 @@ import os
 import re
 
 import pymupdf as pdf
-from PySide6.QtCore import QEvent, QRectF, QSignalBlocker, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QIcon, QKeySequence, QPen, QPixmap, QShortcut
-from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSignalBlocker, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainterPath, QPen, QPixmap, QShortcut
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
                                QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QProgressDialog,
                                QPushButton, QSpinBox, QToolButton, QVBoxLayout, QWidget)
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDialog, QDia
 from ..core import ocr
 from ..core import textedit as editor
 from ..core.pdfutil import Cancelled, PdfError, human_error, safe_output_path
+from . import style
 from .chrome import DropZone, FileStartPanel, ScreenHeader
 from .infra import UndoMixin
 from .thumbs import page_pixmap, visible_rows
@@ -26,7 +27,8 @@ MODES = {
     "line": ("Изменить строку", "Щёлкните по строке, которую хотите изменить. Tab — следующая строка, Enter — править."),
     "add": ("Добавить текст", "Обведите место для новой надписи."),
     "block": ("Заменить абзац", "Обведите строки целиком. Новый текст будет перенесён внутри рамки."),
-    "scan": ("Исправить скан", "Обведите текст на скане. Участок закрасится цветом бумаги вокруг него."),
+    "scan": ("Исправить скан", "Обведите текст на скане. Участок закрасится цветом бумаги вокруг него. "
+             "«Взять цвет» копирует ручку или маркер, «Рисовать» проводит линию этим цветом."),
     "field": ("Заполнить поле", "Щёлкните по полю PDF-формы. Tab — следующее поле, Enter — заполнить."),
 }
 
@@ -60,6 +62,8 @@ def reading_order(targets, page=None):
 class TextView(PageView):
     picked = Signal(object)
     missed = Signal()
+    sampled = Signal(object)        # точка, с которой берётся цвет ручки или маркера
+    drawn = Signal(object)          # точки линии в неповёрнутых координатах
 
     def __init__(self):
         super().__init__()
@@ -69,7 +73,12 @@ class TextView(PageView):
         self.page = None
         self.targets = []
         self.mode = "line"
+        self.tool = "cover"        # на скане: cover — закрасить, pick — взять цвет, draw — рисовать
+        self.pen_color = QColor("#1a2744")
+        self.pen_width = 2.0
         self.start = None
+        self._stroke = None
+        self._ink_item = None
         self.highlight = None
         self.current = None         # строка, выбранная с клавиатуры
         self.marks = []
@@ -88,6 +97,8 @@ class TextView(PageView):
         self.set_page(page_pixmap(doc, number, dpi))
         self.page = page
         self.start = None
+        self._stroke = None
+        self._ink_item = None
         pen = QPen(QColor("#0879db"), 2)
         pen.setCosmetic(True)
         self.highlight = self.scene().addRect(QRectF(), pen, QColor(44, 143, 239, 34))
@@ -159,6 +170,39 @@ class TextView(PageView):
         return pdf.Point(pos.x() * self.page.rect.width / w,
                          pos.y() * self.page.rect.height / h) * self.page.derotation_matrix
 
+    def _scene_point(self, p):
+        shown = pdf.Point(p) * self.page.rotation_matrix
+        w, h = self._size()
+        return QPointF(shown.x * w / self.page.rect.width, shown.y * h / self.page.rect.height)
+
+    def cancel_stroke(self):
+        self._stroke = None
+        if self._ink_item is not None and self._ink_item.scene() is not None:
+            self.scene().removeItem(self._ink_item)
+        self._ink_item = None
+
+    def _paint_stroke(self, pts):
+        path = QPainterPath()
+        scene_pts = [self._scene_point(p) for p in pts]
+        w, _h = self._size()
+        px = max(1.0, self.pen_width * w / max(self.page.rect.width, 1))
+        if len(scene_pts) == 1:
+            path.addEllipse(scene_pts[0], px / 2, px / 2)
+        else:
+            path.moveTo(scene_pts[0])
+            for q in scene_pts[1:]:
+                path.lineTo(q)
+        pen = QPen(self.pen_color, 0 if len(pts) == 1 else px)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        if self._ink_item is None or self._ink_item.scene() is None:
+            self._ink_item = self.scene().addPath(path, pen)
+            self._ink_item.setZValue(4)
+        else:
+            self._ink_item.setPath(path)
+            self._ink_item.setPen(pen)
+        self._ink_item.setBrush(self.pen_color if len(pts) == 1 else Qt.NoBrush)
+
     def outline(self, rect=None):
         if self.highlight is None:
             return
@@ -178,6 +222,14 @@ class TextView(PageView):
     def mouseMoveEvent(self, event):
         if self.page is not None:
             p = self.point(event)
+            if self._stroke is not None:
+                if p in editor.bounds(self.page):
+                    last = self._stroke[-1]
+                    if abs(p.x - last.x) + abs(p.y - last.y) >= 0.35:
+                        self._stroke.append(p)
+                        self._paint_stroke(self._stroke)
+                event.accept()
+                return
             if self.start is not None:
                 self.outline(self.region(p))
             else:
@@ -199,6 +251,11 @@ class TextView(PageView):
                         self.picked.emit(target)
                     else:
                         self.missed.emit()
+                elif self.mode == "scan" and self.tool == "pick":
+                    self.sampled.emit(p)
+                elif self.mode == "scan" and self.tool == "draw":
+                    self._stroke = [p]
+                    self._paint_stroke(self._stroke)
                 else:
                     self.start = p
                 event.accept()
@@ -206,6 +263,18 @@ class TextView(PageView):
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if self._stroke is not None and event.button() == Qt.LeftButton:
+            p = self.point(event)
+            if p in editor.bounds(self.page):
+                last = self._stroke[-1]
+                if abs(p.x - last.x) + abs(p.y - last.y) >= 0.35:
+                    self._stroke.append(p)
+            pts = tuple((float(p.x), float(p.y)) for p in self._stroke)
+            self.cancel_stroke()
+            if pts:
+                self.drawn.emit(pts)
+            event.accept()
+            return
         if self.start is not None and event.button() == Qt.LeftButton:
             area = self.region(self.point(event))
             self.start = None
@@ -442,6 +511,7 @@ class TextTab(QWidget, UndoMixin):
         self.turns: dict[int, int] = {}
         self.opened_layout = None
         self.page_layout = None
+        self.ink_rgb = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 18, 24, 16)
         self.header = ScreenHeader("Текст", "Редактируйте текст на странице, исправляйте сканы и заполняйте формы.",
@@ -486,10 +556,54 @@ class TextTab(QWidget, UndoMixin):
         self.hint = QLabel()
         self.hint.setWordWrap(True)
         layout.addWidget(self.hint)
+        self.scan_tools = QWidget()
+        tools = QHBoxLayout(self.scan_tools)
+        tools.setContentsMargins(0, 0, 0, 0)
+        tools.setSpacing(8)
+        self.scan_group = QButtonGroup(self)
+        self.scan_group.setExclusive(True)
+        self.btn_cover = big_button("Закрасить", icon_name="square",
+                                    tip="Обвести участок: он закрасится цветом бумаги вокруг")
+        self.btn_pick = big_button("Взять цвет", icon_name="mouse-pointer-click",
+                                   tip="Щёлкнуть по штриху ручки или маркера и взять его цвет со страницы")
+        self.btn_draw = big_button("Рисовать", icon_name="pen-tool",
+                                   tip="Провести линию цветом, взятым со страницы")
+        self.btn_cover.setAccessibleName("Закрасить участок цветом бумаги")
+        self.btn_pick.setAccessibleName("Взять цвет ручки или маркера")
+        self.btn_draw.setAccessibleName("Рисовать взятым цветом")
+        for button in (self.btn_cover, self.btn_pick, self.btn_draw):
+            button.setCheckable(True)
+            self.scan_group.addButton(button)
+            tools.addWidget(button)
+        self.btn_cover.setChecked(True)
+        self.ink_swatch = QLabel()
+        self.ink_swatch.setFixedSize(18, 18)
+        self.ink_label = QLabel("Цвет не взят")
+        self.ink_label.setObjectName("Muted")
+        tools.addWidget(self.ink_swatch)
+        tools.addWidget(self.ink_label)
+        tools.addWidget(QLabel("Толщина"))
+        self.pen_width = QDoubleSpinBox()
+        self.pen_width.setAccessibleName("Толщина линии")
+        self.pen_width.setDecimals(1)
+        self.pen_width.setRange(0.4, 24)
+        self.pen_width.setSingleStep(0.2)
+        self.pen_width.setValue(2.0)
+        self.pen_width.setSuffix(" пт")
+        self.pen_width.setMaximumWidth(92)
+        tools.addWidget(self.pen_width)
+        tools.addStretch(1)
+        layout.addWidget(self.scan_tools)
         self.view = TextView()
         self.mode.currentIndexChanged.connect(self.update_mode)
         self.view.picked.connect(self.edit)
         self.view.missed.connect(self.missed)
+        self.view.sampled.connect(self.sample_ink)
+        self.view.drawn.connect(self.add_stroke)
+        self.scan_group.buttonToggled.connect(self._scan_tool_toggled)
+        self.pen_width.valueChanged.connect(self._pen_width_changed)
+        self._show_ink_chip()
+        self._mark_scan_tools()
         body = QHBoxLayout()
         self.thumbs = QListWidget()
         self.thumbs.setAccessibleName("Миниатюры страниц")
@@ -625,6 +739,10 @@ class TextTab(QWidget, UndoMixin):
         self.page_layout = layout
         self.number = number
         self.edits = []
+        self.ink_rgb = None
+        self._show_ink_chip()
+        if not self.btn_cover.isChecked():
+            self.btn_cover.setChecked(True)
         self.query.clear()
         self.reset_undo()
         self.dz.set_loaded(os.path.basename(path))
@@ -649,8 +767,11 @@ class TextTab(QWidget, UndoMixin):
             widget.setEnabled(ready)
         key = self.mode.currentData()
         self.view.mode = key
+        self.view.tool = self._scan_tool_key() if key == "scan" else "cover"
+        self.scan_tools.setVisible(ready and key == "scan")
+        self.btn_draw.setEnabled(ready and key == "scan" and self.ink_rgb is not None)
         self.view.targets = []
-        hint = MODES[key][1]
+        hint = self._scan_hint() if key == "scan" else MODES[key][1]
         if ready:
             page = self.view.page
             if key == "line":
@@ -671,6 +792,89 @@ class TextTab(QWidget, UndoMixin):
         # Шаги сверху обновляются по таймеру раз в 0,4 с; после открытия файла показываем сразу.
         if self.header.steps.items:
             self.header.steps.set_done(self.step_index())
+
+    def _scan_tool_key(self):
+        if self.btn_draw.isChecked() and self.ink_rgb is not None:
+            return "draw"
+        if self.btn_pick.isChecked():
+            return "pick"
+        return "cover"
+
+    def _scan_hint(self):
+        tool = self._scan_tool_key()
+        if tool == "pick":
+            return ("Щёлкните по штриху ручки или маркера. Цвет возьмётся со страницы, "
+                    "как берётся цвет бумаги.")
+        if tool == "draw":
+            return "Проведите линию. Она сохранится цветом, взятым со страницы."
+        return MODES["scan"][1]
+
+    def _mark_scan_tools(self):
+        """Выбранный инструмент скана — синяя кнопка, остальные — обычные."""
+        for button in (self.btn_cover, self.btn_pick, self.btn_draw):
+            on = button.isChecked()
+            button.setProperty("kind", "primary" if on else "secondary")
+            button.setIcon(style.icon(button.property("icon_name"), "#ffffff" if on else None))
+            button.style().unpolish(button)
+            button.style().polish(button)
+
+    def _scan_tool_toggled(self, _button, on):
+        if not on:
+            return
+        self.view.cancel_stroke()
+        self._mark_scan_tools()
+        if self.mode.currentData() == "scan":
+            self.view.tool = self._scan_tool_key()
+            self.hint.setText(self._scan_hint())
+
+    def _pen_width_changed(self, value):
+        self.view.pen_width = float(value)
+
+    def _show_ink_chip(self):
+        chip = QPixmap(18, 18)
+        if self.ink_rgb is None:
+            chip.fill(QColor("#d9d9d9"))
+            self.ink_label.setText("Цвет не взят")
+            self.ink_swatch.setAccessibleName("Цвет не взят")
+            self.view.pen_color = QColor("#1a2744")
+        else:
+            color = QColor.fromRgbF(*self.ink_rgb)
+            chip.fill(color)
+            self.ink_label.setText("Цвет ручки")
+            self.ink_swatch.setAccessibleName(f"Взятый цвет {color.name()}")
+            self.view.pen_color = color
+        self.ink_swatch.setPixmap(chip)
+        self.btn_draw.setEnabled(self.doc is not None and self.mode.currentData() == "scan"
+                                 and self.ink_rgb is not None)
+
+    def sample_ink(self, point):
+        color = editor.ink_color(self.view.page, point)
+        if color is None:
+            self.hint.setText("Здесь нет штриха. Щёлкните по ручке или маркеру, а не по бумаге.")
+            return
+        self.ink_rgb = color
+        self._show_ink_chip()
+        self.btn_draw.setChecked(True)
+        self.hint.setText("Цвет взят со страницы. Проведите линию — она сохранится этим цветом.")
+
+    def add_stroke(self, points):
+        if not points or self.ink_rgb is None:
+            self.hint.setText("Сначала нажмите «Взять цвет» и щёлкните по штриху на странице.")
+            return
+        width = float(self.pen_width.value())
+        xs = [p[0] for p in points]
+        ys = [p[1] for p in points]
+        pad = width / 2 + 0.4
+        rect = (pdf.Rect(min(xs) - pad, min(ys) - pad, max(xs) + pad, max(ys) + pad)
+                & editor.bounds(self.view.page))
+        if rect.is_empty:
+            rect = pdf.Rect(xs[0], ys[0], xs[0] + 0.6, ys[0] + 0.6)
+        edit = editor.Edit(self.number, "pen", editor.Target(tuple(rect)), "",
+                           size=width, color=editor.pack_color(self.ink_rgb), strokes=(tuple(points),))
+        try:
+            self.change([edit])
+        except Exception as exc:
+            self.hint.setText(human_error(exc))
 
     def missed(self):
         if self.view.mode == "line" and self.view.targets:
@@ -880,7 +1084,10 @@ class TextTab(QWidget, UndoMixin):
                      "формы. Результат сохраняется копией, исходный файл не меняется."),
                 Step(self.start.button, "Выбрать файл", "Откройте PDF для редактирования текста или скана."),
                 Step(self.dz, "Открыть PDF", "Выберите документ или перетащите его сюда."),
-                Step(self.mode, "Выбрать инструмент", "Щёлкните строку или поле формы. Для абзаца и скана обведите область."),
+                Step(self.mode, "Выбрать инструмент", "Щёлкните строку или поле формы. Для абзаца и скана обведите область. "
+                     "На скане можно взять цвет ручки или маркера и дорисовать линию."),
+                Step(self.btn_pick, "Взять цвет штриха", "Щёлкните по ручке или маркеру на странице. "
+                     "«Рисовать» проведёт линию этим цветом поверх бумаги."),
                 Step(self.thumbs, "Страницы", "Выберите страницу по миниатюре или введите её номер внизу."),
                 Step(self.view, "Проверить правку", "После применения правка видна на странице. Кнопка отмены вернёт предыдущий вариант."),
                 Step(self.btn_rot, "Повернуть лист", "Если страница лежит боком, поверните её здесь — так же, как на экране «Страницы»."),
