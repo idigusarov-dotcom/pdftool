@@ -204,6 +204,47 @@ def test_pages_merge_split_extract(win, fake, tmp_path):
     assert errors_after(win, n), "неверный диапазон — понятная ошибка"
 
 
+def test_split_uses_order_rotation_and_deletions(win, tmp_path):
+    """Диапазоны и «каждая отдельно» режут список на экране, а не исходный файл."""
+    src = tmp_path / "листы.pdf"
+    with pymupdf.open() as doc:
+        for label in ("P1", "P2", "P3"):
+            page = doc.new_page()
+            page.insert_text((72, 100), label)
+        doc.save(src)
+    pg = win.pages
+    win.show_screen(pg)
+    pg.open(str(src))
+    pg.grid.clearSelection()
+    pg.grid.item(0).setSelected(True)
+    pg.rotate(90)
+    pg.grid.clearSelection()
+    pg.grid.item(2).setSelected(True)
+    pg.delete()
+    assert pg.grid.model().moveRow(QModelIndex(), 1, QModelIndex(), 0)
+    assert pg.state()[0] == [1, 0] and pg.state()[1][0] == 90
+    parts = tmp_path / "части"
+    parts.mkdir()
+    pg.ed_ranges.setText("1")
+    pg.split_ranges(str(parts))
+    saved = list(parts.glob("*.pdf"))
+    assert len(saved) == 1
+    with pymupdf.open(saved[0]) as doc:
+        assert doc[0].get_text().strip() == "P2" and doc[0].rotation == 0
+    n = len(win.toasts_seen)
+    pg.ed_ranges.setText("1-3")
+    pg.split_ranges(str(parts))
+    assert errors_after(win, n), "удалённая страница больше не входит в диапазон"
+    every = tmp_path / "по_одной"
+    every.mkdir()
+    pg.split_every(str(every))
+    found = []
+    for path in every.glob("*.pdf"):
+        with pymupdf.open(path) as doc:
+            found.append((doc[0].get_text().strip(), doc[0].rotation))
+    assert sorted(found) == [("P1", 90), ("P2", 0)]
+
+
 # ---------------------------------------------------------------- Сжатие
 def test_compress_three_levels(win, fake, tmp_path):
     c = clean(fake)

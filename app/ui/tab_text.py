@@ -40,10 +40,18 @@ def same_path(a, b):
     return norm(a) == norm(b)
 
 
-def reading_order(targets):
-    """Строки в порядке чтения: сверху вниз, в строке — слева направо."""
+def seen_rect(rect, page):
+    """Прямоугольник так, как его видно на экране. Цели хранятся без /Rotate."""
+    box = pdf.Rect(rect)
+    if page is not None and page.rotation:
+        box = box * page.rotation_matrix
+    return box
+
+
+def reading_order(targets, page=None):
+    """Строки в порядке чтения на экране: сверху вниз, в строке — слева направо."""
     def key(t):
-        r = pdf.Rect(t.rect)
+        r = seen_rect(t.rect, page)
         return round(r.y0 / max(2.0, r.height * 0.6)), r.x0
     return sorted(targets, key=key)
 
@@ -110,7 +118,7 @@ class TextView(PageView):
 
     def step(self, delta):
         """Tab/Shift+Tab: выбрать следующую/предыдущую строку или поле."""
-        order = reading_order(self.targets)
+        order = reading_order(self.targets, self.page)
         if not order:
             return None
         if self.current in order:
@@ -649,17 +657,23 @@ class TextTab(QWidget, UndoMixin):
         self.view.outline()
 
     def neighbour(self, target, delta):
-        """Следующая строка после правки: список строк перестроен, ищем по положению."""
-        order = reading_order(self.view.targets)
+        """Следующая строка после правки: список строк перестроен, ищем по положению на экране."""
+        page = self.view.page
+        order = reading_order(self.view.targets, page)
         if not order:
             return None
-        here = pdf.Rect(target.rect)
-        same = [t for t in order if pdf.Rect(t.rect).intersects(here)
-                and abs(pdf.Rect(t.rect).y0 - here.y0) < max(1.0, here.height / 2)]
+        here = seen_rect(target.rect, page)
+
+        def placed(item):
+            return seen_rect(item.rect, page)
+
+        same = [t for t in order if placed(t).intersects(here)
+                and abs(placed(t).y0 - here.y0) < max(1.0, here.height / 2)]
         if same:
-            index = order.index(min(same, key=lambda t: abs(pdf.Rect(t.rect).x0 - here.x0)))
+            index = order.index(min(same, key=lambda t: abs(placed(t).x0 - here.x0)))
         else:
-            index = next((i for i, t in enumerate(order) if reading_order([t, target])[0] is target), len(order))
+            index = next((i for i, t in enumerate(order)
+                          if reading_order([t, target], page)[0] is target), len(order))
             index -= 1 if delta > 0 else 0
         index += delta
         if not 0 <= index < len(order):

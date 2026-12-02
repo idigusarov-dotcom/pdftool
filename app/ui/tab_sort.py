@@ -310,6 +310,14 @@ class SortTab(QWidget, UndoMixin):
             t.fp_rec = tp.fingerprint(self.doc, p)
         return t
 
+    def _ink_mode(self) -> str:
+        """Цвет чернил выбранного шаблона. Без шаблона остаются синие — как раньше."""
+        from ..core import templates as tp
+        from ..core.numbers import ocr_ink_mode
+        name = self.tbar.current_name()
+        chosen = tp.get(name) if name else None
+        return ocr_ink_mode(chosen.ink_mode if chosen is not None else "blue")
+
     def apply_template(self, t):
         if not t.zones_rec:
             return
@@ -370,6 +378,7 @@ class SortTab(QWidget, UndoMixin):
         dlg.setMinimumDuration(0)
         path = self.path
         temps = self.tbar.auto_templates()
+        mode = self._ink_mode()
         det: list = []
 
         def done(res):
@@ -392,9 +401,13 @@ class SortTab(QWidget, UndoMixin):
                 self.tpl_names[p] = d.template.name if d.template else ""
             self.set_values(vals)
             prefix = "Распознавание остановлено. " if cancelled else ""
+            hint = ""
+            if got == 0 and mode == "blue":
+                hint = ("\nИскались только синие чернила. Для чёрной ручки выберите шаблон, "
+                        "в котором цвет чернил — чёрные, и распознайте снова.")
             info(self, prefix + f"Распознано: {got} из {len(todo)} пустых.\nНеуверенных (оранжевые): "
                        f"{len([p for p in todo if p in self.unsure])}.\nРукописные цифры распознаются неточно — "
-                       f"проверьте все номера по картинке справа.")
+                       f"проверьте все номера по картинке справа." + hint)
 
         def fail(msg):
             dlg.close()
@@ -404,8 +417,9 @@ class SortTab(QWidget, UndoMixin):
             self.sync_actions()
             error(self, "Не удалось распознать: " + msg)
 
-        t = run_task(lambda prog: numbers.read_document(path, zones, "blue", progress=prog, pages=todo,
-                                                           temps=temps, role="rec", detected=det), done, fail,
+        t = run_task(lambda prog: numbers.read_document(path, zones, mode, progress=prog, pages=todo,
+                                                           temps=temps, role="rec", detected=det,
+                                                           template_ink=True), done, fail,
                      lambda i, n: dlg.setValue(int(100 * i / max(n, 1))))
         self._reading = t
         self.sync_actions()

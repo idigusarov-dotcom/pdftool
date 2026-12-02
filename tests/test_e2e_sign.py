@@ -153,12 +153,54 @@ def test_frames_global_and_own(win, fake, tmp_path):
         where = own if r == 2 else low
         assert ink_in(out, r, where) - ink_in(meta["receipts"], r, where) > 80, r
         assert ink_in(out, r, sig.DEFAULT_DST_RECT) - ink_in(meta["receipts"], r, sig.DEFAULT_DST_RECT) < 30, r
-    # отмена: последняя правка (своя рамка) уходит
+    # отмена сдвига возвращает место, закреплённое галочкой; ещё одна — снимает исключение
+    s.undo_stack.undo()
+    assert same(s.job.dst_overrides.get(2), low)
     s.undo_stack.undo()
     assert 2 not in s.job.dst_overrides
     # «Рамки по умолчанию»
     s.reset_rects()
     assert same(s.job.dst_rect, sig.DEFAULT_DST_RECT) and not s.job.dst_overrides
+
+
+def test_own_frame_checkbox_pins_and_clears(win, fake):
+    """Галочка закрепляет место сразу, а снятие убирает исключение и с экрана, и из задания."""
+    meta = pair(fake, "clean")
+    s = win.sign
+    s.open_acts(meta["acts"])
+    s.open_receipts(meta["receipts"])
+    s.table.setCurrentCell(1, 2)
+    assert 1 not in s.job.dst_overrides
+    s.chk_dst_own.setChecked(True)
+    pinned = s.job.dst_overrides[1]
+    assert same(pinned, s.view_rec.get_nrect())
+    s.table.setCurrentCell(0, 2)
+    moved = NRect(0.45, 0.70, 0.85, 0.76)
+    s.view_rec.set_nrect(moved)
+    assert same(s.job.dst_rect, moved) and same(s.job.dst_overrides[1], pinned)
+    s.table.setCurrentCell(1, 2)
+    assert s.chk_dst_own.isChecked() and same(s.view_rec.get_nrect(), pinned)
+    s.chk_dst_own.setChecked(False)
+    assert 1 not in s.job.dst_overrides and same(s.view_rec.get_nrect(), moved)
+    s.table.setCurrentCell(0, 2)
+    s.table.setCurrentCell(1, 2)
+    assert not s.chk_dst_own.isChecked() and same(s.view_rec.get_nrect(), moved)
+    s.chk_dst_own.setChecked(True)
+    own = NRect(0.12, 0.50, 0.52, 0.56)
+    s.view_rec.set_nrect(own)
+    assert same(s.job.dst_overrides.get(1), own)
+    s.chk_dst_own.setChecked(False)
+    newer = NRect(0.20, 0.22, 0.55, 0.30)
+    s.view_rec.set_nrect(newer)
+    assert 1 not in s.job.dst_overrides and same(s.job.dst_rect, newer)
+    s.table.setCurrentCell(3, 2)
+    s.table.setCurrentCell(1, 2)
+    assert not s.chk_dst_own.isChecked() and same(s.view_rec.get_nrect(), newer)
+    act = s.job.mapping[1]
+    s.chk_src_own.setChecked(True)
+    assert act in s.job.src_overrides
+    s.chk_src_own.setChecked(False)
+    assert act not in s.job.src_overrides
 
 
 def test_template_roundtrip_and_zone(win, fake, tmp_path):

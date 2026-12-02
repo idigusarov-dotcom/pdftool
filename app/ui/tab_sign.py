@@ -97,6 +97,7 @@ class SignTab(QWidget, UndoMixin):
         self.chk_src_own = QCheckBox("Рамка только для этой страницы источника")
         v1.addWidget(self.chk_src_own)
         self.chk_src_own.setToolTip("Отметьте, если на этой странице источника нужная область в другом месте: рамка изменится только здесь")
+        self.chk_src_own.toggled.connect(self.src_own_toggled)
         self.card_act = g1
         split.addWidget(g1)
 
@@ -108,6 +109,7 @@ class SignTab(QWidget, UndoMixin):
         self.chk_dst_own = QCheckBox("Рамка только для этой страницы назначения")
         v2.addWidget(self.chk_dst_own)
         self.chk_dst_own.setToolTip("Отметьте, чтобы рамка изменилась только для этой страницы назначения")
+        self.chk_dst_own.toggled.connect(self.dst_own_toggled)
         self.card_rec = g2
         split.addWidget(g2)
         self.split = split
@@ -516,8 +518,30 @@ class SignTab(QWidget, UndoMixin):
     # ---------- для пакетного режима ----------
     def load_pair(self, acts: str, receipts: str, template: str | None = None, mapping=None,
                   src_overrides=None, dst_overrides=None, reviewed_settings=None):
-        if not (self.open_acts(acts) and self.open_receipts(receipts)):
+        # Оба файла открываем до смены экрана. Иначе при сбое второго остаётся чужая пара
+        # (новый источник и старое назначение), а Ctrl+Z уже нечего возвращать.
+        acts_doc = try_open_pdf(self, acts)
+        if acts_doc is None:
             return False
+        rec_doc = try_open_pdf(self, receipts)
+        if rec_doc is None:
+            acts_doc.close()
+            return False
+        if self.job and not confirm_discard(self, "пары страниц и рамки"):
+            acts_doc.close()
+            rec_doc.close()
+            return False
+        self._cancel_recognize()
+        old_acts, self.acts_path, self.acts = self.acts, acts, acts_doc
+        old_rec, self.rec_path, self.rec = self.rec, receipts, rec_doc
+        self._close_doc(old_acts)
+        self._close_doc(old_rec)
+        self.dz_acts.set_loaded(f"{os.path.basename(acts)} · {len(self.acts)} стр.")
+        self.dz_rec.set_loaded(f"{os.path.basename(receipts)} · {len(self.rec)} стр.")
+        self.nums_act = []
+        self.nums_rec = []
+        self.page_tpl = {"act": {}, "rec": {}}
+        self.rebuild()
         self.tbar.reload(template or NONE)
         if template:
             t = tp.get(template)
@@ -608,6 +632,42 @@ class SignTab(QWidget, UndoMixin):
             self.job.dst_rect = nr
             save_rect("sign/dst", nr)
         self.commit("рамка в назначении")
+
+    def src_own_toggled(self, checked):
+        self._own_toggled(checked, src=True)
+
+    def dst_own_toggled(self, checked):
+        self._own_toggled(checked, src=False)
+
+    def _own_toggled(self, checked, src: bool):
+        """Галочка «только эта страница» сразу закрепляет место и так же сразу его отпускает."""
+        if self._loading or not self.job:
+            return
+        row, act = self.current()
+        if src:
+            page, box, view, shared = act, self.chk_src_own, self.view_act, self.job.src_rect
+            overrides = self.job.src_overrides
+        else:
+            page, box, view, shared = row, self.chk_dst_own, self.view_rec, self.job.dst_rect
+            overrides = self.job.dst_overrides
+        if page is None:
+            self._loading = True
+            box.setChecked(False)
+            self._loading = False
+            return
+        if checked:
+            nr = view.get_nrect()
+            if nr is None:
+                return
+            overrides[page] = nr
+        else:
+            overrides.pop(page, None)
+            self._loading = True
+            view.set_nrect(shared, emit=False)
+            self._loading = False
+        if src:
+            self._ink_timer.start()
+        self.commit("рамка только для этой страницы" if checked else "общая рамка")
 
     def ink_changed(self, *_):
         if self._loading or not self.job:

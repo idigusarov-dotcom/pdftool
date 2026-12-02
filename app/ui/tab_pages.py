@@ -151,7 +151,7 @@ class PagesTab(QWidget, UndoMixin):
         self.btn_split = big_button("✂ По диапазонам…", self.split_ranges)
         sp.addWidget(self.btn_split)
         self.btn_split_every = big_button("Каждая отдельно…", self.split_every, icon_name="scissors",
-                                          tip="Сохранить каждую страницу исходного PDF отдельно")
+                                          tip="Сохранить каждую страницу отдельно, с текущим порядком и поворотами")
         sp.addWidget(self.btn_split_every)
         # Разделение нужно редко — свёрнуто, чтобы после открытия файла было меньше кнопок.
         self.split_box = Collapsible("Разделить файл на части")
@@ -493,38 +493,41 @@ class PagesTab(QWidget, UndoMixin):
         remember_dir(d)
         return d
 
+    def _split_current(self, groups, out_dir: str, title: str):
+        """groups — номера в текущем списке (после удаления и перестановки), не в исходном файле."""
+        order, rot = self.state()
+        mapped = [[order[i] for i in group] for group in groups]
+        try:
+            with progress_window(self, title) as prog:
+                outs = prog.run(pages.split, self.path, mapped, out_dir, rotations=rot)
+        except Cancelled:
+            return info(self, "Остановлено. Уже созданные части остались в папке.")
+        except Exception as e:  # noqa: BLE001
+            log.exception("Разделение")
+            return error(self, str(e))
+        self._exported.add("pages")
+        info(self, f"Готово! Создано файлов: {len(outs)}", action=("Открыть папку", lambda: open_folder(out_dir)))
+
     def split_ranges(self, out_dir: str = ""):
         if not self.doc:
             return error(self, "Сначала откройте PDF.")
+        order, _ = self.state()
+        if not order:
+            return error(self, "Не осталось ни одной страницы.")
         try:
-            groups = pages.parse_ranges(self.ed_ranges.text(), len(self.doc))
+            groups = pages.parse_ranges(self.ed_ranges.text(), len(order))
         except ValueError as e:
             return error(self, str(e))
         out_dir = out_dir or self._out_dir()
         if out_dir:
-            try:
-                with progress_window(self, "Разделяю файл…") as prog:
-                    outs = prog.run(pages.split, self.path, groups, out_dir)
-            except Cancelled:
-                return info(self, "Остановлено. Уже созданные части остались в папке.")
-            except Exception as e:  # noqa: BLE001
-                log.exception("Разделение")
-                return error(self, str(e))
-            self._exported.add("pages")
-            info(self, f"Готово! Создано файлов: {len(outs)}", action=("Открыть папку", lambda: open_folder(out_dir)))
+            self._split_current(groups, out_dir, "Разделяю файл…")
 
     def split_every(self, out_dir: str = ""):
         if not self.doc:
             return error(self, "Сначала откройте PDF.")
+        order, _ = self.state()
+        if not order:
+            return error(self, "Не осталось ни одной страницы.")
         out_dir = out_dir or self._out_dir()
         if out_dir:
-            try:
-                with progress_window(self, "Сохраняю каждую страницу отдельно…") as prog:
-                    outs = prog.run(pages.split_every_page, self.path, out_dir)
-            except Cancelled:
-                return info(self, "Остановлено. Уже созданные файлы остались в папке.")
-            except Exception as e:  # noqa: BLE001
-                log.exception("Разделение")
-                return error(self, str(e))
-            self._exported.add("pages")
-            info(self, f"Готово! Создано файлов: {len(outs)}", action=("Открыть папку", lambda: open_folder(out_dir)))
+            self._split_current([[i] for i in range(len(order))], out_dir, "Сохраняю каждую страницу отдельно…")
