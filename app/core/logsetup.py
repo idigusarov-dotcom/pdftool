@@ -1,13 +1,57 @@
 """Журнал ошибок и данные программы в папке пользователя."""
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
+import re
 import sys
 import tempfile
 from logging.handlers import RotatingFileHandler
 
 log = logging.getLogger("pdftool")
+
+
+# Путь в тексте журнала: «C:\…», «\\сервер\…», «/…», «~/…». С пробелами внутри — только до известного
+# расширения (иначе не понять, где путь кончается); без расширения — до пробела.
+_EXT = r"pdf|png|jpe?g|tiff?|bmp|gif|webp|heic|csv|json|txt|log|ini|zip|xlsx?|docx?|ttf|otf|py|pyc|tmp"
+_START = r"(?<![\w.:/\\])(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|/)"
+_PATH_RE = re.compile(
+    rf"{_START}[^\n\r\t\"'<>|*?«»]*?\.(?:{_EXT})(?![\w])"
+    rf"|{_START}[^\s\"'<>|*?«»]+",
+    re.IGNORECASE)
+
+
+def short_path(path: str) -> str:
+    """Стабильный короткий код вместо полного пути: «файл-3f9a.pdf» (расширение сохраняется).
+
+    Один и тот же путь всегда даёт один и тот же код, так что по журналу видно, что речь об одном файле,
+    но имя папки пользователя и имена файлов в журнал не попадают. Файлы самой программы (.py) остаются
+    под своим именем — без пути: это нужно, чтобы разобрать ошибку."""
+    raw = path.rstrip("\\/")
+    name = re.split(r"[\\/]", raw)[-1]
+    ext = os.path.splitext(name)[1]
+    if ext.lower() in (".py", ".pyc"):
+        return name
+    digest = hashlib.sha1(raw.encode("utf-8", "surrogatepass")).hexdigest()[:4]
+    return f"файл-{digest}{ext.lower() if len(ext) <= 6 else ''}"
+
+
+# Имя файла без папки в кавычках «…» (так его пишут сообщения программы) — тоже код: в имени бывает фамилия.
+_DOC_EXT = r"pdf|png|jpe?g|tiff?|bmp|gif|webp|heic|csv|json|txt|zip|xlsx?|docx?"
+_QUOTED_NAME_RE = re.compile(rf"(?<=«)[^«»\n\\/]+?\.(?:{_DOC_EXT})(?=»)", re.IGNORECASE)
+
+
+def hide_paths(text: str) -> str:
+    text = _PATH_RE.sub(lambda m: short_path(m.group(0)), text)
+    return _QUOTED_NAME_RE.sub(lambda m: short_path(m.group(0)), text)
+
+
+class PathHidingFormatter(logging.Formatter):
+    """Пишет в log.txt короткие коды вместо полных путей — и в сообщениях, и в трассировках ошибок."""
+
+    def format(self, record):
+        return hide_paths(super().format(record))
 
 
 def data_dir() -> str:
@@ -50,7 +94,7 @@ def setup_logging() -> str | None:
         except OSError:
             log.addHandler(logging.NullHandler())
             return None
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    handler.setFormatter(PathHidingFormatter("%(asctime)s %(levelname)s %(message)s"))
     log.addHandler(handler)
     log.setLevel(logging.INFO)
     return handler.baseFilename
