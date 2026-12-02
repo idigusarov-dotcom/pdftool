@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
+import zlib
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -242,12 +244,28 @@ def _image_key(page, xref):
         return None
 
 
+def _jpeg_bytes(doc, xref):
+    """Исходные байты JPEG картинки. Бывает и «Flate поверх JPEG» (/Filter [/FlateDecode /DCTDecode]):
+    такой файл дают некоторые сканеры. None — если там не JPEG, который можно открыть как есть."""
+    raw = doc.xref_stream_raw(xref)
+    kind, filters = doc.xref_get_key(xref, "Filter")
+    names = [n for n in re.findall(r"/(\w+)", filters)] if kind in ("array", "name") else []
+    if names == ["DCTDecode"]:
+        return raw
+    if names == ["FlateDecode", "DCTDecode"] and doc.xref_get_key(xref, "DecodeParms")[0] == "null":
+        try:
+            return zlib.decompress(raw)
+        except zlib.error:
+            return None
+    return None
+
+
 def _jpeg_images(page):
     """JPEG-картинки страницы до затирания: xref -> (ширина, высота, где стоит)."""
     doc, found = page.parent, {}
     for item in page.get_images(full=True):
         xref, smask, w, h = item[:4]
-        if smask or "DCTDecode" not in doc.xref_get_key(xref, "Filter")[1]:
+        if smask or "DCTDecode" not in doc.xref_get_key(xref, "Filter")[1] or _jpeg_bytes(doc, xref) is None:
             continue
         key = _image_key(page, xref)
         if key:
@@ -278,7 +296,7 @@ def _rejpeg_patched(page, jpegs):
             continue
         orig = same[0]
         try:
-            src = Image.open(io.BytesIO(doc.xref_stream_raw(orig)))
+            src = Image.open(io.BytesIO(_jpeg_bytes(doc, orig)))
             if src.mode not in ("L", "RGB") or src.size != (w, h) or not getattr(src, "quantization", None):
                 continue
             pix = pdf.Pixmap(doc, xref)
