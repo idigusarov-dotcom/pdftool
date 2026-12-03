@@ -40,6 +40,7 @@ def test_fit_and_expand_match_export(mode, rotation):
 
 def test_preview_is_removed_on_cancel_and_fit_keeps_original(win, tmp_path):
     from app.ui.tab_text import EditDialog
+    from e2e_lib import app, wait_until
     from PySide6.QtTest import QTest
 
     path = str(tmp_path / "source.pdf")
@@ -64,8 +65,8 @@ def test_preview_is_removed_on_cancel_and_fit_keeps_original(win, tmp_path):
     dlg.options_toggle.click()
     dlg.input.selectAll()
     QTest.keyClicks(dlg.input, "An unusually long first label")
-    QTest.qWait(240)
-    assert dlg.fit_button.isEnabled() and not dlg.apply_button.isEnabled()
+    assert wait_until(app, lambda: dlg.fit_button.isEnabled() and not dlg.apply_button.isEnabled(),
+                      timeout=3), dlg.font_hint.text()
     dlg.fit_button.click()
     assert dlg.apply_button.isEnabled() and dlg.size.value() < target.size
     assert tab.view.preview_item is not None
