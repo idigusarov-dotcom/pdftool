@@ -120,6 +120,7 @@ class ScreenHeader(QWidget):
     При первом посещении под пояснением появляется строка-предложение тура: она стоит в раскладке,
     поэтому ничего на экране не закрывает."""
     help_clicked = Signal()
+    state_changed = Signal()
 
     def __init__(self, title: str, subtitle: str, steps: list[str], parent=None):
         super().__init__(parent)
@@ -154,6 +155,8 @@ class ScreenHeader(QWidget):
         oh.addWidget(self.offer_icon)
         self.offer_text = QLabel()
         self.offer_text.setWordWrap(True)
+        self._offer_steps = 0
+        self._compact_offer = False
         oh.addWidget(self.offer_text, 1)
         self.offer_show = QPushButton("Показать")
         self.offer_show.setProperty("kind", "primary")
@@ -174,9 +177,22 @@ class ScreenHeader(QWidget):
         self.retheme()
 
     def show_offer(self, n_steps: int):
-        self.offer_text.setText(f"Впервые на этом экране? Короткая подсказка покажет, куда нажимать "
-                                f"({plural_steps(n_steps)}, можно закрыть в любой момент).")
+        self._offer_steps = n_steps
+        self._update_offer_text()
         self.offer.show()
+
+    def set_compact_offer(self, compact: bool):
+        if self._compact_offer != compact:
+            self._compact_offer = compact
+            self._update_offer_text()
+
+    def _update_offer_text(self):
+        count = plural_steps(self._offer_steps)
+        if self._compact_offer:
+            self.offer_text.setText(f"Подсказка по экрану ({count})?")
+        else:
+            self.offer_text.setText(f"Впервые на этом экране? Короткая подсказка покажет, куда нажимать "
+                                    f"({count}, можно закрыть в любой момент).")
 
     def hide_offer(self):
         self.offer.hide()
@@ -383,7 +399,7 @@ class DropZone(PdfDropFrame):
         win = self.window()
         if hasattr(win, "refresh_workspaces"):
             win.refresh_workspaces()
-            QTimer.singleShot(0, win, win.refresh_workspaces)   # если документ запомнят чуть позже
+            win.schedule_refresh()
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
@@ -522,11 +538,14 @@ class Workspace:
 
     KEEP = ("ScreenHeader", "DropZone", "FileStartPanel", "EmptyHint")
 
-    def __init__(self, screen: QWidget, ready, title: str, text: str, icon_name: str = "file-plus"):
+    def __init__(self, screen: QWidget, ready, title: str, text: str, icon_name: str = "file-plus",
+                 *, body: QWidget | None = None, footer: QWidget | None = None):
         self.screen, self.ready = screen, ready
-        layout = screen.layout()
+        layout = (body if body is not None else screen).layout()
         self.items = [w for w in _layout_widgets(layout)
                       if type(w).__name__ not in self.KEEP and not w.property("always") and not w.isHidden()]
+        if footer is not None:
+            self.items.append(footer)
         self.hint = EmptyHint(title, text, icon_name)
         # подсказка — сразу под строкой с плашками «перетащите PDF»
         index = 0

@@ -42,6 +42,42 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt -c constraints.txt
+      - name: Проверка интерфейса при масштабе Windows 125% и 150%
+        id: windows_dpi
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: windows
+          PYTHONIOENCODING: utf-8
+        run: |
+          foreach ($scale in "1.25", "1.5") {
+            $env:QT_SCALE_FACTOR = $scale
+            $tests = @(
+              "tests/test_fragment_workspace.py::test_compact_transfer_keeps_placement_and_opens_written_file"
+              "tests/test_fragment_compact_actions.py::test_transfer_actions_stay_visible_with_first_run_tour"
+              "tests/test_fragment_keyboard.py::test_keyboard_cut_resize_position_and_export"
+              "tests/test_stamp_workspace.py::test_stamp_controls_fit_compact_and_draft_state"
+              "tests/test_stamp_library_ui.py::test_multiline_text_stamp_matches_its_preview_and_can_be_reused"
+              "tests/test_draft_layout.py::test_editor_exposes_local_save_and_pdf_export_on_small_screen"
+              "tests/test_text_live_preview.py::test_preview_is_removed_on_cancel_and_fit_keeps_original"
+              "tests/test_text_replacement_dialog.py::test_enter_validates_latest_input_before_applying"
+              "tests/test_text_dialog_layout.py::test_large_edge_edit_is_visible_and_field_does_not_cover_it[90]"
+              "tests/test_textedit.py::test_rotating_after_typing_keeps_accepted_layout_and_pixels"
+              "tests/test_batch_compact_layout.py::test_restored_queue_actions_fit_and_process_only_remaining"
+              "tests/test_sort_compact_layout.py::test_sort_compact_keeps_export_and_editable_column_visible"
+              "tests/test_about_menu.py"
+              "tests/test_about_layout.py"
+              "tests/test_updates.py::test_about_check_and_retry"
+              "tests/test_update_network.py::test_failed_api_can_be_retried_after_a_same_origin_redirect"
+            )
+            $trace = & python -m pytest -q --tb=short --junitxml=windows-dpi.xml @tests 2>&1
+            $code = $LASTEXITCODE
+            $trace | Out-Host
+            if ($code -ne 0) {
+              $detail = ($trace | Select-Object -Last 25 | Out-String).Replace('%','%25').Replace([string][char]13,'%0D').Replace([string][char]10,'%0A')
+              Write-Host "::error::Windows scale $scale $detail"
+              exit $code
+            }
+          }
       - name: Tests (без реальных PDF часть тестов пропускается; сквозные — на выдуманных сканах)
         env:
           QT_QPA_PLATFORM: offscreen
@@ -49,20 +85,23 @@ jobs:
         id: windows_tests
         run: python -m pytest -q -rs --junitxml=windows-tests.xml tests
       - name: Причины ошибок тестов Windows
-        if: failure() && steps.windows_tests.outcome == 'failure'
+        if: failure() && (steps.windows_tests.outcome == 'failure' || steps.windows_dpi.outcome == 'failure')
         shell: python
+        env:
+          PYTHONIOENCODING: utf-8
         run: |
           import os
           import xml.etree.ElementTree as ET
           from pathlib import Path
-          result = Path("windows-tests.xml")
+          result = Path("windows-dpi.xml" if "${{ steps.windows_dpi.outcome }}" == "failure" else "windows-tests.xml")
           if result.exists():
               with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
                   for case in ET.parse(result).iter("testcase"):
                       for issue in list(case):
                           if issue.tag in ("error", "failure"):
                               test = f"{case.get('classname')}.{case.get('name')}"
-                              print(f"::error::{test}")
+                              detail = (issue.text or issue.get("message", ""))[-2200:].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                              print(f"::error::{test} {detail}")
                               print(f"**{test}**", file=out)
                               print("\n```text", issue.text, "```\n", sep="\n", file=out)
       - uses: actions/upload-artifact@v4
@@ -90,6 +129,9 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "Самопроверка exe не прошла (код $($p.ExitCode))" }
           $r = Get-Content $json -Raw -Encoding utf8 | ConvertFrom-Json
           if ($r.platform -ne "win32" -or -not $r.frozen -or -not $r.ok) { throw "selftest.json: frozen=$($r.frozen) ok=$($r.ok)" }
+          $buildId = $r.checks.'номер сборки и поддержка HTTPS'.result.id
+          $expected = "{0}.{1}" -f $env:GITHUB_RUN_NUMBER, $env:GITHUB_RUN_ATTEMPT
+          if (($buildId -split ' ')[0] -ne $expected) { throw "Неверный номер сборки в EXE: $buildId" }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -135,6 +177,37 @@ jobs:
           python -m pip install -r requirements-dev.txt -c constraints-macos.txt
           pip install dmgbuild -c constraints-macos.txt
           python -c "import platform, PySide6, pymupdf, numpy; print(platform.machine(), platform.mac_ver()[0], PySide6.__version__, pymupdf.VersionBind, numpy.__version__)"
+      - name: Окна и кнопки в нативном интерфейсе macOS
+        id: macos_native
+        timeout-minutes: 5
+        env:
+          QT_QPA_PLATFORM: cocoa
+          PDFTOOL_E2E_SHOTS: e2e-shots/cocoa
+        run: |
+          python -m pytest -q --tb=short \
+            tests/test_platform.py::test_theme_mode_and_old_setting \
+            tests/test_platform.py::test_preview_extract_and_save_current_pages \
+            tests/test_retouch.py::test_pinch_in_retouch_dialog \
+            tests/test_fragment_workspace.py::test_compact_transfer_keeps_placement_and_opens_written_file \
+            tests/test_fragment_compact_actions.py::test_transfer_actions_stay_visible_with_first_run_tour \
+            tests/test_fragment_keyboard.py::test_keyboard_cut_resize_position_and_export \
+            tests/test_stamp_workspace.py::test_stamp_controls_fit_compact_and_draft_state \
+            tests/test_stamp_library_ui.py::test_multiline_text_stamp_matches_its_preview_and_can_be_reused \
+            tests/test_draft_layout.py::test_editor_exposes_local_save_and_pdf_export_on_small_screen \
+            tests/test_text_live_preview.py::test_preview_is_removed_on_cancel_and_fit_keeps_original \
+            tests/test_text_replacement_dialog.py::test_enter_validates_latest_input_before_applying \
+            'tests/test_text_dialog_layout.py::test_large_edge_edit_is_visible_and_field_does_not_cover_it[90]' \
+            tests/test_textedit.py::test_rotating_after_typing_keeps_accepted_layout_and_pixels \
+            tests/test_batch_compact_layout.py::test_restored_queue_actions_fit_and_process_only_remaining \
+            tests/test_sort_compact_layout.py::test_sort_compact_keeps_export_and_editable_column_visible \
+            tests/test_about_menu.py tests/test_about_layout.py tests/test_updates.py::test_about_check_and_retry \
+            tests/test_update_network.py::test_failed_api_can_be_retried_after_a_same_origin_redirect \
+            tests/test_e2e_sign.py::test_preview_renders_requested_receipt > "$RUNNER_TEMP/pytest-mac.log" 2>&1
+          QT_QPA_PLATFORM=offscreen python -m pytest -q --tb=short \
+            'tests/test_onboarding.py::test_tour_bubble_never_covers_its_target[True-size0]' \
+            tests/test_sort_compact_layout.py::test_sort_compact_keeps_export_and_editable_column_visible \
+            tests/test_stamp_navigation.py::test_stamps_sidebar_fits_short_window >> "$RUNNER_TEMP/pytest-mac.log" 2>&1
+          tail -20 "$RUNNER_TEMP/pytest-mac.log"
       - name: Build PdfTool.app
         run: |
           pyinstaller --noconfirm --clean pdftool.spec
@@ -162,27 +235,25 @@ jobs:
         id: macos_tests
         run: |
           python -m pip install 'pytest-timeout==2.4.0'
-          python -m pytest -v -rs --timeout=240 --timeout-method=thread tests > "$RUNNER_TEMP/pytest-mac.log" 2>&1 || {
-            tail -100 "$RUNNER_TEMP/pytest-mac.log"
-            {
-              echo '```text'
-              tail -100 "$RUNNER_TEMP/pytest-mac.log"
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          }
+          python -m pytest -v -rsfE --timeout=240 --timeout-method=thread tests > "$RUNNER_TEMP/pytest-mac.log" 2>&1
           tail -20 "$RUNNER_TEMP/pytest-mac.log"
-      - name: Окна и кнопки в нативном интерфейсе macOS
-        timeout-minutes: 5
-        env:
-          QT_QPA_PLATFORM: cocoa
-          PDFTOOL_E2E_SHOTS: e2e-shots/cocoa
+      - name: Причина ошибки тестов macOS
+        if: failure() && (steps.macos_tests.outcome == 'failure' || steps.macos_native.outcome == 'failure')
         run: |
-          python -m pytest -q \
-            tests/test_platform.py::test_theme_mode_and_old_setting \
-            tests/test_platform.py::test_preview_extract_and_save_current_pages \
-            tests/test_retouch.py::test_pinch_in_retouch_dialog \
-            tests/test_e2e_sign.py::test_preview_renders_requested_receipt
+          tail -100 "$RUNNER_TEMP/pytest-mac.log"
+          detail=$(
+            awk '/^(FAILED|ERROR) tests\// {print $1, $2}' "$RUNNER_TEMP/pytest-mac.log"
+            tail -100 "$RUNNER_TEMP/pytest-mac.log"
+          )
+          detail="${detail//'%'/'%25'}"
+          detail="${detail//$'\r'/'%0D'}"
+          detail="${detail//$'\n'/'%0A'}"
+          printf '::error title=pytest macOS %s::%s\n' "$PDFTOOL_ARCH" "$detail"
+          {
+            echo '```text'
+            tail -100 "$RUNNER_TEMP/pytest-mac.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -199,6 +270,7 @@ jobs:
     needs: [linux-tests, windows, macos]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
           pattern: PdfTool-*
@@ -208,5 +280,7 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: out/*
+          body_path: ${{ hashFiles(format('.github/release-notes/{0}.md', github.ref_name)) != '' && format('.github/release-notes/{0}.md', github.ref_name) || '' }}
+          generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
           make_latest: ${{ !contains(github.ref_name, '-') }}

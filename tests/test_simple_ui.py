@@ -42,7 +42,7 @@ def test_first_screen_is_calm_home(win):
     assert {k for k, *_ in MAIN_TASKS + MORE_TASKS} == keys - {"help", "home"}
 
 
-@pytest.mark.parametrize("key", ["sign", "text", "pages", "batch", "image", "fragment", "compress", "sort"])
+@pytest.mark.parametrize("key", ["sign", "text", "pages", "batch", "image", "fragment", "stamps", "compress", "sort"])
 def test_home_cards_open_their_screens(win, key):
     win.home.more.set_expanded(True)
     win.home.cards[key].click()

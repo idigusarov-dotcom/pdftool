@@ -14,7 +14,9 @@ import posixpath
 import re
 import tempfile
 import zipfile
+import zlib
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from functools import lru_cache
 
 import pymupdf
@@ -69,6 +71,9 @@ _S = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 # а не временную, и показывал знакомое имя.
 _ORIGIN: dict[str, str] = {}
 _CACHE: dict[tuple, str] = {}
+# Вкладка может всё ещё пользоваться предыдущей версией исходника. Держим все
+# её преобразования до выхода из программы и затем удаляем временные файлы.
+_IMPORT_DIRS: list[tempfile.TemporaryDirectory] = []
 
 
 def suffix(path: str) -> str:
@@ -110,7 +115,7 @@ def file_label(path: str) -> str:
     return os.path.basename(opened_from(path)) or os.path.basename(path or "") or path
 
 
-def ensure_pdf_path(path: str) -> str:
+def ensure_pdf_path(path: str, *, converter: Callable[[str, str], None] | None = None) -> str:
     """Путь PDF для обычного открытия. PDF возвращается как есть.
     Остальное переводится во временный PDF; исходный файл не меняется."""
     if is_pdf(path):
@@ -136,32 +141,35 @@ def ensure_pdf_path(path: str) -> str:
     cached = _CACHE.get(key)
     if cached and os.path.isfile(cached):
         return cached
+    folder = tempfile.TemporaryDirectory(prefix="pdftool-", ignore_cleanup_errors=True)
+    dest = os.path.join(folder.name, _stem(path) + ".pdf")
     try:
-        data = _to_pdf_bytes(path)
-    except PdfError:
+        (converter or convert_file)(path, dest)
+    except BaseException:
+        # В том числе при отмене во время записи: в кэш попадают только готовые PDF.
+        folder.cleanup()
         raise
-    except Exception as exc:  # noqa: BLE001 — наружу только понятный текст
-        log.warning("Не переведён в PDF %s: %s", name, exc)
-        raise _convert_error(path, exc) from exc
-    if not data.startswith(b"%PDF-"):
-        raise PdfError(f"Не удалось сделать PDF из «{name}».")
-    dest = _store(path, data)
-    try:
-        opened = open_pdf(dest)
-        opened.close()
-    except PdfError as exc:
-        raise PdfError(f"Не удалось прочитать «{name}» после перевода в PDF. {exc}") from exc
+    _IMPORT_DIRS.append(folder)
     _CACHE[key] = dest
     _ORIGIN[os.path.normcase(os.path.abspath(dest))] = os.path.abspath(path)
     return dest
 
 
-def _store(path: str, data: bytes) -> str:
-    folder = tempfile.mkdtemp(prefix="pdftool-")
-    dest = os.path.join(folder, _stem(path) + ".pdf")
-    with open(dest, "wb") as out:
+def convert_file(path: str, dest: str) -> None:
+    try:
+        data = _to_pdf_bytes(path)
+    except PdfError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Не переведён в PDF %s: %s", path, exc)
+        raise _convert_error(path, exc) from exc
+    if not data.startswith(b"%PDF-"):
+        raise PdfError(f"Не удалось сделать PDF из «{os.path.basename(path)}».")
+    with open(dest, "xb") as out:
         out.write(data)
-    return dest
+    del data
+    with open_pdf(dest):
+        pass
 
 
 def _stem(path: str) -> str:
@@ -291,16 +299,20 @@ def _mupdf_bytes(path: str, *, filetype: str | None = None, stream: bytes | None
 def _finish(data: bytes, source: str) -> bytes:
     doc = pymupdf.open("pdf", data)
     try:
-        meta = dict(doc.metadata or {})
-        meta["title"] = _stem(source)
-        meta["creator"] = "PDF-помощник"
-        try:
-            doc.set_metadata(meta)
-        except (RuntimeError, ValueError):
-            pass
-        return doc.tobytes(garbage=3, deflate=True)
+        return _document_bytes(doc, source)
     finally:
         doc.close()
+
+
+def _document_bytes(doc: pymupdf.Document, source: str) -> bytes:
+    meta = dict(doc.metadata or {})
+    meta["title"] = _stem(source)
+    meta["creator"] = "PDF-помощник"
+    try:
+        doc.set_metadata(meta)
+    except (RuntimeError, ValueError):
+        pass
+    return doc.tobytes(garbage=3, deflate=True)
 
 
 def _word_page(path: str) -> tuple[float, float]:
@@ -377,7 +389,7 @@ def _image_pdf(path: str) -> bytes:
             raise PdfError(f"Не удалось открыть картинку «{name}»: файл повреждён или это не изображение.") from exc
         if doc.page_count < 1:
             raise PdfError(f"В картинке «{name}» нет изображения.")
-        return _finish(doc.tobytes(garbage=3, deflate=True), path)
+        return _document_bytes(doc, path)
     finally:
         doc.close()
 
@@ -407,10 +419,21 @@ def _add_image_page(doc: pymupdf.Document, frame: Image.Image, info: dict) -> No
         frame = frame.convert("RGBA")
     elif frame.mode != "RGB":
         frame = frame.convert("RGB")
-    buf = io.BytesIO()
-    frame.save(buf, "PNG")
     page = doc.new_page(width=width, height=height)
-    page.insert_image(page.rect, stream=buf.getvalue())
+    if frame.mode == "RGB":
+        rgb = frame.tobytes()
+        pixmap = pymupdf.Pixmap(pymupdf.csRGB, frame.width, frame.height, rgb, False)
+        xref = page.insert_image(page.rect, pixmap=pixmap)
+        if doc.xref_get_key(xref, "Filter")[0] == "null":
+            # Сжимаем кадр сейчас: иначе все распакованные кадры живут до записи PDF.
+            packed = zlib.compress(rgb, level=1)
+            if len(packed) < len(rgb):
+                doc.update_stream(xref, packed, compress=False)
+                doc.xref_set_key(xref, "Filter", "/FlateDecode")
+    else:
+        buf = io.BytesIO()
+        frame.save(buf, "PNG")
+        page.insert_image(page.rect, stream=buf.getvalue())
 
 
 @lru_cache(maxsize=1)
@@ -471,7 +494,7 @@ def _pptx_bytes(path: str) -> bytes:
                     _draw_shapes(page, tree, (0.0, 0.0, 1.0, 1.0), package, slide_rels)
             if doc.page_count < 1:
                 raise PdfError(f"В презентации «{name}» нет слайдов.")
-            return _finish(doc.tobytes(garbage=3, deflate=True), path)
+            return _document_bytes(doc, path)
         finally:
             doc.close()
 

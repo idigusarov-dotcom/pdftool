@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+from bisect import bisect_right
 
 import pymupdf
 
@@ -185,13 +186,116 @@ def split_every_page(path: str, out_dir: str, progress=None) -> list[str]:
     return split(path, [[i] for i in range(n)], out_dir, progress=progress)
 
 
+def _prune_calculation_order(doc):
+    """Убрать из очереди вычислений ссылки на поля удалённых страниц."""
+    catalog = doc.pdf_catalog()
+    kind, ref = doc.xref_get_key(catalog, "AcroForm")
+    form, prefix = (int(ref.split()[0]), "") if kind == "xref" else (catalog, "AcroForm/")
+
+    def array(xref, key):
+        kind, value = doc.xref_get_key(xref, key)
+        if kind == "xref":
+            return doc.xref_object(int(value.split()[0]))
+        return value if kind == "array" else ""
+
+    order = array(form, prefix + "CO")
+    if order:
+        reference = re.compile(r"(\d+)\s+\d+\s+R\b")
+        live = set()
+        todo = reference.findall(array(form, prefix + "Fields"))
+        while todo:
+            current = todo.pop()
+            if current not in live:
+                live.add(current)
+                todo.extend(reference.findall(array(int(current), "Kids")))
+        kept = [m[0] for m in reference.finditer(order) if m[1] in live]
+        doc.xref_set_key(form, prefix + "CO", "[" + " ".join(kept) + "]")
+
+
+def _selected_toc(doc, positions):
+    """Сохранить назначения и оформление, поднять детей удалённой закладки к ближайшему родителю."""
+    result, levels = [], []
+    for level, title, number, dest in doc.get_toc(simple=False):
+        del levels[level - 1:]
+        parent = levels[-1] if levels else 0
+        if number > 0 and number - 1 not in positions:
+            levels.append(parent)
+            continue
+        if number > 0:
+            number = positions[number - 1] + 1
+            if dest["kind"] == pymupdf.LINK_GOTO:
+                dest = dict(dest, page=number - 1)
+        levels.append(parent + 1)
+        result.append([parent + 1, title, number, dest])
+    return result
+
+
+def reorder_pages(doc, order):
+    """Переставить или извлечь страницы с сохранением форм, закладок, вложений и меток листов."""
+    count = len(doc)
+    order = list(order)
+    if order == list(range(count)):
+        return
+    if not order or min(order) < 0 or max(order) >= count:
+        raise PdfError("Выберите страницы в пределах документа.")
+    catalog = doc.pdf_catalog()
+    rules = sorted(doc.get_page_labels(), key=lambda rule: rule["startpage"])
+    removed = sorted(set(range(count)).difference(order))
+    if removed:
+        # Виджет удалённого листа иначе останется доступен через AcroForm/Fields.
+        if doc.is_form_pdf:
+            for i in removed:
+                page = doc[i]
+                for widget in list(page.widgets() or ()):
+                    page.delete_widget(widget)
+            _prune_calculation_order(doc)
+        positions = {}
+        for new, old in enumerate(order):
+            positions.setdefault(old, new)
+        toc = _selected_toc(doc, positions)
+        # select фильтрует дерево страниц, структуру, ссылки и именные назначения.
+        # Восстанавливаем отдельно записи каталога, не указывающие на удалённые листы.
+        keys = ("AcroForm", "Names/EmbeddedFiles", "AF", "Collection", "Metadata", "Lang",
+                "OCProperties", "OutputIntents", "ViewerPreferences", "PageMode", "PageLayout")
+        saved = {key: doc.xref_get_key(catalog, key) for key in keys}
+    else:
+        original = doc.xref_object(catalog)
+    doc.select(order)
+    catalog = doc.pdf_catalog()
+    if removed:
+        for key, (kind, value) in saved.items():
+            if kind != "null":
+                doc.xref_set_key(catalog, key, pymupdf.get_pdf_str(value) if kind == "string" else value)
+        # select теряет ветку целиком, если удалена страница родительской закладки.
+        if doc.get_toc() != [row[:3] for row in toc]:
+            doc.set_toc(toc)
+    else:
+        pages_ref = doc.xref_get_key(catalog, "Pages")[1]
+        doc.update_object(catalog, original)
+        doc.xref_set_key(catalog, "Pages", pages_ref)
+    if rules:
+        starts = [rule["startpage"] for rule in rules]
+        reordered = []
+        for new, old in enumerate(order):
+            index = bisect_right(starts, old) - 1
+            rule = rules[index] if index >= 0 else {"startpage": 0, "style": "D"}
+            style, prefix = rule.get("style", ""), rule.get("prefix", "")
+            number = rule.get("firstpagenum", 1) + old - rule["startpage"]
+            if reordered:
+                prev = reordered[-1]
+                if (style == prev["style"] and prefix == prev["prefix"]
+                        and (not style or number == prev["firstpagenum"] + new - prev["startpage"])):
+                    continue
+            reordered.append(dict(startpage=new, style=style, prefix=prefix, firstpagenum=number))
+        doc.set_page_labels(reordered)
+
+
 def rebuild(path: str, order: list[int], rotations: dict[int, int], out_path: str, progress=None) -> int:
     """Новый файл: страницы в порядке `order` (удалённые просто не указаны), с поворотами."""
-    with open_pdf(path) as src, pymupdf.open() as doc:
+    with open_pdf(path) as doc:
         if progress:
             progress(0, len(order))
-        _copy_pages(doc, src, file_label(path), order)
-        _carry_over(doc, src, order)
+        reorder_pages(doc, order)
         for k, i in enumerate(order):
             if progress and k % 10 == 0:
                 progress(k, len(order))

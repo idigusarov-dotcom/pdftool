@@ -91,8 +91,16 @@ with_timeout 300 "$BIN" --self-test "$ST"; CODE=$?
 echo "код выхода: $CODE"
 cat "$ST/selftest.json" || fail "selftest.json не создан"
 [ "$CODE" = "0" ] || fail "самопроверка: код $CODE"
-/usr/bin/python3 -c "import json,sys; r=json.load(open(sys.argv[1])); sys.exit(0 if r['ok'] and r['frozen'] and r['platform'] == 'darwin' and r['machine'] == sys.argv[2] else 1)" \
-  "$ST/selftest.json" "$ARCH" || fail "самопроверка не подтвердила запуск собранной программы для $ARCH"
+/usr/bin/python3 - "$ST/selftest.json" "$ARCH" <<'PY' || fail "самопроверка не подтвердила номер сборки или архитектуру $ARCH"
+import json, os, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    report = json.load(f)
+assert report["ok"] and report["frozen"] and report["platform"] == "darwin" and report["machine"] == sys.argv[2]
+if os.environ.get("GITHUB_RUN_NUMBER"):
+    identifier = report["checks"]["номер сборки и поддержка HTTPS"]["result"]["id"]
+    expected = os.environ["GITHUB_RUN_NUMBER"] + "." + os.environ.get("GITHUB_RUN_ATTEMPT", "1")
+    assert identifier.split(" ", 1)[0] == expected, (identifier, expected)
+PY
 
 echo "== обычный запуск через Finder (open) с PDF из папки с кириллицей"
 PDF="$ST/Проверка путей с пробелами/Источник 1-3.pdf"

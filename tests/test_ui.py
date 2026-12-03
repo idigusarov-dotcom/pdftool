@@ -136,7 +136,7 @@ def test_template_bar_and_batch_ui(win, tmp_path):
     for _ in range(600):
         app.processEvents()
         QThreadPool.globalInstance().waitForDone(50)
-        if b.last_results:
+        if not b.running:
             break
     app.processEvents()
     assert [r["status"] for r in b.last_results] == ["ok", "ok"]

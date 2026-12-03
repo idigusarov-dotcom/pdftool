@@ -486,6 +486,11 @@ def test_close_during_batch_and_with_unsaved(win, fake, tmp_path, monkeypatch):
     from PySide6.QtGui import QCloseEvent
     from PySide6.QtWidgets import QMessageBox
     c = clean(fake)
+    pg = win.pages
+    pg.open(c["receipts"])
+    pg.grid.item(0).setSelected(True)
+    pg.delete()
+    assert pg.is_dirty()
     b = win.batch
     outs = [str(tmp_path / f"п{i}.pdf") for i in range(3)]
     for o in outs:
@@ -493,21 +498,24 @@ def test_close_during_batch_and_with_unsaved(win, fake, tmp_path, monkeypatch):
     b.run_all()
     assert wait_until(app, lambda: b.bar.value() > 0, 60)
     asked = []
-    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *a, **k: (asked.append(a[1]), QMessageBox.Yes)[1]))
+    def answer(parent, title, prompt, *args):
+        asked.append((title, prompt))
+        return QMessageBox.Yes if title == "Идёт обработка пакета" else QMessageBox.No
+
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(answer))
+    summaries = []
+    monkeypatch.setattr(b, "show_summary", summaries.append)
     ev = QCloseEvent()
     win.closeEvent(ev)
-    assert asked and "пакет" in asked[0].lower()
-    assert ev.isAccepted()
-    assert not b.running or wait_until(app, lambda: not b.running, 60)
+    assert not ev.isAccepted() and b.closing_after_batch
+    # Повторный Cmd/Ctrl+Q в период остановки не открывает ещё одно окно.
+    win.closeEvent(ev)
+    assert len(asked) == 1 and "пакет" in asked[0][0].lower()
+    assert wait_until(app, lambda: len(asked) == 2, 60)
+    assert "Страницы" in asked[1][1] and pg.is_dirty() and win.isVisible()
+    assert not b.running and not b.closing_after_batch and not summaries
     done = [o for o in outs if os.path.exists(o)]
     for o in done:
         assert page_count(o) == 5, "готовые файлы целые"
-    # несохранённые изменения: спросить, «Нет» — не закрывать
-    pg = win.pages
-    pg.open(c["receipts"])
-    pg.grid.item(0).setSelected(True)
-    pg.delete()
-    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *a, **k: QMessageBox.No))
-    ev = QCloseEvent()
-    win.closeEvent(ev)
-    assert not ev.isAccepted()
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *args: QMessageBox.Yes))
+    assert win.close() and not win.isVisible()

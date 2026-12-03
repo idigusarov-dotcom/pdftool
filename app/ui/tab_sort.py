@@ -3,27 +3,65 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QSignalBlocker, QSize, Qt, QTimer
 from PySide6.QtGui import QIcon, QPixmap, QTransform
-from PySide6.QtWidgets import (QButtonGroup, QComboBox, QHBoxLayout, QLabel, QMessageBox, QProgressDialog, QRadioButton, QSplitter,
-                               QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QBoxLayout, QButtonGroup, QComboBox, QFrame, QHBoxLayout, QLabel, QMessageBox, QProgressDialog,
+                               QRadioButton, QScrollArea, QSplitter, QStackedWidget, QStyledItemDelegate, QTabBar, QTableWidget,
+                               QTableWidgetItem, QVBoxLayout, QWidget)
 
 from ..core import numbers, sorting
 from ..core.logsetup import log
-from ..core.pdfutil import NRect, PdfError, check_output_path, safe_output_path
+from ..core.pdfutil import NRect, PdfError, file_stamp, human_error, safe_output_path
 from . import style
 from .infra import UndoMixin, load_rect, run_task, save_rect, settings
 from .chrome import Collapsible, DropZone, ScreenHeader
 from .templbar import TemplateBar
 from .thumbs import ThumbLoader, page_pixmap, placeholder_icon, visible_rows
-from ..core.intake import file_label
+from ..core.intake import file_label, is_pdf
 from .widgets import open_document, open_folder, PageView, ask_open_pdf, ask_save, big_button, error, info, zoom_bar
 
 HELP = ("Откройте PDF. Номер страницы впишите в таблицу (двойной щелчок) или нажмите «Распознать номера» — "
         "перед этим нарисуйте на странице справа зелёную зону, где написан номер (для страниц другого вида — зону 2). "
         "Повторы — красные, неуверенно распознанные — оранжевые (проверьте!). Ctrl+Z — отменить.")
 
+FILTERS = (("all", "Все страницы"), ("missing", "Пропуски"), ("duplicate", "Повторы"), ("unsure", "Неуверенные"))
+
 DEFAULT_ZONE = NRect(0.345, 0.218, 0.455, 0.256)
+
+
+class _SortScroll(QScrollArea):
+    def sizeHint(self):
+        size = super().sizeHint()
+        # Внешний QScrollArea учитывает предпочитаемую высоту даже у растяжимого виджета.
+        # На низком экране сначала прокручиваем инструменты, оставляя экспорт на месте.
+        size.setHeight(self.minimumSizeHint().height())
+        return size
+
+
+class LabelDelegate(QStyledItemDelegate):
+    """Tab продолжает ввод в следующем видимом поле «Номер / метка» после пересортировки."""
+
+    def eventFilter(self, editor, event):
+        if event.type() == QEvent.KeyPress and event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            # Пересортировка заменяет ячейки. До следующего клика записываем метку
+            # и закрываем её редактор, пока отложенный сигнал Qt ещё не поставлен в очередь.
+            self.commitData.emit(editor)
+            self.closeEditor.emit(editor, QStyledItemDelegate.NoHint)
+            return True
+        if event.type() == QEvent.KeyPress and event.key() in (Qt.Key_Tab, Qt.Key_Backtab):
+            tab = self.parent()
+            step = -1 if event.key() == Qt.Key_Backtab or event.modifiers() & Qt.ShiftModifier else 1
+            following = tab.following_pages(step)
+            self.commitData.emit(editor)
+            self.closeEditor.emit(editor, QStyledItemDelegate.NoHint)
+            rows = {tab.table.item(r, 0).data(Qt.UserRole): r for r in range(tab.table.rowCount())
+                    if not tab.table.isRowHidden(r)}
+            next_row = next((rows[p] for p in following if p in rows), None)
+            if next_row is not None:
+                tab.table.setCurrentCell(next_row, 1)
+                tab.table.editItem(tab.table.currentItem())
+            return True
+        return super().eventFilter(editor, event)
 
 
 class SortTab(QWidget, UndoMixin):
@@ -43,6 +81,8 @@ class SortTab(QWidget, UndoMixin):
         self._base_rot: dict[int, int] = {}
         self._raw_thumbs: dict[int, object] = {}
         self.zones = {"zone": load_rect("sort/zone1", DEFAULT_ZONE), "zone2": load_rect("sort/zone2", None)}
+        self._compact = self._short = self._narrow_table = None
+        self._split_sizes = [450, 550]
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 18, 24, 16)
         lay.setSpacing(12)
@@ -50,7 +90,7 @@ class SortTab(QWidget, UndoMixin):
                                    "Задайте страницам номера или текстовые метки и сохраните PDF по порядку. Номера можно взять из текста или распознать на скане.",
                                    ["Откройте файл", "Проверьте метки", "Сохраните по порядку"])
         lay.addWidget(self.header)
-        top = QHBoxLayout()
+        top = self.file_controls = QHBoxLayout()
         top.setSpacing(10)
         self.dz = DropZone("Файл для сортировки", "Перетащите сюда документ или нажмите, чтобы выбрать")
         self.dz.clicked.connect(self.open)
@@ -60,17 +100,34 @@ class SortTab(QWidget, UndoMixin):
         self.btn_guess = big_button("🔎 Из текста PDF", self.guess, ghost=True)
         self.btn_order = big_button("Упорядочить", self.sort_table, icon_name="arrow-up-down",
                                     tip="Показать страницы в порядке сохранения")
-        for b_ in (self.btn_recognize, self.btn_guess):
-            top.addWidget(b_)
+        reading = QHBoxLayout()
+        reading.addWidget(self.btn_recognize)
+        reading.addWidget(self.btn_guess)
+        top.addLayout(reading)
         lay.addLayout(top)
-        controls = QHBoxLayout()
+        self.work_scroll = _SortScroll()
+        self.work_scroll.setFrameShape(QFrame.NoFrame)
+        self.work_scroll.setWidgetResizable(True)
+        body = QWidget()
+        work = QVBoxLayout(body)
+        work.setContentsMargins(0, 0, 0, 0)
+        self.work_scroll.setWidget(body)
+        lay.addWidget(self.work_scroll, 1)
+        self.tools_layout = QHBoxLayout()
+        controls = self.order_controls = QHBoxLayout()
+        controls.setSpacing(4)
+        self.tools_layout.addLayout(controls)
+        work.addLayout(self.tools_layout)
         self.direction = QComboBox()
         self.direction.addItems(["По возрастанию", "По убыванию"])
         self.direction.setAccessibleName("Порядок сортировки PDF и CSV")
         self.direction.setToolTip("Одинаковые номера сохраняют исходный порядок. Пустые остаются в конце.")
         self.direction.currentIndexChanged.connect(self.sort_table)
-        controls.addWidget(self.direction)
-        controls.addWidget(self.btn_order)
+        order = self.order_fields = QHBoxLayout()
+        order.setSpacing(4)
+        order.addWidget(self.direction)
+        order.addWidget(self.btn_order)
+        controls.addLayout(order)
         # Без подписи: на узком окне macOS строка с «Следующая для проверки» уже упирается в край.
         self.btn_left = big_button("", lambda: self.rotate_current(-90), icon_name="rotate-ccw",
                                    tip="Повернуть показанную страницу против часовой стрелки")
@@ -78,71 +135,214 @@ class SortTab(QWidget, UndoMixin):
         self.btn_rot = big_button("", lambda: self.rotate_current(90), icon_name="rotate-cw",
                                   tip="Повернуть показанную страницу по часовой стрелке")
         self.btn_rot.setAccessibleName("Вправо")
-        controls.addWidget(self.btn_left)
-        controls.addWidget(self.btn_rot)
-        controls.addStretch()
-        self.btn_next = big_button("Следующая для проверки", self.next_issue, icon_name="scan-search",
+        turns = QHBoxLayout()
+        turns.setSpacing(4)
+        turns.addWidget(self.btn_left)
+        turns.addWidget(self.btn_rot)
+        turns.addStretch()
+        controls.addLayout(turns)
+        self.btn_next = big_button("Следующая для проверки", self._review_next, icon_name="scan-search",
                                    tip="Перейти к пропущенному, повторному или неуверенно распознанному номеру")
         self.btn_confirm = big_button("Номер верен", self.confirm_number, icon_name="check",
                                       tip="Подтвердить неуверенно распознанный номер выбранной страницы")
-        controls.addWidget(self.btn_next)
-        controls.addWidget(self.btn_confirm)
-        lay.addLayout(controls)
+        check = QHBoxLayout()
+        check.setSpacing(4)
+        check.addWidget(self.btn_next)
+        check.addWidget(self.btn_confirm)
+        self.tools_layout.addLayout(check)
         self.tbar = TemplateBar(self.capture_template)
         self.tbar.applied.connect(self.apply_template)
+        self.tbar.cb.setAccessibleName("Шаблон страниц")
+        self.tbar.chk_auto.setAccessibleName(self.tbar.chk_auto.text())
+        self.template_controls = self.tbar.layout().itemAt(0).layout()
+        self._template_label = self.template_controls.itemAt(0).widget()
+        template_buttons = QHBoxLayout()
+        template_buttons.setSpacing(1)
+        for button in self.tbar.buttons.values():
+            self.template_controls.removeWidget(button)
+            template_buttons.addWidget(button)
+        self.template_controls.insertLayout(2, template_buttons)
 
-        split = QSplitter(Qt.Horizontal)
+        self.panel_tabs = QTabBar()
+        self.panel_tabs.setAccessibleName("Режим просмотра сортировки")
+        self.panel_tabs.setFocusPolicy(Qt.StrongFocus)
+        self.panel_tabs.addTab("Список страниц")
+        self.panel_tabs.addTab("Просмотр PDF")
+        self.panel_tabs.setExpanding(False)
+        work.addWidget(self.panel_tabs)
+        split = self.split = QSplitter(Qt.Horizontal)
+        split.setChildrenCollapsible(False)
         self.table = QTableWidget(0, 3)
+        self.table.setItemDelegateForColumn(1, LabelDelegate(self))
         self.table.setHorizontalHeaderLabels(["Страница", "Номер / метка", "Примечание"])
         self.table.setIconSize(QSize(60, 84))
         self.table.verticalHeader().setDefaultSectionSize(90)
-        self.table.setColumnWidth(0, 126)
-        self.table.setColumnWidth(1, 164)
+        self.table.setColumnWidth(2, 88)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.setStyleSheet("QTableWidget { font-size: 16px; }")
         self.table.itemChanged.connect(self.item_edited)
         self.table.currentCellChanged.connect(lambda r, *_: self.show_page(r))
         self.table.currentCellChanged.connect(lambda *_: self.sync_actions())
         self.table.verticalScrollBar().valueChanged.connect(self.request_thumbs)
-        split.addWidget(self.table)
+        list_panel = self.list_panel = QWidget()
+        list_panel.setMinimumWidth(330)
+        list_layout = QVBoxLayout(list_panel)
+        list_layout.setContentsMargins(0, 0, 0, 0)
+        self.issue_filter = QComboBox()
+        self.issue_filter.setAccessibleName("Фильтр страниц для проверки")
+        self.issue_filter.setToolTip("Выбирает страницы для проверки. При сохранении в PDF и CSV войдут все страницы.")
+        for key, title in FILTERS:
+            self.issue_filter.addItem(f"{title} (0)", key)
+        self.filtered_pages = {}
+        self.issue_filter.currentIndexChanged.connect(self.apply_filter)
+        list_layout.addWidget(self.issue_filter)
+        list_layout.addWidget(self.table, 1)
+        split.addWidget(list_panel)
         right = QWidget()
         rv = QVBoxLayout(right)
         rv.setContentsMargins(0, 0, 0, 0)
         self.view = PageView()
+        self.empty_hint = QLabel("Нет страниц для проверки по этому фильтру.")
+        self.empty_hint.setAlignment(Qt.AlignCenter)
+        self.empty_hint.setWordWrap(True)
+        self.preview_stack = QStackedWidget()
+        self.preview_stack.addWidget(self.view)
+        self.preview_stack.addWidget(self.empty_hint)
         self.view.active = "zone"
         self.view.rectChanged.connect(self.zone_changed)
-        rv.addWidget(self.view, 1)
-        zl = zoom_bar(self.view)
-        zl.addWidget(QLabel("Рисовать:"))
-        self.r_z1 = QRadioButton("зона номера")
-        self.r_z2 = QRadioButton("зона 2 (другой вид страниц)")
+        rv.addWidget(self.preview_stack, 1)
+        self.preview_controls = QHBoxLayout()
+        self.preview_controls.addLayout(zoom_bar(self.view))
+        zones = QHBoxLayout()
+        zones.setSpacing(4)
+        self.r_z1 = QRadioButton("Зона номера")
+        self.r_z2 = QRadioButton("Зона 2")
+        self.r_z2.setToolTip("Расположение номера на страницах другого вида")
         self.r_z1.setChecked(True)
         g = QButtonGroup(self)
         for b in (self.r_z1, self.r_z2):
             g.addButton(b)
-            zl.addWidget(b)
+            zones.addWidget(b)
         self.r_z1.toggled.connect(lambda on: setattr(self.view, "active", "zone" if on else "zone2"))
-        zl.addWidget(big_button("✖ убрать зону 2", self.clear_zone2))
-        rv.addLayout(zl)
+        zones.addWidget(big_button("", self.clear_zone2, icon_name="x", tip="Убрать зону 2"))
+        self.preview_controls.addLayout(zones)
+        rv.addLayout(self.preview_controls)
         split.addWidget(right)
-        split.setSizes([450, 550])
-        lay.addWidget(split, 1)
+        split.setSizes(self._split_sizes)
+        work.addWidget(split, 1)
 
         self.advanced = Collapsible("Дополнительно: шаблоны страниц")
         self.advanced.add(self.tbar)
-        lay.addWidget(self.advanced)
+        work.addWidget(self.advanced)
         self.zone_bar = right
-        bottom = QHBoxLayout()
+        bottom = self.export_controls = QHBoxLayout()
         self.stat = QLabel("")
         self.stat.setObjectName("Muted")
         self.stat.setWordWrap(True)
         bottom.addWidget(self.stat, 1)
         self.btn_csv = big_button("📋 Сохранить список (CSV)…", self.save_csv)
         self.btn_save = big_button("💾 Сохранить отсортированный PDF…", self.save, primary=True)
-        bottom.addWidget(self.btn_csv)
-        bottom.addWidget(self.btn_save)
+        exports = QHBoxLayout()
+        exports.addWidget(self.btn_csv)
+        exports.addWidget(self.btn_save)
+        bottom.addLayout(exports)
         lay.addLayout(bottom)
+        self.panel_tabs.currentChanged.connect(self._show_panel)
+        split.splitterMoved.connect(self._remember_sizes)
+        self._size_buttons = (
+            (self.btn_recognize, "Распознать номера", "Распознать"),
+            (self.btn_guess, "Из текста PDF", "Из текста"),
+            (self.btn_next, "Следующая для проверки", "Проверить ещё"),
+            (self.btn_confirm, "Номер верен", "Верно"),
+            (self.btn_csv, "Сохранить список (CSV)…", "Список CSV…"),
+            (self.btn_save, "Сохранить отсортированный PDF…", "Сохранить PDF…"),
+        )
         self.sync_actions()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        viewport = self.parentWidget()
+        if viewport is not None:
+            viewport.installEventFilter(self)
+            self._fit_workspace(viewport.size())
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Resize and watched is self.parentWidget():
+            self._fit_workspace(event.size())
+        return super().eventFilter(watched, event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.parentWidget() is None:
+            self._fit_workspace(event.size())
+
+    def _fit_workspace(self, size):
+        compact, short = size.width() < 990, size.height() < 670
+        narrow_table = size.width() < 560
+        if compact != self._compact or short != self._short:
+            compact_list = compact and short
+            self.header.set_compact_offer(compact_list)
+            # На низком экране вначале показываем сам документ. Кнопки проверки и
+            # шаблоны доступны ниже, а экспорт закреплён вне прокручиваемой области.
+            work = self.work_scroll.widget().layout()
+            work.removeItem(self.tools_layout)
+            work.insertLayout(2 if compact_list else 0, self.tools_layout)
+            self.table.setMinimumHeight(146 if compact_list else 0)
+            self.table.setIconSize(QSize(34, 44) if compact_list else QSize(60, 84))
+            self.table.verticalHeader().setDefaultSectionSize(48 if compact_list else 90)
+        self.order_fields.setDirection(QBoxLayout.TopToBottom if size.width() < 400 else QBoxLayout.LeftToRight)
+        if narrow_table != self._narrow_table or short != self._short:
+            side = 6 if narrow_table else (12 if short else 24)
+            self.layout().setContentsMargins(side, 8 if short else 18, side, 8 if short else 16)
+        if narrow_table != self._narrow_table:
+            self._narrow_table = narrow_table
+            self.list_panel.setMinimumWidth(310 if narrow_table else 330)
+            self.table.setColumnWidth(0, 96 if narrow_table else 126)
+            self.table.setColumnWidth(1, 130 if narrow_table else 164)
+            self.table.setColumnWidth(2, self.table.horizontalHeader().minimumSectionSize() if narrow_table else 88)
+            # На Cocoa системные кнопки, фокусная рамка и полоса прокрутки
+            # шире. Переносим группы, чтобы у каждой оставалось место.
+            direction = QBoxLayout.TopToBottom if narrow_table else QBoxLayout.LeftToRight
+            for controls in (self.file_controls, self.order_controls, self.preview_controls,
+                             self.template_controls, self.export_controls):
+                controls.setDirection(direction)
+            self.tbar.chk_auto.setText("Автовыбор шаблона" if narrow_table else "Определять шаблон каждой страницы")
+        self.tools_layout.setDirection(QBoxLayout.TopToBottom if size.width() < 760 else QBoxLayout.LeftToRight)
+        self._template_label.setVisible(size.width() >= 640)
+        self.tbar.cb.setMinimumWidth(90 if size.width() < 640 else (130 if compact else 200))
+        if compact != self._compact:
+            self._compact = compact
+            self.panel_tabs.setVisible(compact)
+            self._show_panel(self.panel_tabs.currentIndex())
+            for button, full, brief in self._size_buttons:
+                button.setText(brief if compact else full)
+                button.setAccessibleName(full)
+            for key, name in (("save", "Сохранить"), ("export", "Экспорт"), ("import", "Импорт")):
+                button = self.tbar.buttons[key]
+                button.setAccessibleName(button.toolTip())
+                button.setText("" if compact else name)
+        if short != self._short:
+            self._short = short
+            self.layout().setSpacing(6 if short else 12)
+            self.header.sub.setVisible(not short)
+            self.header.steps.setVisible(not short)
+            self.dz.s.setVisible(not short)
+            self.dz.layout().setContentsMargins(14, 3 if short else 10, 14, 3 if short else 10)
+
+    def _show_panel(self, index):
+        self.list_panel.setVisible(not self._compact or index == 0)
+        self.zone_bar.setVisible(not self._compact or index == 1)
+        if not self._compact:
+            self.split.setSizes(self._split_sizes)
+
+    def _remember_sizes(self):
+        if not self._compact:
+            self._split_sizes = self.split.sizes()
+
+    def _review_next(self):
+        if self._compact:
+            self.panel_tabs.setCurrentIndex(0)
+        self.next_issue()
 
     # ---------- Ctrl+Z ----------
     def get_state(self):
@@ -155,14 +355,19 @@ class SortTab(QWidget, UndoMixin):
     def set_state(self, st):
         if not st:
             return
+        changed = {p for p, (now, before) in enumerate(zip(self.values_by_page(), st["values"])) if now != before}
+        changed.update(self.unsure.symmetric_difference(st["unsure"]))
         self.unsure = set(st["unsure"])
         self.tpl_names = dict(st.get("templates", {}))
+        old_rotations = self.rotations
         self.rotations = {int(k): int(v) % 360 for k, v in st.get("rotations", {}).items() if int(v) % 360}
-        self._apply_rotations()
+        turned = {p for p in old_rotations.keys() | self.rotations.keys() if old_rotations.get(p) != self.rotations.get(p)}
+        changed.update(turned)
+        self._apply_rotations(turned)
         with QSignalBlocker(self.direction):
             self.direction.setCurrentIndex(st.get("direction", 0))
-        self._fill(st["order"], st["values"])
-        for page in list(self._raw_thumbs):
+        self._fill(st["order"], st["values"], selected=next(iter(changed)) if len(changed) == 1 else None)
+        for page in turned:
             self._paint_thumb(page)
 
     # ---------- загрузка ----------
@@ -170,9 +375,19 @@ class SortTab(QWidget, UndoMixin):
         path = path or ask_open_pdf(self)
         if not path:
             return
+        try:
+            initial_stamp = file_stamp(path) if is_pdf(path) else None
+        except OSError:
+            initial_stamp = None
         path, doc = open_document(self, path)
         if doc is None:
             return
+        try:
+            stamp = file_stamp(path)
+            sorting.check_source(path, initial_stamp)
+        except (PdfError, OSError) as exc:
+            doc.close()
+            return error(self, human_error(exc))
         if self.is_dirty():
             box = QMessageBox(QMessageBox.Question, "Открыть другой документ?",
                               f"Сохранить текущий порядок страниц в «{file_label(self.path)}»?",
@@ -192,7 +407,8 @@ class SortTab(QWidget, UndoMixin):
             self._reading = None
         if self.doc is not None:
             self.doc.close()
-        self.path, self.doc = path, doc
+        self.path, self.doc, self.stamp = path, doc, stamp
+        self._displayed_page = None
         self.dz.set_loaded(f"{file_label(path)} · {len(self.doc)} стр.")
         self.unsure = set()
         self._saved = False
@@ -200,19 +416,30 @@ class SortTab(QWidget, UndoMixin):
         self._icons = {}
         self._raw_thumbs = {}
         self.rotations = {}
-        self._base_rot = {i: self.doc[i].rotation for i in range(len(self.doc))}
+        self._base_rot = {}
         if self.loader:
             self.loader.stop()
         self.loader = ThumbLoader(path, 30)
         self.loader.ready.connect(self.thumb_ready)
         with QSignalBlocker(self.direction):
             self.direction.setCurrentIndex(0)
+        with QSignalBlocker(self.issue_filter):
+            self.issue_filter.setCurrentIndex(0)
         self._fill(list(range(len(self.doc))), sorting.guess_all(self.doc), preserve=False)
         self.reset_undo()
 
-    def _fill(self, order, values, preserve=True):
+    def following_pages(self, step):
+        """Порядок обхода видимых страниц до изменения метки и перестановки строк."""
+        count = self.table.rowCount()
+        current = self.table.currentRow()
+        rows = ((current + step * offset) % count for offset in range(1, count))
+        return [self.table.item(row, 0).data(Qt.UserRole) for row in rows if not self.table.isRowHidden(row)]
+
+    def _fill(self, order, values, preserve=True, selected=None):
         current = self.table.item(self.table.currentRow(), 0)
-        selected = current.data(Qt.UserRole) if preserve and current is not None else order[0]
+        if selected is None:
+            selected = current.data(Qt.UserRole) if preserve and current is not None else order[0]
+        following = self.following_pages(1) if preserve and self.issue_filter.currentData() != "all" else ()
         self.table.blockSignals(True)
         self.table.setRowCount(len(order))
         ph = placeholder_icon()
@@ -228,17 +455,17 @@ class SortTab(QWidget, UndoMixin):
         row = order.index(selected) if selected in order else 0
         self.table.setCurrentCell(row, 1)
         self.table.blockSignals(False)
-        self.show_page(row)
-        self.refresh_marks()
+        self.refresh_marks(following=following)
         QTimer.singleShot(0, self, self.request_thumbs)
 
     def request_thumbs(self, *_):
         if self.loader:
             rows = visible_rows(self.table)
-            self.loader.request([self.table.item(r, 0).data(Qt.UserRole) for r in rows if self.table.item(r, 0)])
+            self.loader.request([self.table.item(r, 0).data(Qt.UserRole) for r in rows
+                                 if not self.table.isRowHidden(r) and self.table.item(r, 0)])
 
     def thumb_ready(self, path, p, img):
-        if path != self.path:
+        if self.sender() is not self.loader or path != self.path:
             return
         self._raw_thumbs[p] = img
         self._paint_thumb(p)
@@ -258,11 +485,12 @@ class SortTab(QWidget, UndoMixin):
                 it.setIcon(self._icons[p])
                 break
 
-    def _apply_rotations(self):
-        if not self.doc:
-            return
-        for i, base in self._base_rot.items():
-            self.doc[i].set_rotation((base + self.rotations.get(i, 0)) % 360)
+    def _apply_rotations(self, pages):
+        for i in pages:
+            page = self.doc[i]
+            if i not in self._base_rot:
+                self._base_rot[i] = page.rotation
+            page.set_rotation((self._base_rot[i] + self.rotations.get(i, 0)) % 360)
 
     def rotate_current(self, deg):
         if not self.doc:
@@ -277,7 +505,7 @@ class SortTab(QWidget, UndoMixin):
         if turns[page] % 360 == 0:
             turns.pop(page, None)
         self.rotations = turns
-        self._apply_rotations()
+        self._apply_rotations([page])
         self._paint_thumb(page)
         self.show_page(row)
         self.commit("поворот")
@@ -328,9 +556,9 @@ class SortTab(QWidget, UndoMixin):
     def step_index(self) -> int:
         if not self.doc:
             return 0
-        if self.issue_pages:
-            return 1
-        return 3 if self._saved and not self.is_dirty() else 2
+        if self._saved and not self.is_dirty():
+            return 3
+        return 1 if self.issue_pages else 2
 
     def accept_files(self, paths: list[str]):
         self.open(paths[0])
@@ -342,16 +570,20 @@ class SortTab(QWidget, UndoMixin):
             Step(None, "Сортировка страниц", "Каждой странице задаётся номер или метка, затем сохраняется новый PDF "
                  "по порядку. Страницы без метки идут последними."),
             Step(self.dz, "1. Откройте PDF", "Нажмите или перетащите сюда файл."),
-            Step(self.table, "Таблица страниц", "Строка — страница файла. Дважды щёлкните столбец «Номер / метка» и "
-                 "впишите значение. <b>Красные</b> — повтор, <b>оранжевые</b> — распознано неуверенно."),
-            Step(self.view, "Зона номера", "Зелёная рамка — место на странице, где стоит номер. Нарисуйте её "
-                 "мышью вокруг номера. Для страниц другого вида есть «зона 2»."),
+            Step(self.table.horizontalHeader(), "Таблица страниц", "Дважды щёлкните ячейку под «Номер / метка» "
+                 "и введите номер или текст.",
+                 prepare=lambda: self.panel_tabs.setCurrentIndex(0), reveal_from=self.split),
+            Step(self.r_z1, "Зона номера", "Выберите «Зона номера» и обведите номер на листе мышью. "
+                 "Появится зелёная рамка. Если номер на других страницах расположен иначе, используйте «Зона 2».",
+                 prepare=lambda: self.panel_tabs.setCurrentIndex(1), reveal_from=self.split),
             Step(self.btn_rot, "Повернуть лист", "Если страница лежит боком, поверните её здесь — не уходя "
                  "на экран «Страницы». Зону номера потом обводите уже по повёрнутому листу."),
-            Step(self.btn_recognize, "Распознать номера", "Программа прочитает номера в зелёной зоне и заполнит "
-                 "пустые ячейки. Для PDF, созданного на компьютере, есть «Из текста PDF»."),
-            Step(self.btn_next, "Что проверить", "Переходит к пропуску, повтору или неуверенному номеру."),
-            Step(self.advanced, "Шаблоны страниц", "Сохраните зоны как шаблон, чтобы не рисовать их каждый раз.", adv),
+            Step(self.btn_recognize, "Распознать номера", "Заполните пустые метки по выделенной зоне. "
+                 "Для текстового PDF есть «Из текста PDF»."),
+            Step(self.btn_next, "Что проверить", "Перейдите к пропущенной или спорной метке. Красным отмечены "
+                 "повторы, оранжевым — неуверенно распознанные номера."),
+            Step(self.tbar.cb, "Шаблоны страниц", "Выберите шаблон из списка, чтобы применить сохранённые зоны.",
+                 prepare=adv, reveal_from=self.advanced),
             Step(self.btn_save, "2. Сохраните", "Новый PDF со страницами по порядку. «Сохранить список» — таблица "
                  "для Excel. Ctrl + Z отменяет последнее действие."),
         ]
@@ -405,8 +637,12 @@ class SortTab(QWidget, UndoMixin):
                         self.btn_rot, self.btn_save, self.btn_csv):
             control.setEnabled(self.doc is not None)
         self.btn_recognize.setEnabled(self.doc is not None and self._reading is None)
-        self.btn_next.setEnabled(bool(self.issue_pages))
+        filter_key = self.issue_filter.currentData()
+        self.issue_filter.setEnabled(self.doc is not None)
+        self.btn_next.setEnabled(bool(self.issue_pages if filter_key == "all" else self.filtered_pages.get(filter_key)))
         item = self.table.item(self.table.currentRow(), 0)
+        self.btn_left.setEnabled(item is not None)
+        self.btn_rot.setEnabled(item is not None)
         self.btn_confirm.setEnabled(item is not None and item.data(Qt.UserRole) in self.unsure)
 
     def confirm_number(self):
@@ -420,7 +656,7 @@ class SortTab(QWidget, UndoMixin):
         count = self.table.rowCount()
         for offset in range(1, count + 1):
             row = (self.table.currentRow() + offset) % count
-            if self.table.item(row, 0).data(Qt.UserRole) in self.issue_pages:
+            if not self.table.isRowHidden(row) and self.table.item(row, 0).data(Qt.UserRole) in self.issue_pages:
                 self.table.setCurrentCell(row, 1)
                 self.table.scrollToItem(self.table.currentItem())
                 self.table.setFocus()
@@ -431,6 +667,10 @@ class SortTab(QWidget, UndoMixin):
             return
         if not self.doc:
             return error(self, "Сначала откройте PDF.")
+        try:
+            sorting.check_source(self.path, self.stamp)
+        except PdfError as exc:
+            return error(self, str(exc))
         zones = [z for z in (self.zones["zone"], self.zones["zone2"]) if z is not None]
         cur = self.values_by_page()
         todo = [p for p, v in enumerate(cur) if not v]
@@ -452,6 +692,10 @@ class SortTab(QWidget, UndoMixin):
             self._reading = None
             dlg.close()
             self.sync_actions()
+            try:
+                sorting.check_source(self.path, self.stamp)
+            except PdfError as exc:
+                return error(self, str(exc))
             vals = self.values_by_page()
             got = 0
             for p, r in zip(todo, res):
@@ -489,12 +733,17 @@ class SortTab(QWidget, UndoMixin):
         self.sync_actions()
         dlg.canceled.connect(lambda: setattr(t, "cancelled", True))
 
-    def refresh_marks(self, *_):
+    def refresh_marks(self, *_, following=()):
         if not self.doc:
             return
         vals = self.values_by_page()
-        dup = sorting.duplicates(vals)
-        self.issue_pages = set()
+        self.filtered_pages = sorting.page_issues(vals, self.unsure)
+        dup = {vals[page] for page in self.filtered_pages["duplicate"]}
+        self.issue_pages = set().union(*self.filtered_pages.values())
+        with QSignalBlocker(self.issue_filter):
+            for index, (key, title) in enumerate(FILTERS):
+                count = len(vals) if key == "all" else len(self.filtered_pages[key])
+                self.issue_filter.setItemText(index, f"{title} ({count})")
         self.table.blockSignals(True)
         for r in range(self.table.rowCount()):
             p = self.table.item(r, 0).data(Qt.UserRole)
@@ -504,10 +753,10 @@ class SortTab(QWidget, UndoMixin):
                 note, color = "нет номера", style.mark("#fff8e1")
             elif v in dup:
                 note, color = "ПОВТОР", style.mark("#ffcdd2")
-            elif p in self.unsure:
-                note, color = "проверьте (распознано неуверенно)", style.mark("#ffcc80")
-            if note:
-                self.issue_pages.add(p)
+            if p in self.unsure:
+                note = (note + " · " if note else "") + "проверьте (распознано неуверенно)"
+                if v not in dup:
+                    color = style.mark("#ffcc80")
             for c in (1, 2):
                 self.table.item(r, c).setBackground(color)
             if self.tpl_names.get(p):
@@ -516,12 +765,48 @@ class SortTab(QWidget, UndoMixin):
             self.table.item(r, 1).setToolTip(v)
             self.table.item(r, 2).setToolTip(note)
         self.table.blockSignals(False)
-        empty = sum(1 for v in vals if not v)
+        empty = len(self.filtered_pages["missing"])
+        labels = sorted(dup, key=sorting.apt_key)
+        self.stat.setToolTip(", ".join(labels))
+        shown = [v if len(v) <= 16 else v[:15] + "…" for v in labels[:4]]
+        extra = f" и ещё {len(dup) - len(shown)}" if len(dup) > len(shown) else ""
+        self.summary = f"Страниц: {len(vals)}   без номера: {empty}   повторы: {', '.join(shown) or 'нет'}{extra}"
+        self.apply_filter(following=following)
+
+    def apply_filter(self, *_, following=()):
+        if not self.doc:
+            return
+        selected = self.table.currentRow()
+        allowed = self.filtered_pages.get(self.issue_filter.currentData())
+        visible = {}
+        with QSignalBlocker(self.table):
+            for row in range(self.table.rowCount()):
+                page = self.table.item(row, 0).data(Qt.UserRole)
+                show = allowed is None or page in allowed
+                self.table.setRowHidden(row, not show)
+                if show:
+                    visible[page] = row
+            row = selected
+            if selected not in visible.values():
+                row = next((visible[p] for p in following if p in visible), None)
+                if row is None:
+                    row = next((r for r in visible.values() if r >= selected), next(iter(visible.values()), -1))
+                self.table.setCurrentCell(row, 1 if row >= 0 else -1)
+        self.preview_stack.setCurrentWidget(self.view if visible else self.empty_hint)
+        if visible:
+            self.show_page(row)
+            if row != selected:
+                self.table.scrollToItem(self.table.currentItem())
+        else:
+            if self._displayed_page is not None:
+                self.view.show_message("")
+            self._displayed_page = None
+        if allowed is None:
+            self.stat.setText(self.summary)
+        else:
+            self.stat.setText(f"По фильтру: {len(visible)}. В PDF и CSV войдут все страницы ({self.table.rowCount()}).")
         self.sync_actions()
-        self.stat.setToolTip(", ".join(sorted(dup, key=sorting.apt_key)))
-        shown = sorted(dup, key=sorting.apt_key)[:4]
-        self.stat.setText(f"Страниц: {len(vals)}   без номера: {empty}   повторы: "
-                          f"{', '.join(shown) or 'нет'}" + (f" и ещё {len(dup) - len(shown)}" if len(dup) > len(shown) else ""))
+        self.request_thumbs()
 
     def sort_table(self):
         if not self.doc:
@@ -531,7 +816,11 @@ class SortTab(QWidget, UndoMixin):
 
     def show_page(self, r):
         if self.doc and r is not None and r >= 0 and self.table.item(r, 0):
-            self.view.set_page(page_pixmap(self.doc, self.table.item(r, 0).data(Qt.UserRole), 80))
+            page = self.table.item(r, 0).data(Qt.UserRole)
+            key = page, self.rotations.get(page, 0)
+            if key != self._displayed_page:
+                self.view.set_page(page_pixmap(self.doc, page, 80))
+                self._displayed_page = key
             for k, z in self.zones.items():
                 if z is not None and k not in self.view.boxes:
                     self.view.set_nrect(z, key=k, emit=False)
@@ -543,9 +832,9 @@ class SortTab(QWidget, UndoMixin):
         if out:
             try:
                 sorting.export_sorted(self.path, self.values_by_page(), out, bool(self.direction.currentIndex()),
-                                      self.rotations)
-                self.mark_saved()
+                                      self.rotations, expected_stamp=self.stamp)
                 self._saved = True
+                self.mark_saved()
                 info(self, f"Готово! Страницы сохранены в выбранном порядке: {os.path.basename(out)}",
                      action=("Открыть папку", lambda: open_folder(out)))
             except Exception as e:  # noqa: BLE001
@@ -558,8 +847,8 @@ class SortTab(QWidget, UndoMixin):
         out = out or ask_save(self, safe_output_path(self.path, "порядок_страниц", ".csv"), "CSV (*.csv)")
         if out:
             try:
-                check_output_path(out, (self.path,))
-                sorting.export_csv(self.values_by_page(), out, bool(self.direction.currentIndex()))
+                sorting.export_csv(self.values_by_page(), out, bool(self.direction.currentIndex()), unsure=self.unsure,
+                                   source_path=self.path, expected_stamp=self.stamp)
             except PdfError as e:
                 return error(self, str(e))
             except PermissionError:

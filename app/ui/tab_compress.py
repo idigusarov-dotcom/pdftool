@@ -222,8 +222,9 @@ class CompressTab(QWidget, UndoMixin):
         before, after = rep["before"], rep["after"]
         self.result.show()
         self.lbl_warn.hide()
-        if not rep["saved"]:
-            self._saved = False
+        self._saved = rep["saved"]
+        self.header.state_changed.emit()
+        if not self._saved:
             self.last_out = self.path
             self.lbl_sizes.setText("Меньше не стало")
             self.lbl_detail.setText(f"Файл {cz.human_size(before)} уже хорошо сжат для этой степени. "
@@ -231,7 +232,6 @@ class CompressTab(QWidget, UndoMixin):
             info(self, "Меньше не стало — новый файл не создан.")
             return
         self.last_out = out
-        self._saved = True
         pct = round(100 * (1 - after / before))
         self.lbl_sizes.setText(f"{cz.human_size(before)}  →  {cz.human_size(after)}   (−{pct}%)")
         self.lbl_detail.setText(f"Сохранён файл {os.path.basename(out)}. Сжато картинок: {rep['changed']} из "

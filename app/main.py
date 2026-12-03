@@ -28,6 +28,7 @@ from .ui.tab_image import ImageTab
 from .ui.tab_pages import PagesTab
 from .ui.tab_sign import SignTab
 from .ui.tab_sort import SortTab
+from .ui.tab_stamps import StampsTab
 from .ui.tab_text import TextTab
 
 
@@ -44,11 +45,12 @@ SCREENS = [("pages", "Страницы", "files", "Открыть докумен
            ("batch", "Много файлов", "layers", "Перенос областей для нескольких пар PDF или сжатие пачки файлов"),
            ("sign", "Перенос областей", "copy", "Перенести одну и ту же область со страниц одного PDF на страницы другого"),
            ("help", "Справка", "book-open-check", "Как пользоваться программой"),
+           ("stamps", "Штампы", "stamp", "Сохранить изображение или надпись как шаблон и поставить на страницы PDF"),
            # «Главная» — последней, чтобы Ctrl+1…9 в меню Mac вели на те же экраны, что и раньше
            ("home", "Главная", "house", "Что нужно сделать: частые задачи и все инструменты")]
 # Левая панель: частые задачи сверху, остальные — под «Ещё инструменты» (свёрнуто, пока не нужно).
 NAV_MAIN = ["home", "sign", "text", "pages", "batch"]
-NAV_MORE = ["image", "fragment", "compress", "sort"]
+NAV_MORE = ["image", "fragment", "stamps", "compress", "sort"]
 
 
 class ScreenStack(QStackedWidget):
@@ -83,6 +85,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{DISPLAY_NAME} — версия {__version__}")
         self.setAcceptDrops(True)
         self._toasts: list = []
+        self._about_dialog = None
         self.tour = None
         self.sign = SignTab()
         self.sort = SortTab()
@@ -92,7 +95,9 @@ class MainWindow(QMainWindow):
         self.pages.edit_text.connect(self.edit_document)
         self.compress = CompressTab()
         self.fragment = FragmentTab()
+        self.stamps = StampsTab()
         self.batch = BatchTab(self.sign, lambda: self.show_screen(self.sign))
+        self.batch.processingFinished.connect(self._finish_batch_close, Qt.QueuedConnection)
         for bar in (self.sign.tbar, self.sort.tbar):
             bar.changed.connect(self.templates_changed)
         self.helppage = HelpPage([(label, getattr(self, key)) for key, label, *_ in SCREENS
@@ -100,6 +105,7 @@ class MainWindow(QMainWindow):
         self.home = HomePage()
         self.home.chosen.connect(self.open_task)
         self.home.open_clicked.connect(self.choose_files)
+        self.home.btn_drafts.clicked.connect(self.open_drafts)
         self.home.files.connect(self.open_files)
 
         # Каркас как в приложениях macOS: слева боковая панель на всю высоту (название, разделы),
@@ -128,8 +134,10 @@ class MainWindow(QMainWindow):
         if IS_MAC:
             self._build_menubar()
             self.macify()
-        self._step_timer = QTimer(self, interval=400, timeout=self.refresh_steps)
-        self._step_timer.start()
+        self._step_timer = QTimer(self, singleShot=True, timeout=self.refresh_steps)
+        for tab in self.all_tabs():
+            tab.undo_stack.indexChanged.connect(self.schedule_refresh)
+            tab.header.state_changed.connect(self.schedule_refresh)
         self._build_workspaces()
         self.resize(1366, 768)
         self.show_screen(self.home)
@@ -150,6 +158,7 @@ class MainWindow(QMainWindow):
         m = QMenu(self)
         m.addAction("Тёмная / светлая тема", self.toggle_theme)
         m.addAction("Открыть папку с логами", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(log_dir())))
+        m.addAction("Локальные черновики…", self.open_drafts)
         m.addAction("Справка", lambda: self.show_screen(self.helppage))
         m.addAction("Оформление…", self.preferences)
         m.addAction("О программе", self.about)
@@ -221,6 +230,19 @@ class MainWindow(QMainWindow):
         self._section = QLabel("Частые задачи")
         self._section.setObjectName("SideSection")
         v.addWidget(self._section)
+        self.nav_scroll = QScrollArea()
+        self.nav_scroll.setFrameShape(QFrame.NoFrame)
+        self.nav_scroll.setWidgetResizable(True)
+        self.nav_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        nav_body = QWidget()
+        nav_layout = QVBoxLayout(nav_body)
+        nav_layout.setContentsMargins(0, 0, 0, 0)
+        nav_layout.setSpacing(2)
+        self.nav_scroll.setWidget(nav_body)
+        nav_body.setAutoFillBackground(False)
+        self.nav_scroll.viewport().setAutoFillBackground(False)
+        self._nav_reveal = QTimer(self, singleShot=True, timeout=self._reveal_navigation)
+        v.addWidget(self.nav_scroll, 1)
         self.nav = {}
         self._nav_labels = {}
         grp = QButtonGroup(self)
@@ -230,19 +252,17 @@ class MainWindow(QMainWindow):
         self.more_tools.setObjectName("SideMore")
         self.more_tools.setCheckable(True)
         self.more_tools.setCursor(Qt.PointingHandCursor)
-        self.more_tools.setToolTip("Картинка, вырезать и перенести, сжатие, сортировка")
+        self.more_tools.setToolTip("Картинка, вырезать и перенести, штампы, сжатие, сортировка")
         self.more_tools.setAccessibleName("Ещё инструменты")
         self.more_tools.toggled.connect(self.show_more_tools)
         self._special_section = self.more_tools     # совместимость: в узком окне — только значок
         order = NAV_MAIN + ["more"] + NAV_MORE + ["help"]
         for key in order:
             if key == "more":
-                v.addWidget(self.more_tools)
+                nav_layout.addWidget(self.more_tools)
                 continue
             i = index[key]
             _key, label, ic, tip = SCREENS[i]
-            if key == "help":
-                v.addStretch()
             b = QPushButton(label)
             b.setCheckable(True)
             b.setIcon(style.icon(ic, on_color=style.colors()["accent"]))
@@ -260,7 +280,11 @@ class MainWindow(QMainWindow):
             else:
                 b.clicked.connect(lambda _=False, k=i: self.tabs.setCurrentIndex(k))
             grp.addButton(b)
-            v.addWidget(b)
+            if key == "help":
+                nav_layout.addStretch()
+                v.addWidget(b)
+            else:
+                nav_layout.addWidget(b)
             self.nav[key] = b
         self._compact = None
         self.show_more_tools(settings().value("ui/more_tools", False, type=bool))
@@ -302,7 +326,8 @@ class MainWindow(QMainWindow):
                                  "list-ordered"),
             self.fragment: Workspace(self.fragment, lambda: self.fragment.src is not None or self.fragment.dst is not None,
                                      "Откройте два PDF", "Первый — откуда вырезать участок, "
-                                     "второй — куда вставить. Можно один и тот же файл.", "scissors"),
+                                     "второй — куда вставить. Можно один и тот же файл.", "scissors",
+                                     body=self.fragment.body, footer=self.fragment.footer),
             self.batch: Workspace(self.batch, lambda: bool(self.batch.items), "Добавьте пары файлов",
                                   "Для каждой пары — PDF-источник и PDF назначения. Чтобы просто уменьшить много PDF, нажмите "
                                   "«Сжать несколько PDF…».", "layers"),
@@ -328,7 +353,8 @@ class MainWindow(QMainWindow):
         if on == self._compact:
             return
         self._compact = on
-        self.sidebar.setFixedWidth(60 if on else 208)
+        margin = 1 if on else 6
+        self.sidebar.layout().setContentsMargins(margin, 14, margin, 12)
         self.sidebar.setProperty("compact", "true" if on else "false")
         self._brand_text.setVisible(not on)
         self._section.setVisible(not on)
@@ -341,6 +367,9 @@ class MainWindow(QMainWindow):
         for b in self.nav.values():
             b.style().unpolish(b)
             b.style().polish(b)
+        widest = max(button.minimumSizeHint().width() for button in (*self.nav.values(), self.more_tools))
+        bar_width = self.nav_scroll.verticalScrollBar().sizeHint().width()
+        self.sidebar.setFixedWidth(max(60 if on else 208, widest + 2 * margin + bar_width + 2))
 
     def _save_current(self):
         tab = self.current()
@@ -376,6 +405,7 @@ class MainWindow(QMainWindow):
         app_m = mb.addMenu("Файл")
         app_m.addAction(self.open_action)
         app_m.addAction(self.save_action)
+        app_m.addAction("Локальные черновики…", self.open_drafts)
         a = app_m.addAction("О программе «PDF-помощник»", self.about)
         a.setMenuRole(QAction.AboutRole)
         a = app_m.addAction("Настройки…", self.preferences)
@@ -401,7 +431,10 @@ class MainWindow(QMainWindow):
         view.addSeparator()
         for i, (key, label, *_rest) in enumerate(SCREENS):
             a = view.addAction(label, lambda k=i: self.tabs.setCurrentIndex(k))
-            a.setShortcut(QKeySequence("Ctrl+0" if key == "home" else f"Ctrl+{i + 1}"))
+            if key == "home":
+                a.setShortcut(QKeySequence("Ctrl+0"))
+            elif i < 9:
+                a.setShortcut(QKeySequence(f"Ctrl+{i + 1}"))
         win = mb.addMenu("Окно")
         win.addAction("Свернуть", self.showMinimized).setShortcut(QKeySequence("Ctrl+M"))
         win.addAction("Увеличить", lambda: self.showNormal() if self.isMaximized() else self.showMaximized())
@@ -423,7 +456,7 @@ class MainWindow(QMainWindow):
                 w.setTitle(style.key(w.title()))
 
     def all_tabs(self):
-        return [self.sign, self.batch, self.fragment, self.sort, self.image, self.pages, self.compress, self.text]
+        return [self.sign, self.batch, self.fragment, self.sort, self.image, self.pages, self.compress, self.text, self.stamps]
 
     def show_screen(self, w):
         self.tabs.setCurrentWidget(w)
@@ -454,6 +487,7 @@ class MainWindow(QMainWindow):
         if key in NAV_MORE and not self.more_tools.isChecked():
             self.show_more_tools(True, remember=False)
         self.nav[key].setChecked(True)
+        self._nav_reveal.start(0)
         self.refresh_workspaces()
         self.save_action.setEnabled(hasattr(self.current(), "btn_save"))
         self._sync_history_buttons()
@@ -461,6 +495,10 @@ class MainWindow(QMainWindow):
         if key == "help":
             self.helppage.refresh()
         QTimer.singleShot(300, self, lambda: self.offer_tour(key))
+
+    def schedule_refresh(self, *_):
+        if isValid(self._step_timer):
+            self._step_timer.start(0)
 
     def refresh_steps(self):
         self.refresh_workspaces()
@@ -488,7 +526,7 @@ class MainWindow(QMainWindow):
     def tour_steps_for(self, w):
         """Шаги подсказки только по тому, что сейчас есть на экране (или в свёрнутом «Дополнительно»)."""
         steps = [st for st in w.tour_steps() if st.target is None or st.target.window() is self]
-        return [st for st in steps if st.target is None or reachable(st.target, w)]
+        return [st for st in steps if st.target is None or reachable(st.reveal_from or st.target, w)]
 
     def start_tour(self):
         if self.tour is not None:
@@ -496,12 +534,16 @@ class MainWindow(QMainWindow):
         w = self.current()
         w.header.hide_offer()
         opened = {c: c.is_expanded() for c in w.findChildren(Collapsible)}
+        panels = {self.fragment: self.fragment.page_tabs, self.sort: self.sort.panel_tabs}.get(w)
+        initial_tab = panels.currentIndex() if panels is not None else None
         steps = self.tour_steps_for(w)
         self.tour = TourOverlay(self.centralWidget(), steps, SCREENS[self.tabs.currentIndex()][0])
         def done():
             self.tour = None
             for c, was in opened.items():   # вернуть «Дополнительно» как было
                 c.set_expanded(was)
+            if initial_tab is not None and panels.isTabVisible(initial_tab):
+                panels.setCurrentIndex(initial_tab)
             self.current().header.help.setFocus()
         self.tour.finished.connect(done)
         return self.tour
@@ -547,7 +589,13 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, e):
         super().resizeEvent(e)
         self.set_compact(self.width() < COMPACT_BELOW)
+        self._nav_reveal.start(0)
         self.place_toasts()
+
+    def _reveal_navigation(self):
+        key = SCREENS[self.tabs.currentIndex()][0]
+        if key != "help" and self.nav[key].isVisible():
+            self.nav_scroll.ensureWidgetVisible(self.nav[key], 0, 4)
 
     # ---------- тема ----------
     def toggle_theme(self):
@@ -669,7 +717,8 @@ class MainWindow(QMainWindow):
     def open_files(self, paths: list[str]):
         """Файлы, открытые через систему (перетащили на значок в Dock, «Открыть с помощью»).
 
-        Картинка — на экран «Картинка» (вместе с PDF это вставка картинки, как раньше).
+        На экране «Штампы» картинка пополняет библиотеку, на других экранах
+        картинка или PDF вместе с картинкой открывают инструмент «Картинка».
         Word, Excel, презентация и текст становятся PDF на текущем экране
         (со «Справки» и «Главной» — на «Страницах»)."""
         from .core.intake import is_image, is_pdf, is_supported, legacy_message
@@ -692,7 +741,7 @@ class MainWindow(QMainWindow):
         pictures = [p for p in ready if is_image(p)]
         # Одна картинка или картинка вместе с PDF — вставка, как раньше.
         # Документ Word, таблица или презентация открываются как PDF.
-        if pictures and all(is_pdf(p) for p in ready if not is_image(p)):
+        if self.current() is not self.stamps and pictures and all(is_pdf(p) for p in ready if not is_image(p)):
             self.show_screen(self.image)
             self.image.accept_files(ready)
             return
@@ -718,12 +767,34 @@ class MainWindow(QMainWindow):
             bar.reload()
         self.batch.refresh_templates()
 
+    def open_drafts(self):
+        from .ui.draft_editor import DraftLibrary
+        dialog = DraftLibrary(self)
+        dialog.exec()
+        dialog.deleteLater()
+
     def about(self):
-        QMessageBox.about(self, "О программе", f"{DISPLAY_NAME}\nВерсия {__version__}\n\n"
-                          f"Журнал: {log_file() or 'недоступен'}\nПапка данных: {data_dir()}\n\n"
-                          "Шрифт Inter (SIL OFL 1.1), иконки Lucide (ISC).")
+        from .ui.updates import AboutDialog
+        if self._about_dialog is None:
+            self._about_dialog = AboutDialog(self)
+            self._about_dialog.finished.connect(self._about_closed)
+            self._about_dialog.open()
+        else:
+            self._about_dialog.raise_()
+            self._about_dialog.activateWindow()
+
+    def _about_closed(self):
+        self._about_dialog = None
+
+    def _finish_batch_close(self):
+        if self.batch.closing_after_batch and not self.batch.running:
+            self.batch.closing_after_batch = False
+            self.close()
 
     def closeEvent(self, e):
+        if self.batch.closing_after_batch:
+            e.ignore()
+            return
         if self.batch.running:
             ans = QMessageBox.question(self, "Идёт обработка пакета",
                                        "Пакет ещё обрабатывается. Остановить и закрыть программу?\n"
@@ -732,13 +803,12 @@ class MainWindow(QMainWindow):
             if ans != QMessageBox.Yes:
                 e.ignore()
                 return
-            from PySide6.QtCore import QThreadPool
-            self.batch.cancel()
-            QThreadPool.globalInstance().waitForDone(60000)
-            for t in self.all_tabs():
-                t.undo_stack.setClean()
-        names = {self.sign: "Перенос областей", self.batch: "Много файлов", self.sort: "Сортировка", self.image: "Картинка",
-                 self.pages: "Страницы", self.text: "Текст", self.fragment: "Вырезать и перенести", self.compress: "Сжатие"}
+            if self.batch.running:  # модальный вопрос мог дождаться завершения пакета
+                self.batch.closing_after_batch = True
+                e.ignore()
+                self.batch.cancel()
+                return
+        names = {getattr(self, key): title for key, title, *_ in SCREENS if key not in ("home", "help")}
         dirty = [names[t] for t in self.all_tabs() if t.is_dirty()]
         if dirty:
             ans = QMessageBox.question(
@@ -748,7 +818,8 @@ class MainWindow(QMainWindow):
             if ans != QMessageBox.Yes:
                 e.ignore()
                 return
-        for tab in (self.pages, self.sort):
+        self._step_timer.stop()
+        for tab in (self.pages, self.sort, self.sign):
             if tab.loader is not None:
                 tab.loader.stop()
                 tab.loader = None
@@ -814,12 +885,16 @@ class PdfApp(QApplication):
             self._open_timer.start(0)
 
     def _open_pending(self):
+        if self.activeModalWidget() is not None:
+            self._open_timer.start(250)
+            return
         paths, self.pending = self.pending, []
         self.window.open_files(paths)
 
 
 def setup_app(app):
-    """Шрифт и тема — до создания окна."""
+    """Версия, шрифт и тема — до создания окна."""
+    app.setApplicationVersion(__version__)
     app.setFont(style.ui_font(style.load_fonts()))
     style.apply_theme(app, theme_is_dark())
 
@@ -857,7 +932,7 @@ def main() -> int:
     install_excepthook()
     app = PdfApp(sys.argv)
     app.setApplicationName(APP_NAME)
-    app.setApplicationDisplayName("PDF-помощник")
+    app.setApplicationDisplayName(DISPLAY_NAME)
     app.setOrganizationName("AkvaTehStroy")
     setup_app(app)
     if not IS_MAC:     # на Mac значок в Dock берётся из PdfTool.app

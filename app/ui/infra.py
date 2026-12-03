@@ -99,6 +99,7 @@ class UndoMixin:
 
     def mark_saved(self):
         self.undo_stack.setClean()
+        self.header.state_changed.emit()
 
     def is_dirty(self) -> bool:
         return not self.undo_stack.isClean()

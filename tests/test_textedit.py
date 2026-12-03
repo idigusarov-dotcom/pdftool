@@ -301,3 +301,57 @@ def test_handoff_keeps_page_changes(win, tmp_path, monkeypatch):
     with pdf.open(out) as doc:
         assert len(doc) == 1 and doc[0].rotation == 180
         assert doc[0].get_text().strip() == "Report"
+
+
+def test_text_handoff_keeps_deleted_trailing_page_out_of_export(win, tmp_path, monkeypatch):
+    from app.ui import tab_text
+
+    source, out = map(str, (tmp_path / "source.pdf", tmp_path / "export.pdf"))
+    with pdf.open() as doc:
+        for value in ("First", "Second", "Removed"):
+            doc.new_page().insert_text((20, 45), value)
+        doc.save(source)
+    win.open_files([source])
+    pages = win.pages
+    pages.grid.setCurrentRow(2)
+    pages.delete()
+    pages.grid.setCurrentRow(0)
+    pages.btn_text.click()
+    tab = win.text
+    target = text.spans(tab.doc[0])[0]
+    tab.change([text.Edit(0, "line", target, "Updated")])
+    monkeypatch.setattr(tab_text, "ask_save", lambda *_: out)
+    tab.btn_save.click()
+    with pdf.open(out) as copy:
+        assert [p.get_text().strip() for p in copy] == ["Updated", "Second"]
+    with pdf.open(source) as original:
+        assert len(original) == 3 and original[0].get_text().strip() == "First"
+
+
+def test_rotating_after_typing_keeps_accepted_layout_and_pixels(win, tmp_path, monkeypatch):
+    from app.ui import tab_text
+
+    source, out = map(str, (tmp_path / "source.pdf", tmp_path / "rotated.pdf"))
+    with pdf.open() as doc:
+        doc.new_page(width=320, height=230)
+        doc.save(source)
+    tab = win.text
+    win.show_screen(tab)
+    tab.open(source)
+    edit = text.Edit(0, "add", text.Target((32, 60, 220, 86)), "Three words here", "Helvetica", 14)
+    tab.change([edit])
+    with pdf.open("pdf", tab.doc.tobytes()) as reference:
+        before = reference[0].get_pixmap().samples
+        reference[0].set_rotation(90)
+        after = reference[0].get_pixmap().samples
+    tab.rotate_current(90)
+    assert tab.doc[0].get_pixmap().samples == after
+    win.undo()
+    assert tab.doc[0].get_pixmap().samples == before
+    win.redo()
+    assert tab.doc[0].get_pixmap().samples == after
+    monkeypatch.setattr(tab_text, "ask_save", lambda *_: out)
+    tab.btn_save.click()
+    with pdf.open(out) as saved:
+        assert saved[0].rotation == 90 and saved[0].get_pixmap().samples == after
+        assert saved[0].get_text().strip() == edit.text

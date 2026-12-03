@@ -25,15 +25,18 @@ class NRect:
         return NRect(min(self.x0, self.x1), min(self.y0, self.y1),
                      max(self.x0, self.x1), max(self.y0, self.y1))
 
+    def clipped(self) -> "NRect":
+        r = self.normalized()
+        return NRect(*(min(1.0, max(0.0, value)) for value in (r.x0, r.y0, r.x1, r.y1)))
+
     def to_points(self, page_rect: pymupdf.Rect) -> pymupdf.Rect:
         r = self.normalized()
         return pymupdf.Rect(page_rect.x0 + r.x0 * page_rect.width, page_rect.y0 + r.y0 * page_rect.height,
                             page_rect.x0 + r.x1 * page_rect.width, page_rect.y0 + r.y1 * page_rect.height)
 
     def to_pixels(self, w: int, h: int) -> tuple[int, int, int, int]:
-        r = self.normalized()
-        return (max(0, int(round(r.x0 * w))), max(0, int(round(r.y0 * h))),
-                min(w, int(round(r.x1 * w))), min(h, int(round(r.y1 * h))))
+        r = self.clipped()
+        return round(r.x0 * w), round(r.y0 * h), round(r.x1 * w), round(r.y1 * h)
 
     @staticmethod
     def from_points(rect: pymupdf.Rect, page_rect: pymupdf.Rect) -> "NRect":
@@ -87,6 +90,11 @@ def same_file(a: str, b: str) -> bool:
         return False
 
 
+def file_stamp(path: str) -> tuple[int, int, int, int]:
+    st = os.stat(path)
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
 def open_pdf(path: str) -> pymupdf.Document:
     """Открывает PDF и проверяет, что с ним можно работать. Иначе — PdfError с понятным текстом."""
     name = os.path.basename(path) or path
@@ -104,8 +112,12 @@ def open_pdf(path: str) -> pymupdf.Document:
         raise PdfError(f"Файл «{name}» не читается: {e.strerror or e}.") from e
     try:
         doc = pymupdf.open(path)
-    except Exception as e:  # noqa: BLE001
-        raise PdfError(f"Не удалось открыть «{name}»: файл повреждён или это не PDF.") from e
+    except Exception:  # noqa: BLE001
+        # Кадры исключения MuPDF держат открытый FzStream. Выйти из except до передачи ошибки
+        # вызывающему коду, чтобы он сразу мог удалить или заменить этот файл в Windows.
+        doc = None
+    if doc is None:
+        raise PdfError(f"Не удалось открыть «{name}»: файл повреждён или это не PDF.")
     if not doc.is_pdf:
         doc.close()
         raise PdfError(f"Файл «{name}» — не PDF.")
@@ -155,17 +167,17 @@ def check_page(doc: pymupdf.Document, index: int, name: str = "") -> None:
 MAX_RENDER_SIDE = 8000   # px: страница 5×5 м при 200 dpi иначе съедала бы гигабайты памяти
 
 
-def render_page(doc: pymupdf.Document, index: int, dpi: int = 150) -> np.ndarray:
+def render_page(doc: pymupdf.Document, index: int, dpi: int = 150, *, max_side: int = MAX_RENDER_SIDE) -> np.ndarray:
     """Растр страницы как RGB-массив (H, W, 3) uint8.
     Огромные страницы рендерятся мельче: длинная сторона не больше MAX_RENDER_SIDE пикселей
     (все вызывающие работают в долях страницы, поэтому точный dpi им не важен)."""
     page = doc[index]
     zoom = dpi / 72.0
     side = max(page.rect.width, page.rect.height) * zoom
-    if side > MAX_RENDER_SIDE:
-        zoom *= MAX_RENDER_SIDE / side
+    if side > max_side:
+        zoom *= max_side / side
     pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False, colorspace=pymupdf.csRGB)
-    arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+    arr = np.frombuffer(pix.samples_mv, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
     return arr[..., :3].copy()
 
 
@@ -254,13 +266,43 @@ def save_doc(doc: pymupdf.Document, out_path: str, inputs: list[str] | tuple[str
     return out_path
 
 
+def page_user_unit(page: pymupdf.Page) -> float:
+    """Сколько физических пунктов занимает одна единица содержимого страницы."""
+    doc = page.parent
+    kind, value = doc.xref_get_key(page.xref, "UserUnit")
+    if kind == "xref":
+        value = doc.xref_object(int(value.split()[0]))
+    try:
+        unit = float(value)
+    except ValueError:
+        return 1.0
+    return unit if unit > 0 else 1.0
+
+
+def page_derotation(page: pymupdf.Page) -> pymupdf.Matrix:
+    """Из видимой области в координаты листа без /Rotate; обе системы в физических пунктах."""
+    unrotate = pymupdf.Matrix(-page.rotation)
+    # page.derotation_matrix берёт сдвиг из CropBox до применения /UserUnit.
+    turned = page.rect * unrotate
+    unrotate.e, unrotate.f = -turned.x0, -turned.y0
+    return unrotate
+
+
 def insert_png(page: pymupdf.Page, display_rect: pymupdf.Rect, png: bytes, mask: bytes | None = None) -> None:
     """Вставляет картинку так, как её видно на экране, с учётом /Rotate страницы.
     display_rect — в координатах отображаемой (повёрнутой) страницы."""
     rot = page.rotation % 360
-    target = display_rect * page.derotation_matrix if rot else display_rect
-    uncover(page, target)
-    xref = page.insert_image(target, stream=png, mask=mask, keep_proportion=False, overlay=True, rotate=rot)
+    target = display_rect
+    if rot:
+        target = display_rect * page_derotation(page)
+        # MuPDF учитывает смещение CropBox при вставке на неповёрнутую страницу.
+        page.set_rotation(0)
+    try:
+        uncover(page, target)
+        xref = page.insert_image(target, stream=png, mask=mask, keep_proportion=False, overlay=True, rotate=rot)
+    finally:
+        if rot:
+            page.set_rotation(rot)
     if mask is not None:
         _smask_device_gray(page.parent, xref)
 
