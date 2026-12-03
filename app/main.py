@@ -83,6 +83,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{DISPLAY_NAME} — версия {__version__}")
         self.setAcceptDrops(True)
         self._toasts: list = []
+        self._about_dialog = None
         self.tour = None
         self.sign = SignTab()
         self.sort = SortTab()
@@ -740,7 +741,16 @@ class MainWindow(QMainWindow):
 
     def about(self):
         from .ui.updates import AboutDialog
-        AboutDialog(self).exec()
+        if self._about_dialog is None:
+            self._about_dialog = AboutDialog(self)
+            self._about_dialog.finished.connect(self._about_closed)
+            self._about_dialog.open()
+        else:
+            self._about_dialog.raise_()
+            self._about_dialog.activateWindow()
+
+    def _about_closed(self):
+        self._about_dialog = None
 
     def _finish_batch_close(self):
         if self.batch.closing_after_batch and not self.batch.running:
@@ -850,7 +860,8 @@ class PdfApp(QApplication):
 
 
 def setup_app(app):
-    """Шрифт и тема — до создания окна."""
+    """Версия, шрифт и тема — до создания окна."""
+    app.setApplicationVersion(__version__)
     app.setFont(style.ui_font(style.load_fonts()))
     style.apply_theme(app, theme_is_dark())
 
@@ -888,7 +899,7 @@ def main() -> int:
     install_excepthook()
     app = PdfApp(sys.argv)
     app.setApplicationName(APP_NAME)
-    app.setApplicationDisplayName("PDF-помощник")
+    app.setApplicationDisplayName(DISPLAY_NAME)
     app.setOrganizationName("AkvaTehStroy")
     setup_app(app)
     if not IS_MAC:     # на Mac значок в Dock берётся из PdfTool.app

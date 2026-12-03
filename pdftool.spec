@@ -11,14 +11,18 @@ from pathlib import Path
 
 root = Path(SPECPATH)
 sys.path.insert(0, str(root))
-from app.build_info import package_info
+from app import __version__ as VERSION
+from app.build_info import ci_build_number, package_info
 
 build_file = Path(workpath) / "build.json"
 build_file.parent.mkdir(parents=True, exist_ok=True)
-build_file.write_text(json.dumps(package_info(root), ensure_ascii=False), encoding="utf-8")
+build_info = package_info(root)
+build_file.write_text(json.dumps(build_info, ensure_ascii=False), encoding="utf-8")
 IS_MAC = sys.platform == "darwin"
-VERSION = re.search(r'__version__ = "([^"]+)"', open(os.path.join("app", "__init__.py"), encoding="utf-8").read()).group(1)
 SHORT_VERSION = re.match(r"\d+(\.\d+)*", VERSION).group(0)      # 1.4.0-beta1 -> 1.4.0 (так требует macOS)
+ci_number = ci_build_number()
+# Apple допускает до четырёх цифр в первом компоненте и до двух в последующих.
+bundle_version = ci_number if re.fullmatch(r"[1-9][0-9]{0,3}\.[1-9][0-9]?", ci_number) else SHORT_VERSION
 
 a = Analysis(
     ["run.py"],
@@ -67,7 +71,7 @@ else:
             "CFBundleDisplayName": "PDF-помощник",
             "CFBundleExecutable": "PdfTool",
             "CFBundleShortVersionString": SHORT_VERSION,
-            "CFBundleVersion": SHORT_VERSION,
+            "CFBundleVersion": bundle_version,
             "CFBundleDevelopmentRegion": "ru",
             "CFBundleLocalizations": ["ru"],
             "LSMinimumSystemVersion": "12.0",
@@ -77,6 +81,7 @@ else:
             "NSSupportsAutomaticGraphicsSwitching": True,
             "NSHumanReadableCopyright": "PDF-помощник. Шрифт Inter (SIL OFL 1.1), иконки Lucide (ISC).",
             "PdfToolFullVersion": VERSION,
+            "PdfToolBuildId": build_info["id"],
             "CFBundleDocumentTypes": [
                 {"CFBundleTypeName": "PDF-документ", "CFBundleTypeRole": "Editor", "LSHandlerRank": "Alternate",
                  "LSItemContentTypes": ["com.adobe.pdf"]},

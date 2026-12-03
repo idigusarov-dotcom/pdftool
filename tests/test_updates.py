@@ -19,7 +19,8 @@ app = QApplication.instance() or QApplication([])
 def release_data():
     names = ["PdfTool.exe", "PdfTool-1.10.0-mac-AppleSilicon.dmg", "PdfTool-1.10.0-mac-Intel.dmg"]
     return {"tag_name": "v1.10.0", "body": "Что нового", "assets": [
-        {"name": name, "browser_download_url": "https://example.invalid/unsafe.exe"} for name in names]}
+        {"name": name, "state": "uploaded", "size": 42,
+         "browser_download_url": "https://example.invalid/unsafe.exe"} for name in names]}
 
 
 @pytest.mark.parametrize("system,arch,ending", [
@@ -57,9 +58,9 @@ def test_build_info_in_frozen_and_source(tmp_path, monkeypatch):
     monkeypatch.setenv("GITHUB_RUN_NUMBER", "222")
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
     monkeypatch.setenv("GITHUB_REF_TYPE", "tag")
-    monkeypatch.setenv("GITHUB_REF_NAME", "v1.10.0")
+    monkeypatch.setenv("GITHUB_REF_NAME", f"v{build_info.__version__}")
     built = build_info.package_info(tmp_path)
-    assert built["date"] and built["id"].startswith("222.2") and built["tag"] == "v1.10.0"
+    assert built["date"] and built["id"].startswith("222.2") and built["tag"] == f"v{build_info.__version__}"
     (tmp_path / "app" / "build.json").write_text(json.dumps(built), encoding="utf-8")
     monkeypatch.setattr(build_info.sys, "frozen", True, raising=False)
     monkeypatch.setattr(build_info.sys, "_MEIPASS", tmp_path, raising=False)

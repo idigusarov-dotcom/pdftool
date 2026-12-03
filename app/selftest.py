@@ -40,7 +40,7 @@ def run(out_dir: str) -> int:
         except Exception:  # noqa: BLE001
             report["checks"][name] = {"ok": False, "error": traceback.format_exc()}
 
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QLabel
     from . import APP_NAME, __version__
     report["version"] = __version__
     import platform
@@ -58,6 +58,12 @@ def run(out_dir: str) -> int:
         from .build_info import installed_info
         build = installed_info()
         assert build.get("id") and build.get("date"), "не найдена информация о сборке"
+        if report["frozen"] and sys.platform == "darwin":
+            import plistlib
+            from pathlib import Path
+            with (Path(sys.executable).parent.parent / "Info.plist").open("rb") as f:
+                plist = plistlib.load(f)
+            assert plist["PdfToolBuildId"] == build["id"] and plist["PdfToolFullVersion"] == __version__, build
         assert QSslSocket.supportsSsl(), "не загрузился модуль HTTPS для проверки обновлений"
         return build
     check("номер сборки и поддержка HTTPS", build_and_tls)
@@ -164,6 +170,14 @@ def run(out_dir: str) -> int:
             settings().setValue(f"tour/{k}", True)
         w = MainWindow()
         w.show()
+        app.processEvents()
+        w.about()
+        about = w._about_dialog
+        assert about.isVisible() and about.network is None, "не удалось открыть сведения о программе без запроса в сеть"
+        visible_labels = [label.text() for label in about.findChildren(QLabel) if label.isVisible()]
+        assert any(about.build["id"] in text for text in visible_labels), "в окне не виден номер сборки"
+        assert app.applicationVersion() == report["version"]
+        about.reject()
         app.processEvents()
         for i in range(w.tabs.count()):
             w.tabs.setCurrentIndex(i)

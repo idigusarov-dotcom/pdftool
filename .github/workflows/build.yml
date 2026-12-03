@@ -61,6 +61,10 @@ jobs:
               "tests/test_textedit.py::test_rotating_after_typing_keeps_accepted_layout_and_pixels"
               "tests/test_batch_compact_layout.py::test_restored_queue_actions_fit_and_process_only_remaining"
               "tests/test_sort_compact_layout.py::test_sort_compact_keeps_export_and_editable_column_visible"
+              "tests/test_about_menu.py"
+              "tests/test_about_layout.py"
+              "tests/test_updates.py::test_about_check_and_retry"
+              "tests/test_update_network.py::test_failed_api_can_be_retried_after_a_same_origin_redirect"
             )
             $trace = & python -m pytest -q --tb=short --junitxml=windows-dpi.xml @tests 2>&1
             $code = $LASTEXITCODE
@@ -122,6 +126,9 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "Самопроверка exe не прошла (код $($p.ExitCode))" }
           $r = Get-Content $json -Raw -Encoding utf8 | ConvertFrom-Json
           if ($r.platform -ne "win32" -or -not $r.frozen -or -not $r.ok) { throw "selftest.json: frozen=$($r.frozen) ok=$($r.ok)" }
+          $buildId = $r.checks.'номер сборки и поддержка HTTPS'.result.id
+          $expected = "{0}.{1}" -f $env:GITHUB_RUN_NUMBER, $env:GITHUB_RUN_ATTEMPT
+          if (($buildId -split ' ')[0] -ne $expected) { throw "Неверный номер сборки в EXE: $buildId" }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -187,6 +194,8 @@ jobs:
             tests/test_textedit.py::test_rotating_after_typing_keeps_accepted_layout_and_pixels \
             tests/test_batch_compact_layout.py::test_restored_queue_actions_fit_and_process_only_remaining \
             tests/test_sort_compact_layout.py::test_sort_compact_keeps_export_and_editable_column_visible \
+            tests/test_about_menu.py tests/test_about_layout.py tests/test_updates.py::test_about_check_and_retry \
+            tests/test_update_network.py::test_failed_api_can_be_retried_after_a_same_origin_redirect \
             tests/test_e2e_sign.py::test_preview_renders_requested_receipt > "$RUNNER_TEMP/pytest-mac.log" 2>&1
           tail -20 "$RUNNER_TEMP/pytest-mac.log"
       - name: Build PdfTool.app
