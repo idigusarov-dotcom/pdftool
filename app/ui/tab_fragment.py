@@ -628,7 +628,7 @@ class FragmentTab(QWidget, UndoMixin):
         self._last_export = (out, self.dst_path, changes, self.sp_dst.value() - 1)
         self.btn_review.setEnabled(True)
         self.btn_review.setToolTip(f"Открыть сохранённый файл {os.path.basename(out)}")
-        info(self, f"Сохранён {os.path.basename(out)}. Фрагментов: {len(pls)}, страниц с изменениями: {len(changes)}.",
+        info(self, f"Сохранён {os.path.basename(out)}. Поставлено фрагментов: {len(pls)}, страниц с изменениями: {len(changes)}.",
              action=("Открыть результат", lambda export=self._last_export: open_fragment_review(self, *export)))
 
     def review_last_export(self):
