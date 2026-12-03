@@ -90,7 +90,7 @@ class SortTab(QWidget, UndoMixin):
                                    "Задайте страницам номера или текстовые метки и сохраните PDF по порядку. Номера можно взять из текста или распознать на скане.",
                                    ["Откройте файл", "Проверьте метки", "Сохраните по порядку"])
         lay.addWidget(self.header)
-        top = QHBoxLayout()
+        top = self.file_controls = QHBoxLayout()
         top.setSpacing(10)
         self.dz = DropZone("Файл для сортировки", "Перетащите сюда документ или нажмите, чтобы выбрать")
         self.dz.clicked.connect(self.open)
@@ -100,8 +100,10 @@ class SortTab(QWidget, UndoMixin):
         self.btn_guess = big_button("🔎 Из текста PDF", self.guess, ghost=True)
         self.btn_order = big_button("Упорядочить", self.sort_table, icon_name="arrow-up-down",
                                     tip="Показать страницы в порядке сохранения")
-        for b_ in (self.btn_recognize, self.btn_guess):
-            top.addWidget(b_)
+        reading = QHBoxLayout()
+        reading.addWidget(self.btn_recognize)
+        reading.addWidget(self.btn_guess)
+        top.addLayout(reading)
         lay.addLayout(top)
         self.work_scroll = _SortScroll()
         self.work_scroll.setFrameShape(QFrame.NoFrame)
@@ -112,7 +114,7 @@ class SortTab(QWidget, UndoMixin):
         self.work_scroll.setWidget(body)
         lay.addWidget(self.work_scroll, 1)
         self.tools_layout = QHBoxLayout()
-        controls = QHBoxLayout()
+        controls = self.order_controls = QHBoxLayout()
         controls.setSpacing(4)
         self.tools_layout.addLayout(controls)
         work.addLayout(self.tools_layout)
@@ -121,8 +123,11 @@ class SortTab(QWidget, UndoMixin):
         self.direction.setAccessibleName("Порядок сортировки PDF и CSV")
         self.direction.setToolTip("Одинаковые номера сохраняют исходный порядок. Пустые остаются в конце.")
         self.direction.currentIndexChanged.connect(self.sort_table)
-        controls.addWidget(self.direction)
-        controls.addWidget(self.btn_order)
+        order = QHBoxLayout()
+        order.setSpacing(4)
+        order.addWidget(self.direction)
+        order.addWidget(self.btn_order)
+        controls.addLayout(order)
         # Без подписи: на узком окне macOS строка с «Следующая для проверки» уже упирается в край.
         self.btn_left = big_button("", lambda: self.rotate_current(-90), icon_name="rotate-ccw",
                                    tip="Повернуть показанную страницу против часовой стрелки")
@@ -130,9 +135,12 @@ class SortTab(QWidget, UndoMixin):
         self.btn_rot = big_button("", lambda: self.rotate_current(90), icon_name="rotate-cw",
                                   tip="Повернуть показанную страницу по часовой стрелке")
         self.btn_rot.setAccessibleName("Вправо")
-        controls.addWidget(self.btn_left)
-        controls.addWidget(self.btn_rot)
-        controls.addStretch()
+        turns = QHBoxLayout()
+        turns.setSpacing(4)
+        turns.addWidget(self.btn_left)
+        turns.addWidget(self.btn_rot)
+        turns.addStretch()
+        controls.addLayout(turns)
         self.btn_next = big_button("Следующая для проверки", self._review_next, icon_name="scan-search",
                                    tip="Перейти к пропущенному, повторному или неуверенно распознанному номеру")
         self.btn_confirm = big_button("Номер верен", self.confirm_number, icon_name="check",
@@ -145,7 +153,14 @@ class SortTab(QWidget, UndoMixin):
         self.tbar = TemplateBar(self.capture_template)
         self.tbar.applied.connect(self.apply_template)
         self.tbar.cb.setAccessibleName("Шаблон страниц")
-        self._template_label = self.tbar.layout().itemAt(0).layout().itemAt(0).widget()
+        self.template_controls = self.tbar.layout().itemAt(0).layout()
+        self._template_label = self.template_controls.itemAt(0).widget()
+        template_buttons = QHBoxLayout()
+        template_buttons.setSpacing(4)
+        for button in self.tbar.buttons.values():
+            self.template_controls.removeWidget(button)
+            template_buttons.addWidget(button)
+        self.template_controls.insertLayout(2, template_buttons)
 
         self.panel_tabs = QTabBar()
         self.panel_tabs.setAccessibleName("Режим просмотра сортировки")
@@ -195,7 +210,10 @@ class SortTab(QWidget, UndoMixin):
         self.view.active = "zone"
         self.view.rectChanged.connect(self.zone_changed)
         rv.addWidget(self.preview_stack, 1)
-        zl = zoom_bar(self.view)
+        self.preview_controls = QHBoxLayout()
+        self.preview_controls.addLayout(zoom_bar(self.view))
+        zones = QHBoxLayout()
+        zones.setSpacing(4)
         self.r_z1 = QRadioButton("Зона номера")
         self.r_z2 = QRadioButton("Зона 2")
         self.r_z2.setToolTip("Расположение номера на страницах другого вида")
@@ -203,10 +221,11 @@ class SortTab(QWidget, UndoMixin):
         g = QButtonGroup(self)
         for b in (self.r_z1, self.r_z2):
             g.addButton(b)
-            zl.addWidget(b)
+            zones.addWidget(b)
         self.r_z1.toggled.connect(lambda on: setattr(self.view, "active", "zone" if on else "zone2"))
-        zl.addWidget(big_button("", self.clear_zone2, icon_name="x", tip="Убрать зону 2"))
-        rv.addLayout(zl)
+        zones.addWidget(big_button("", self.clear_zone2, icon_name="x", tip="Убрать зону 2"))
+        self.preview_controls.addLayout(zones)
+        rv.addLayout(self.preview_controls)
         split.addWidget(right)
         split.setSizes(self._split_sizes)
         work.addWidget(split, 1)
@@ -215,15 +234,17 @@ class SortTab(QWidget, UndoMixin):
         self.advanced.add(self.tbar)
         work.addWidget(self.advanced)
         self.zone_bar = right
-        bottom = QHBoxLayout()
+        bottom = self.export_controls = QHBoxLayout()
         self.stat = QLabel("")
         self.stat.setObjectName("Muted")
         self.stat.setWordWrap(True)
         bottom.addWidget(self.stat, 1)
         self.btn_csv = big_button("📋 Сохранить список (CSV)…", self.save_csv)
         self.btn_save = big_button("💾 Сохранить отсортированный PDF…", self.save, primary=True)
-        bottom.addWidget(self.btn_csv)
-        bottom.addWidget(self.btn_save)
+        exports = QHBoxLayout()
+        exports.addWidget(self.btn_csv)
+        exports.addWidget(self.btn_save)
+        bottom.addLayout(exports)
         lay.addLayout(bottom)
         self.panel_tabs.currentChanged.connect(self._show_panel)
         split.splitterMoved.connect(self._remember_sizes)
@@ -259,8 +280,16 @@ class SortTab(QWidget, UndoMixin):
         narrow_table = size.width() < 560
         if narrow_table != self._narrow_table:
             self._narrow_table = narrow_table
-            self.table.setColumnWidth(0, 104 if narrow_table else 126)
-            self.table.setColumnWidth(1, 144 if narrow_table else 164)
+            self.table.setColumnWidth(0, 96 if narrow_table else 126)
+            self.table.setColumnWidth(1, 130 if narrow_table else 164)
+            self.table.setColumnWidth(2, self.table.horizontalHeader().minimumSectionSize() if narrow_table else 88)
+            # На Cocoa системные кнопки, фокусная рамка и полоса прокрутки
+            # шире. Переносим группы, чтобы у каждой оставалось место.
+            direction = QBoxLayout.TopToBottom if narrow_table else QBoxLayout.LeftToRight
+            for controls in (self.file_controls, self.order_controls, self.preview_controls,
+                             self.template_controls, self.export_controls):
+                controls.setDirection(direction)
+            self.tbar.chk_auto.setText("Автовыбор шаблона" if narrow_table else "Определять шаблон каждой страницы")
         self.tools_layout.setDirection(QBoxLayout.TopToBottom if size.width() < 710 else QBoxLayout.LeftToRight)
         self._template_label.setVisible(size.width() >= 640)
         self.tbar.cb.setMinimumWidth(90 if size.width() < 640 else (130 if compact else 200))

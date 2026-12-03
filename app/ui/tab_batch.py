@@ -6,7 +6,7 @@ import os
 import re
 from dataclasses import replace
 
-from PySide6.QtCore import QEvent, QSize, Qt, QUrl, Signal
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
                                QListWidget, QListWidgetItem, QMessageBox, QProgressBar, QPushButton, QSizePolicy, QStyledItemDelegate, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout,
@@ -27,6 +27,37 @@ HELP = ("Пакетный режим: добавьте несколько пар
         "нажмите «Проверить пару», поправьте таблицу и вернитесь — «Применить проверку». "
         "Затем «Обработать все». Исходные файлы никогда не перезаписываются.")
 C_N, C_ACTS, C_REC, C_TPL, C_OUT, C_MAP, C_STAT = range(7)
+
+
+class _QueueTable(QTableWidget):
+    """При смене высоты оставляет выбранную пару видимой целиком."""
+
+    def __init__(self):
+        super().__init__(0, 7)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self._position_timer = QTimer(self, singleShot=True, interval=0)
+        self._position_timer.timeout.connect(self._reveal_row)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # Диапазон прокрутки Qt уточняет после раскладки заголовка и полос.
+        self._position_timer.start()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._position_timer.start()
+
+    def _reveal_row(self):
+        row = self.currentRow()
+        if row < 0:
+            return
+        top = self.rowViewportPosition(row)
+        bottom = top + self.rowHeight(row)
+        vertical = self.verticalScrollBar()
+        if top < 0:
+            vertical.setValue(vertical.value() + top)
+        elif bottom > self.viewport().height():
+            vertical.setValue(vertical.value() + bottom - self.viewport().height())
 
 
 class _MiddleElide(QStyledItemDelegate):
@@ -197,7 +228,7 @@ class BatchTab(QWidget, UndoMixin):
         self.btn_take = big_button("Применить проверку", lambda: self.take_mapping(), icon_name="check",
                                    tip="Взять сопоставление, рамки и настройки с экрана «Перенос областей»")
         actions.addWidget(self.btn_take)
-        self.table = QTableWidget(0, 7)
+        self.table = _QueueTable()
         # При открытой подсказке или полосе прогресса уменьшается высота
         # таблицы, чтобы кнопки управления оставались на экране.
         self.table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
@@ -327,7 +358,7 @@ class BatchTab(QWidget, UndoMixin):
             self._short = short
             margins = (12, 8, 12, 8) if short else (24, 18, 24, 16)
             self.layout().setContentsMargins(*margins)
-            self.layout().setSpacing(6 if short else 12)
+            self.layout().setSpacing(4 if short else 12)
             self.header.sub.setVisible(not short)
             self.header.steps.setVisible(not short)
             self.dz.s.setVisible(not short)
