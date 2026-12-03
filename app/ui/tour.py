@@ -6,7 +6,7 @@ from typing import Callable, Optional
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget
 
 from . import style
 
@@ -34,6 +34,8 @@ class TourOverlay(QWidget):
         super().__init__(host)
         self.host, self.steps, self.name = host, steps, name
         self.i = 0
+        self.reveal_timer = QTimer(self, singleShot=True)
+        self.reveal_timer.timeout.connect(self._reveal)
         self.setAttribute(Qt.WA_StyledBackground, False)
         self.setFocusPolicy(Qt.StrongFocus)
         self.bubble = QFrame(self)
@@ -90,7 +92,7 @@ class TourOverlay(QWidget):
         self.text.setText(style.key(st.text))
         self.b_back.setEnabled(self.i > 0)
         self.b_next.setText("Готово" if self.i == len(self.steps) - 1 else "Далее")
-        QTimer.singleShot(0, self, self._reveal)    # дать виджету раскрыться
+        self.reveal_timer.start(0)
         self._reveal()
 
     def _reveal(self):
@@ -102,7 +104,6 @@ class TourOverlay(QWidget):
         if t is not None and not t.isVisible() and st.reveal_from is not None and st.reveal_from.isVisible():
             st.prepare()
         if t is not None and t.isVisible():
-            from PySide6.QtWidgets import QScrollArea
             p = t.parentWidget()
             while p is not None and p is not self.host:
                 if isinstance(p, QScrollArea) and p.widget() is not None and p.widget().isAncestorOf(t):
@@ -119,6 +120,7 @@ class TourOverlay(QWidget):
         self.go(self.i - 1)
 
     def close_tour(self):
+        self.reveal_timer.stop()
         self.host.removeEventFilter(self)
         QApplication.instance().removeEventFilter(self)
         self.hide()
@@ -132,6 +134,12 @@ class TourOverlay(QWidget):
             return QRect()
         tl = t.mapTo(self.host, QPoint(0, 0))
         r = QRect(tl, t.size()).adjusted(-6, -6, 6, 6)
+        p = t.parentWidget()
+        while p is not None and p is not self.host:
+            if isinstance(p, QScrollArea) and p.viewport().isAncestorOf(t):
+                visible = QRect(p.viewport().mapTo(self.host, QPoint()), p.viewport().size())
+                r = r.intersected(visible)
+            p = p.parentWidget()
         return r.intersected(self.rect().adjusted(4, 4, -4, -4))
 
     def relayout(self):
@@ -178,11 +186,16 @@ class TourOverlay(QWidget):
             # Ctrl+O, Ctrl+Z, Delete… во время подсказки не срабатывают: иначе поверх затемнения
             # открывается окно выбора файла или незаметно меняется работа под подсказкой
             return True
-        if e.type() == QEvent.Hide and obj is self.steps[self.i].target and self.steps[self.i].reveal_from is not None:
+        step = self.steps[self.i]
+        if e.type() == QEvent.Hide and obj is step.target and step.reveal_from is not None:
             # Узкая компоновка может перенести текущую цель на соседнюю вкладку.
-            QTimer.singleShot(0, self, self._reveal)
-        if obj is self.host and e.type() in (QEvent.Resize, QEvent.Move):
-            QTimer.singleShot(0, self, self.relayout)
+            self.reveal_timer.start(0)
+        if e.type() in (QEvent.Resize, QEvent.Move):
+            # После смены панели QScrollArea может пересчитать расположение
+            # цели уже после первого ensureWidgetVisible. Обновляем подсветку
+            # по фактическому перемещению, включая вложенные области прокрутки.
+            if obj is self.host or obj is step.target:
+                self.reveal_timer.start(0)
         return False
 
     def paintEvent(self, _):

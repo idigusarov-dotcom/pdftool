@@ -534,15 +534,16 @@ class MainWindow(QMainWindow):
         w = self.current()
         w.header.hide_offer()
         opened = {c: c.is_expanded() for c in w.findChildren(Collapsible)}
-        initial_tab = w.page_tabs.currentIndex() if w is self.fragment else None
+        panels = {self.fragment: self.fragment.page_tabs, self.sort: self.sort.panel_tabs}.get(w)
+        initial_tab = panels.currentIndex() if panels is not None else None
         steps = self.tour_steps_for(w)
         self.tour = TourOverlay(self.centralWidget(), steps, SCREENS[self.tabs.currentIndex()][0])
         def done():
             self.tour = None
             for c, was in opened.items():   # вернуть «Дополнительно» как было
                 c.set_expanded(was)
-            if initial_tab is not None and w.page_tabs.isTabVisible(initial_tab):
-                w.page_tabs.setCurrentIndex(initial_tab)
+            if initial_tab is not None and panels.isTabVisible(initial_tab):
+                panels.setCurrentIndex(initial_tab)
             self.current().header.help.setFocus()
         self.tour.finished.connect(done)
         return self.tour

@@ -203,6 +203,10 @@ jobs:
             tests/test_about_menu.py tests/test_about_layout.py tests/test_updates.py::test_about_check_and_retry \
             tests/test_update_network.py::test_failed_api_can_be_retried_after_a_same_origin_redirect \
             tests/test_e2e_sign.py::test_preview_renders_requested_receipt > "$RUNNER_TEMP/pytest-mac.log" 2>&1
+          QT_QPA_PLATFORM=offscreen python -m pytest -q --tb=short \
+            'tests/test_onboarding.py::test_tour_bubble_never_covers_its_target[True-size0]' \
+            tests/test_sort_compact_layout.py::test_sort_compact_keeps_export_and_editable_column_visible \
+            tests/test_stamp_navigation.py::test_stamps_sidebar_fits_short_window >> "$RUNNER_TEMP/pytest-mac.log" 2>&1
           tail -20 "$RUNNER_TEMP/pytest-mac.log"
       - name: Build PdfTool.app
         run: |
