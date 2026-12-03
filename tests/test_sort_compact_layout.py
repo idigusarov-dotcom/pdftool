@@ -36,6 +36,9 @@ def test_sort_compact_keeps_export_and_editable_column_visible(win, tmp_path):
             row = tab.table.visualItemRect(tab.table.item(tab.table.currentRow(), 1))
             if not 0 <= row.left() < row.right() < tab.table.viewport().width():
                 return f"Колонка метки: {row}, ширина таблицы {tab.table.viewport().width()}"
+            work = tab.work_scroll.viewport()
+            if not work.rect().contains(tab.table.viewport().mapTo(work, row.center())):
+                return f"Текст метки за краем рабочей области {work.size().toTuple()}"
         elif not tab.view.isVisible() or tab.table.isVisible():
             return "Переключение на просмотр PDF"
         return ""

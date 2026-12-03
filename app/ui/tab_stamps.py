@@ -6,8 +6,8 @@ from dataclasses import replace
 
 from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import QKeySequence, QPixmap, QShortcut, QTransform
-from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QGraphicsPixmapItem, QHBoxLayout,
-                               QLabel, QLineEdit, QSizePolicy, QSpinBox, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFrame, QGraphicsPixmapItem, QHBoxLayout,
+                               QLabel, QLineEdit, QScrollArea, QSizePolicy, QSpinBox, QVBoxLayout, QWidget)
 
 from ..core import pages, stamps
 from ..core.intake import file_label, is_image
@@ -77,9 +77,19 @@ class StampsTab(QWidget, UndoMixin):
         self._saved = False
         self._short = None
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 8, 12, 8)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(12, 8, 12, 8)
+        outer.setSpacing(6)
+        self.work_scroll = QScrollArea()
+        self.work_scroll.setFrameShape(QFrame.NoFrame)
+        self.work_scroll.setWidgetResizable(True)
+        self.work_scroll.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        body = QWidget()
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
+        self.work_scroll.setWidget(body)
+        outer.addWidget(self.work_scroll, 1)
         self.header = ScreenHeader("Штампы", "Выберите штамп из библиотеки и укажите, где его поставить.",
                                    ["Откройте файл", "Поставьте штампы", "Сохраните PDF"])
         layout.addWidget(self.header)
@@ -151,7 +161,7 @@ class StampsTab(QWidget, UndoMixin):
         footer.addStretch(1)
         self.btn_save = big_button("Сохранить PDF…", self.save, primary=True, icon_name="save")
         footer.addWidget(self.btn_save)
-        layout.addLayout(footer)
+        outer.addLayout(footer)
         if draft_mode:
             self.header.hide()
             self.dz.hide()
@@ -197,6 +207,7 @@ class StampsTab(QWidget, UndoMixin):
             self.header.sub.setVisible(not short)
             self.header.steps.setVisible(not short)
             self.dz.s.setVisible(not short)
+            self.dz.layout().setContentsMargins(14, 3 if short else 10, 14, 3 if short else 10)
             self.view.setMinimumHeight(106 if short else 140)
 
     def open_library(self):

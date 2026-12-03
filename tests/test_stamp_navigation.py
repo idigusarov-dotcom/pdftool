@@ -12,6 +12,8 @@ def test_stamps_sidebar_fits_short_window(win):
     win.more_tools.setChecked(True)
     win.show_screen(win.stamps)
     viewport = win.nav_scroll.viewport()
+    page = win.tabs.widget(win.tabs.currentIndex())
+    win.stamps.header.show_offer(len(win.tour_steps_for(win.stamps)))
     button = win.nav["stamps"]
     for width, height in ((685, 430), (460, 430), (900, 504), (1366, 550)):
         win.resize(width, height)
@@ -20,7 +22,10 @@ def test_stamps_sidebar_fits_short_window(win):
         assert win.height() <= height and button.isChecked()
         assert viewport.rect().contains(QRect(button.mapTo(viewport, QPoint()), button.size()))
         assert win.sidebar.rect().contains(QRect(win.nav["help"].mapTo(win.sidebar, QPoint()), win.nav["help"].size()))
-        assert win.rect().contains(QRect(win.stamps.btn_save.mapTo(win, QPoint()), win.stamps.btn_save.size()))
+        save = win.stamps.btn_save
+        assert page.viewport().rect().contains(QRect(save.mapTo(page.viewport(), QPoint()), save.size()))
+        assert page.verticalScrollBar().maximum() == 0
+        assert win.stamps.work_scroll.horizontalScrollBar().maximum() == 0
     win.nav["help"].click()
     win.nav_scroll.ensureWidgetVisible(button)
     QTest.mouseClick(button, Qt.LeftButton)

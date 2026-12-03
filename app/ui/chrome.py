@@ -155,6 +155,8 @@ class ScreenHeader(QWidget):
         oh.addWidget(self.offer_icon)
         self.offer_text = QLabel()
         self.offer_text.setWordWrap(True)
+        self._offer_steps = 0
+        self._compact_offer = False
         oh.addWidget(self.offer_text, 1)
         self.offer_show = QPushButton("Показать")
         self.offer_show.setProperty("kind", "primary")
@@ -175,9 +177,22 @@ class ScreenHeader(QWidget):
         self.retheme()
 
     def show_offer(self, n_steps: int):
-        self.offer_text.setText(f"Впервые на этом экране? Короткая подсказка покажет, куда нажимать "
-                                f"({plural_steps(n_steps)}, можно закрыть в любой момент).")
+        self._offer_steps = n_steps
+        self._update_offer_text()
         self.offer.show()
+
+    def set_compact_offer(self, compact: bool):
+        if self._compact_offer != compact:
+            self._compact_offer = compact
+            self._update_offer_text()
+
+    def _update_offer_text(self):
+        count = plural_steps(self._offer_steps)
+        if self._compact_offer:
+            self.offer_text.setText(f"Подсказка по экрану ({count})?")
+        else:
+            self.offer_text.setText(f"Впервые на этом экране? Короткая подсказка покажет, куда нажимать "
+                                    f"({count}, можно закрыть в любой момент).")
 
     def hide_offer(self):
         self.offer.hide()

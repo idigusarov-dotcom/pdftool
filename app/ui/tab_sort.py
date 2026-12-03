@@ -279,6 +279,17 @@ class SortTab(QWidget, UndoMixin):
     def _fit_workspace(self, size):
         compact, short = size.width() < 990, size.height() < 670
         narrow_table = size.width() < 560
+        if compact != self._compact or short != self._short:
+            compact_list = compact and short
+            self.header.set_compact_offer(compact_list)
+            # На низком экране вначале показываем сам документ. Кнопки проверки и
+            # шаблоны доступны ниже, а экспорт закреплён вне прокручиваемой области.
+            work = self.work_scroll.widget().layout()
+            work.removeItem(self.tools_layout)
+            work.insertLayout(2 if compact_list else 0, self.tools_layout)
+            self.table.setMinimumHeight(146 if compact_list else 0)
+            self.table.setIconSize(QSize(34, 44) if compact_list else QSize(60, 84))
+            self.table.verticalHeader().setDefaultSectionSize(48 if compact_list else 90)
         self.order_fields.setDirection(QBoxLayout.TopToBottom if size.width() < 400 else QBoxLayout.LeftToRight)
         if narrow_table != self._narrow_table or short != self._short:
             side = 6 if narrow_table else (12 if short else 24)
@@ -296,7 +307,7 @@ class SortTab(QWidget, UndoMixin):
                              self.template_controls, self.export_controls):
                 controls.setDirection(direction)
             self.tbar.chk_auto.setText("Автовыбор шаблона" if narrow_table else "Определять шаблон каждой страницы")
-        self.tools_layout.setDirection(QBoxLayout.TopToBottom if size.width() < 710 else QBoxLayout.LeftToRight)
+        self.tools_layout.setDirection(QBoxLayout.TopToBottom if size.width() < 760 else QBoxLayout.LeftToRight)
         self._template_label.setVisible(size.width() >= 640)
         self.tbar.cb.setMinimumWidth(90 if size.width() < 640 else (130 if compact else 200))
         if compact != self._compact:
