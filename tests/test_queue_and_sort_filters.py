@@ -96,3 +96,50 @@ def test_restored_queue_uses_originals_of_converted_documents(win, tmp_path):
     assert wait_until(app, lambda: not restarted.running)
     restarted._summary.close()
     assert restarted.last_results[0]["status"] == "ok" and out.exists()
+
+
+def test_undo_removal_restores_verified_result_and_rechecks_files(win, tmp_path):
+    source = pdf(tmp_path / "source.pdf")
+    output = str(tmp_path / "placed.pdf")
+    tab = win.batch
+    win.show_screen(tab)
+    tab.add_pair(source, source, out=output)
+    tab.run_remaining()
+    assert wait_until(app, lambda: not tab.running)
+    tab._summary.close()
+    tab.remove_pair()
+    assert not tab.items
+    tab.undo_stack.undo()
+    assert tab.remaining_rows() == [] and tab.last_results[0]["out"] == output
+
+    win.show_screen(win.pages)
+    other = tmp_path / "updated.pdf"
+    pdf(other, 2)
+    other.replace(source)
+    win.show_screen(tab)
+    app.processEvents()
+    assert tab.remaining_rows() == [0] and tab.btn_retry.isVisible()
+    assert "изменился исходный" in tab.status[0]
+    from app.ui import batch_queue
+    assert batch_queue.load()[1][0]["status"] == "error"
+
+
+def test_changes_during_manual_review_cannot_validate_another_version(win, tmp_path):
+    import os
+
+    source = pdf(tmp_path / "source.pdf", 2)
+    target = pdf(tmp_path / "target.pdf")
+    tab = win.batch
+    win.show_screen(tab)
+    tab.add_pair(source, target, out=str(tmp_path / "placed.pdf"))
+    tab.review()
+    win.show_screen(tab)
+    stat = os.stat(source)
+    os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
+    tab.take_mapping()
+    assert tab.items[0].mapping is None and tab.items[0].checked_inputs is None
+    assert any("изменились во время проверки" in msg for _, msg in win.toasts_seen)
+    tab.review()
+    win.show_screen(tab)
+    tab.take_mapping()
+    assert tab.items[0].mapping is not None and tab.items[0].checked_inputs is not None

@@ -93,6 +93,7 @@ class MainWindow(QMainWindow):
         self.compress = CompressTab()
         self.fragment = FragmentTab()
         self.batch = BatchTab(self.sign, lambda: self.show_screen(self.sign))
+        self.batch.processingFinished.connect(self._finish_batch_close, Qt.QueuedConnection)
         for bar in (self.sign.tbar, self.sort.tbar):
             bar.changed.connect(self.templates_changed)
         self.helppage = HelpPage([(label, getattr(self, key)) for key, label, *_ in SCREENS
@@ -741,7 +742,15 @@ class MainWindow(QMainWindow):
         from .ui.updates import AboutDialog
         AboutDialog(self).exec()
 
+    def _finish_batch_close(self):
+        if self.batch.closing_after_batch and not self.batch.running:
+            self.batch.closing_after_batch = False
+            self.close()
+
     def closeEvent(self, e):
+        if self.batch.closing_after_batch:
+            e.ignore()
+            return
         if self.batch.running:
             ans = QMessageBox.question(self, "Идёт обработка пакета",
                                        "Пакет ещё обрабатывается. Остановить и закрыть программу?\n"
@@ -750,11 +759,11 @@ class MainWindow(QMainWindow):
             if ans != QMessageBox.Yes:
                 e.ignore()
                 return
-            from PySide6.QtCore import QThreadPool
-            self.batch.cancel()
-            QThreadPool.globalInstance().waitForDone(60000)
-            for t in self.all_tabs():
-                t.undo_stack.setClean()
+            if self.batch.running:  # модальный вопрос мог дождаться завершения пакета
+                self.batch.closing_after_batch = True
+                e.ignore()
+                self.batch.cancel()
+                return
         names = {self.sign: "Перенос областей", self.batch: "Много файлов", self.sort: "Сортировка", self.image: "Картинка",
                  self.pages: "Страницы", self.text: "Текст", self.fragment: "Вырезать и перенести", self.compress: "Сжатие"}
         dirty = [names[t] for t in self.all_tabs() if t.is_dirty()]

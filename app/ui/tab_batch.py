@@ -4,11 +4,12 @@ from __future__ import annotations
 import copy
 import os
 import re
+from dataclasses import replace
 
-from PySide6.QtCore import QSize, Qt, QUrl
+from PySide6.QtCore import QEvent, QSize, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
-                               QListWidget, QListWidgetItem, QMessageBox, QProgressBar, QPushButton, QStyledItemDelegate, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout,
+                               QListWidget, QListWidgetItem, QMessageBox, QProgressBar, QPushButton, QSizePolicy, QStyledItemDelegate, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout,
                                QWidget)
 
 from ..core import batch, compress
@@ -150,6 +151,10 @@ class PairFilesDialog(QDialog):
 
 
 class BatchTab(QWidget, UndoMixin):
+    processingFinished = Signal()
+    _pairFinished = Signal(object, bool)
+    closing_after_batch = False
+
     def __init__(self, sign_tab=None, show_sign=None):
         super().__init__()
         self.init_undo()
@@ -158,6 +163,7 @@ class BatchTab(QWidget, UndoMixin):
         self.items: list[batch.BatchItem] = []
         self.status: list[str] = []
         self._review_item = None
+        self._review_inputs = None
         self.task = None
         self.last_results: list[dict] = []
         lay = QVBoxLayout(self)
@@ -183,6 +189,7 @@ class BatchTab(QWidget, UndoMixin):
         actions = QHBoxLayout()
         self.queue_label = QLabel()
         self.queue_label.setObjectName("Muted")
+        self.queue_label.setWordWrap(True)
         actions.addWidget(self.queue_label, 1)
         self.btn_review = big_button("Проверить пару", self.review, icon_name="eye",
                                      tip="Открыть выбранную пару на экране «Перенос областей», чтобы проверить пары страниц")
@@ -191,6 +198,10 @@ class BatchTab(QWidget, UndoMixin):
                                    tip="Взять сопоставление, рамки и настройки с экрана «Перенос областей»")
         actions.addWidget(self.btn_take)
         self.table = QTableWidget(0, 7)
+        # При открытой подсказке или полосе прогресса уменьшается высота
+        # таблицы, чтобы кнопки управления оставались на экране.
+        self.table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        self.table.setMinimumHeight(78)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setSelectionMode(QTableWidget.SingleSelection)
         self.table.setTextElideMode(Qt.ElideMiddle)     # длинный путь: видно и начало, и имя файла
@@ -208,14 +219,17 @@ class BatchTab(QWidget, UndoMixin):
         lay.addWidget(self.dz)
         lay.addLayout(actions)
         lay.addWidget(self.table, 1)
-        bottom = QHBoxLayout()
+        progress = QHBoxLayout()
         self.bar = QProgressBar()
         self.bar.setFormat("%p%")
-        bottom.addWidget(self.bar, 1)
+        progress.addWidget(self.bar, 1)
         self.btn_cancel = big_button("Отмена", None, icon_name="x", tip="Остановить обработку (готовые файлы останутся)")
         self.btn_cancel.setEnabled(False)
         self.btn_cancel.clicked.connect(self.cancel)
-        bottom.addWidget(self.btn_cancel)
+        progress.addWidget(self.btn_cancel)
+        lay.addLayout(progress)
+        bottom = QHBoxLayout()
+        bottom.addStretch(1)
         self.btn_folder = big_button("📂 Папка результата", self.open_folder)
         bottom.addWidget(self.btn_folder)
         self.btn_retry = big_button("Обработать оставшиеся", self.run_remaining, icon_name="refresh-ccw",
@@ -224,11 +238,14 @@ class BatchTab(QWidget, UndoMixin):
         self.btn_run = big_button("▶ Обработать все", self.run_all, primary=True)
         bottom.addWidget(self.btn_run)
         lay.addLayout(bottom)
+        self._compact = None
+        self._short = None
+        self._update_layout(self.width(), self.height())
         self._filling = False
         self.queue_notice = ""
         self._queue_saved = True
         try:
-            self.items, self.last_results = batch_queue.load()
+            self.items, self.last_results, self.queue_notice = batch_queue.load_with_notice()
             self.status = [""] * len(self.items)
             for result in self.last_results:
                 self.status[result["pair"]] = self.describe(result)
@@ -240,8 +257,81 @@ class BatchTab(QWidget, UndoMixin):
             self.items, self.last_results, self.status = [], [], []
             self.queue_notice = "Сохранённую очередь не удалось прочитать. Добавьте пары заново."
         self.reset_undo()
+        self._pairFinished.connect(self._display_checkpoint, Qt.QueuedConnection)
         self.table.currentCellChanged.connect(self.sync_actions)
         self.sync_actions()
+
+    def _display_checkpoint(self, result, saved):
+        if self.running:
+            row = result["pair"]
+            self.last_results.append(result)
+            self.status[row] = self.describe(result)
+            self._show_status(row)
+            self._queue_saved = saved
+            self.queue_notice = "" if saved else "Не удалось сохранить очередь на этом компьютере."
+            self.sync_actions()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._refresh_files()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.ActivationChange and self.isVisible() and self.isActiveWindow():
+            self._refresh_files()
+
+    def _refresh_files(self):
+        if self.running or not getattr(self, "last_results", None):
+            return
+        records = batch_queue.pack_items(self.items)
+        checked = [batch_queue.refresh_result(records[r["pair"]], r) for r in self.last_results]
+        if checked != self.last_results:
+            self._set_results(checked)
+            self.fill()
+            self._save_queue()
+
+    def _set_results(self, results):
+        self.last_results = sorted(results, key=lambda r: r["pair"])
+        self.status = [""] * len(self.items)
+        for result in self.last_results:
+            self.status[result["pair"]] = self.describe(result)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_layout(event.size().width(), self.window().height())
+
+    def _update_layout(self, width, height):
+        compact = width < 870
+        short = height < 680
+        if compact != self._compact:
+            self._compact = compact
+            for button, full, brief in (
+                (self.btn_add, "Добавить пару…", "Пара…"),
+                (self.btn_import, "Добавить несколько…", "Несколько пар…"),
+                (self.btn_compress, "Сжать несколько PDF…", "Сжать PDF…"),
+                (self.btn_remove, "Убрать", ""),
+                (self.btn_folder, "Папка результата", ""),
+                (self.btn_retry, "Обработать оставшиеся", "Продолжить"),
+            ):
+                button.setText(brief if compact else full)
+                button.setAccessibleName(full)
+            # При возобновлении очереди рядом с каждой парой сразу виден её итог.
+            header = self.table.horizontalHeader()
+            header.setStretchLastSection(False)
+            header.moveSection(header.visualIndex(C_STAT), 1 if compact else header.count() - 1)
+            widths = (32, 132, 132, 145, 180, 112, 137) if compact else (36, 150, 150, 170, 210, 115, 145)
+            for column, pixels in enumerate(widths):
+                self.table.setColumnWidth(column, pixels)
+            header.setStretchLastSection(not compact)
+        if short != self._short:
+            self._short = short
+            margins = (12, 8, 12, 8) if short else (24, 18, 24, 16)
+            self.layout().setContentsMargins(*margins)
+            self.layout().setSpacing(6 if short else 12)
+            self.header.sub.setVisible(not short)
+            self.header.steps.setVisible(not short)
+            self.dz.s.setVisible(not short)
+            self.dz.layout().setContentsMargins(14, 3 if short else 10, 14, 3 if short else 10)
 
     # ---------- шаги, подсказка, перетаскивание ----------
     def step_index(self) -> int:
@@ -423,21 +513,21 @@ class BatchTab(QWidget, UndoMixin):
         return not self._queue_saved
 
     def get_state(self):
-        return copy.deepcopy(self.items)
+        return {"items": copy.deepcopy(self.items), "results": copy.deepcopy(self.last_results)}
 
     def set_state(self, st):
-        # У уже готовых неизменённых пар сохраняем результат при отмене правки соседней строки.
-        old_items, old_results, old_status = self.items, self.last_results, self.status
-        self.items = copy.deepcopy(st or [])
-        self.last_results = []
+        # Задание могло завершиться после создания снимка соседней строки.
+        old_items, old_results = self.items, self.last_results
+        self.items = copy.deepcopy(st["items"])
+        restored = {r["pair"]: r for r in st["results"]}
         self._review_item = None
-        self.status = [""] * len(self.items)
         for res in old_results:
-            old_row = res["pair"]
-            if old_items[old_row] in self.items:
-                row = self.items.index(old_items[old_row])
-                self.last_results.append(dict(res, pair=row))
-                self.status[row] = old_status[old_row]
+            old = old_items[res["pair"]]
+            if old in self.items:
+                row = self.items.index(old)
+                restored[row] = dict(res, pair=row)
+        records = batch_queue.pack_items(self.items)
+        self._set_results(batch_queue.refresh_result(records[row], res) for row, res in restored.items())
         self.fill()
         self._save_queue()
 
@@ -473,17 +563,19 @@ class BatchTab(QWidget, UndoMixin):
             out.setToolTip(it.out_path or "Двойной щелчок — выбрать имя результата")
             self.table.setItem(r, C_OUT, out)
             self.table.setItem(r, C_MAP, self._ro("по порядку" if it.mapping is None else "проверено ✓"))
-            st = self.status[r] if r < len(self.status) else ""
-            si = self._ro(st or "В очереди")
-            if st.startswith("готово") and "без переноса" not in st:
-                si.setBackground(style.mark("#c8e6c9"))
-            elif st:
-                warn = st.startswith("готово") or st.startswith("проверьте")
-                si.setBackground(style.mark("#ffe082") if warn else style.mark("#ffcdd2"))
-                si.setToolTip(st)
-            self.table.setItem(r, C_STAT, si)
+            self._show_status(r)
         self._filling = False
         self.sync_actions()
+
+    def _show_status(self, row):
+        st = self.status[row]
+        cell = self._ro(st or "В очереди")
+        if st.startswith("готово") and "без переноса" not in st:
+            cell.setBackground(style.mark("#c8e6c9"))
+        elif st:
+            warn = st.startswith("готово") or st.startswith("проверьте")
+            cell.setBackground(style.mark("#ffe082") if warn else style.mark("#ffcdd2"))
+        self.table.setItem(row, C_STAT, cell)
 
     def refresh_templates(self):
         self.fill()
@@ -516,7 +608,7 @@ class BatchTab(QWidget, UndoMixin):
 
     def append_pair(self, acts, receipts, template=None, out=""):
         out = out or self._unique_out(safe_output_path(receipts, "с_переносом"))
-        self.items.append(batch.BatchItem(acts, receipts, out, template=template))
+        self.items.append(batch.BatchItem(opened_from(acts), opened_from(receipts), out, template=template))
         self.status.append("")
 
     def remove_pair(self):
@@ -554,7 +646,10 @@ class BatchTab(QWidget, UndoMixin):
     def item_edited(self, item):
         if self._filling or self.running or item.column() != C_OUT:
             return
-        self.items[item.row()].out_path = item.text().strip()
+        path = item.text().strip()
+        if self.items[item.row()].out_path == path:
+            return
+        self.items[item.row()].out_path = path
         self.invalidate_result(item.row())
         self.fill()
         self.commit("имя результата")
@@ -565,12 +660,18 @@ class BatchTab(QWidget, UndoMixin):
         if not (0 <= r < len(self.items)) or self.sign is None:
             return error(self, "Выберите пару в таблице.")
         it = self.items[r]
-        if not self.sign.load_pair(it.acts_path, it.receipts_path, it.template, it.mapping,
-                                   it.src_overrides, it.dst_overrides, it.reviewed_settings):
+        inputs = batch.review_inputs(it)
+        outdated = batch.review_outdated(it)
+        if not self.sign.load_pair(it.acts_path, it.receipts_path, it.template,
+                                   None if outdated else it.mapping, None if outdated else it.src_overrides,
+                                   None if outdated else it.dst_overrides, None if outdated else it.reviewed_settings):
             return   # причина уже показана уведомлением
         self._review_item = it
+        self._review_inputs = inputs
         self.sync_actions()
         self.show_sign()
+        if outdated:
+            info(self.sign, "Файлы пары изменились. Проверьте сопоставление и рамки на новых страницах.")
 
     def take_mapping(self, row: int | None = None):
         if self._busy():
@@ -585,10 +686,14 @@ class BatchTab(QWidget, UndoMixin):
                 or batch.path_key(opened_from(st["receipts"])) != batch.path_key(opened_from(it.receipts_path))):
             return error(self, "На экране «Перенос областей» открыта другая пара файлов. "
                                "Нажмите «Проверить пару» для этой пары.")
-        it.mapping = st["mapping"]
-        it.src_overrides, it.dst_overrides = st["src_overrides"], st["dst_overrides"]
-        it.reviewed_settings = st["reviewed_settings"]
-        it.template = st["template"]
+        if self._review_inputs != batch.review_inputs(it):
+            return error(self, "Файлы изменились во время проверки. Нажмите «Проверить пару» и откройте их заново.")
+        reviewed = replace(it, mapping=st["mapping"], src_overrides=st["src_overrides"],
+                           dst_overrides=st["dst_overrides"], reviewed_settings=st["reviewed_settings"],
+                           template=st["template"], checked_inputs=self._review_inputs)
+        if it == reviewed:
+            return
+        self.items[r] = self._review_item = reviewed
         self.invalidate_result(r)
         self.fill()
         self.commit("сопоставление из вкладки")
@@ -598,7 +703,11 @@ class BatchTab(QWidget, UndoMixin):
         self.run_rows(list(range(len(self.items))))
 
     def run_remaining(self):
-        self.run_rows(self.remaining_rows())
+        self._refresh_files()
+        rows = self.remaining_rows()
+        if self.items and not rows:
+            return info(self, "Все пары уже обработаны.")
+        self.run_rows(rows)
 
     def run_rows(self, rows):
         if self.running:
@@ -606,7 +715,7 @@ class BatchTab(QWidget, UndoMixin):
         if not rows:
             return error(self, "Нет пар для обработки.")
         # Проверяем конфликты путей со всей очередью, включая уже завершённые пары.
-        errs = batch.check_items(self.items, check_files=False)
+        errs = batch.check_items(self.items, rows=rows, check_files=False)
         if errs:
             return error(self, "Нельзя начать:\n" + "\n".join(errs))
         existing = [self.items[row].out_path for row in rows if os.path.isfile(self.items[row].out_path)]
@@ -620,41 +729,44 @@ class BatchTab(QWidget, UndoMixin):
             box.setDefaultButton(QMessageBox.Cancel)
             if box.exec() != QMessageBox.Yes:
                 return
-        items = copy.deepcopy([self.items[row] for row in rows])
+        items = copy.deepcopy(self.items)
         temps = tp.load_all()
+        records = batch_queue.pack_items(self.items)
+        selected = set(rows)
+        retained = {r["pair"]: r for r in self.last_results if r["pair"] not in selected}
+        self._set_results(retained.values())
         self._set_running(True)
         self.bar.setValue(0)
-
-        records = batch_queue.pack_items(self.items)
-        retained = {r["pair"]: r for r in self.last_results if r["pair"] not in rows}
+        self.fill()
+        self._save_queue()
 
         def checkpoint(result):
             # Вызывается рабочим потоком после записи PDF, даже при закрытии окна.
+            row = result["pair"]
             if result["status"] == "ok":
-                result["output_stamp"] = batch_queue.file_stamp(result["out"])
-            row = rows[result["pair"]]
-            retained[row] = dict(result, pair=row)
-            batch_queue.store(records, list(retained.values()))
+                result.update(batch_queue.completed_stamps(records[row], result["input_stamps"]))
+                result = batch_queue.refresh_result(records[row], result)
+            retained[row] = result
+            if result["status"] != "skipped":   # пропущенные уже записаны как ожидающие
+                saved = batch_queue.store(records, list(retained.values()))
+                self._pairFinished.emit(result, saved)
 
-        def done(results):
+        def finish(message=""):
             self.task = None
-            previous = [res for res in self.last_results if res["pair"] not in rows]
-            for res in results:
-                res["pair"] = rows[res["pair"]]
-                self.status[res["pair"]] = self.describe(res)
-            self.last_results = sorted(previous + results, key=lambda r: r["pair"])
+            self._set_results(retained.values())
             self._set_running(False)
             self.fill()
             self._save_queue()
-            self.show_summary(self.last_results)
+            self._last_state = self.get_state()
+            if not self.closing_after_batch:
+                if message:
+                    error(self, "Пакет остановлен: " + message)
+                else:
+                    self.show_summary(self.last_results)
+            self.processingFinished.emit()
 
-        def fail(msg):
-            self.task = None
-            self._set_running(False)
-            error(self, "Нельзя начать обработку: " + msg)
-
-        self.task = run_task(lambda prog: batch.run_batch(items, temps, prog, pair_numbers=[row + 1 for row in rows],
-                                                          on_result=checkpoint), done, fail,
+        self.task = run_task(lambda prog: batch.run_batch(items, temps, prog, rows=rows, on_result=checkpoint),
+                             lambda _: finish(), finish,
                              lambda i, n: self.bar.setValue(int(100 * i / max(n, 1))))
 
     def cancel(self):
@@ -729,6 +841,7 @@ class BatchTab(QWidget, UndoMixin):
         dlg.open()
 
     def open_folder(self):
+        self._refresh_files()
         completed = {r["pair"]: r["out"] for r in self.last_results if r["status"] == "ok"}
         if not completed:
             return

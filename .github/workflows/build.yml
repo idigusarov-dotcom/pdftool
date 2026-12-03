@@ -42,7 +42,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt -c constraints.txt
-      - name: Перенос и правка текста при масштабе Windows 125% и 150%
+      - name: Проверка интерфейса при масштабе Windows 125% и 150%
         id: windows_dpi
         shell: pwsh
         env:
@@ -59,6 +59,8 @@ jobs:
               "tests/test_text_replacement_dialog.py::test_enter_validates_latest_input_before_applying"
               "tests/test_text_dialog_layout.py::test_large_edge_edit_is_visible_and_field_does_not_cover_it[90]"
               "tests/test_textedit.py::test_rotating_after_typing_keeps_accepted_layout_and_pixels"
+              "tests/test_batch_compact_layout.py::test_restored_queue_actions_fit_and_process_only_remaining"
+              "tests/test_sort_compact_layout.py::test_sort_compact_keeps_export_and_editable_column_visible"
             )
             $trace = & python -m pytest -q --tb=short --junitxml=windows-dpi.xml @tests 2>&1
             $code = $LASTEXITCODE
@@ -183,6 +185,8 @@ jobs:
             tests/test_text_replacement_dialog.py::test_enter_validates_latest_input_before_applying \
             'tests/test_text_dialog_layout.py::test_large_edge_edit_is_visible_and_field_does_not_cover_it[90]' \
             tests/test_textedit.py::test_rotating_after_typing_keeps_accepted_layout_and_pixels \
+            tests/test_batch_compact_layout.py::test_restored_queue_actions_fit_and_process_only_remaining \
+            tests/test_sort_compact_layout.py::test_sort_compact_keeps_export_and_editable_column_visible \
             tests/test_e2e_sign.py::test_preview_renders_requested_receipt > "$RUNNER_TEMP/pytest-mac.log" 2>&1
           tail -20 "$RUNNER_TEMP/pytest-mac.log"
       - name: Build PdfTool.app

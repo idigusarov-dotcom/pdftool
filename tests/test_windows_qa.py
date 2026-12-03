@@ -82,13 +82,14 @@ def test_batch_locked_while_running(win, tmp_path):
         while time.monotonic() < end:
             app.processEvents()
             QThreadPool.globalInstance().waitForDone(50)
-            if b.last_results:
+            if not b.running:
                 break
         app.processEvents()
     finally:
         sys.excepthook = old
     assert not errors
     assert not b.running and b.btn_run.isEnabled()
+    assert len(b.last_results) == len(b.items) == 6
     assert all(s.startswith("готово") for s in b.status)
     b._summary.close()
 
