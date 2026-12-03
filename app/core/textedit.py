@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import re
 import zlib
 from dataclasses import dataclass, replace
@@ -10,7 +9,7 @@ from functools import lru_cache
 
 import pymupdf as pdf
 
-from .pdfutil import Cancelled, PdfError, check_output_path, open_pdf, save_doc, uncover
+from .pdfutil import Cancelled, PdfError, check_output_path, file_stamp, open_pdf, save_doc, uncover
 from .resources import resource
 
 
@@ -618,11 +617,6 @@ def ink_color(page, point, radius=8):
     if len(core) == 0:
         return None
     return tuple(float(v) / 255 for v in np.median(core, axis=0))
-
-
-def file_stamp(path):
-    st = os.stat(path)
-    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
 
 
 def arrange(doc, layout):

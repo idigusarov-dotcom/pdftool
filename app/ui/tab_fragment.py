@@ -16,7 +16,7 @@ from ..core.logsetup import log
 from ..core.intake import file_label
 from ..core.pdfutil import NRect, safe_output_path
 from .chrome import DropZone, ScreenHeader
-from .fragment_review import fragment_page_pixmap, open_fragment_review
+from .fragment_review import fragment_page_pixmap, open_fragment_review, review_stamp
 from .infra import UndoMixin, confirm_discard, settings
 from .widgets import PageView, ask_open_pdf, ask_save, big_button, card, error, info, np_to_pixmap, open_document, zoom_bar
 
@@ -572,6 +572,7 @@ class FragmentTab(QWidget, UndoMixin):
             return error(self, "В рамке ничего не найдено. Обведите фрагмент на странице «Откуда» "
                                "или выберите другой цвет в «Что вырезать».")
         try:
+            pl.check_on_page()
             copies = self._copies(pl)
         except ValueError as e:
             return error(self, str(e))
@@ -630,6 +631,7 @@ class FragmentTab(QWidget, UndoMixin):
         out = out or ask_save(self, safe_output_path(self.dst_path, "с_фрагментами"))
         if not out:
             return
+        original_stamp = review_stamp(self.dst_path)
         try:
             fr.apply(self.dst_path, pls, out).close()
         except Exception as e:  # noqa: BLE001
@@ -640,7 +642,7 @@ class FragmentTab(QWidget, UndoMixin):
         changes = {}
         for placement in pls:
             changes.setdefault(placement.dst_page, []).append(placement.dst_rect)
-        self._last_export = (out, self.dst_path, changes, self.sp_dst.value() - 1)
+        self._last_export = (out, self.dst_path, changes, min(changes), (review_stamp(out), original_stamp))
         self.btn_review.setEnabled(True)
         self.btn_review.setToolTip(f"Открыть сохранённый файл {os.path.basename(out)}")
         info(self, f"Сохранён {os.path.basename(out)}. Поставлено фрагментов: {len(pls)}, страниц с изменениями: {len(changes)}.",

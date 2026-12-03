@@ -25,15 +25,18 @@ class NRect:
         return NRect(min(self.x0, self.x1), min(self.y0, self.y1),
                      max(self.x0, self.x1), max(self.y0, self.y1))
 
+    def clipped(self) -> "NRect":
+        r = self.normalized()
+        return NRect(*(min(1.0, max(0.0, value)) for value in (r.x0, r.y0, r.x1, r.y1)))
+
     def to_points(self, page_rect: pymupdf.Rect) -> pymupdf.Rect:
         r = self.normalized()
         return pymupdf.Rect(page_rect.x0 + r.x0 * page_rect.width, page_rect.y0 + r.y0 * page_rect.height,
                             page_rect.x0 + r.x1 * page_rect.width, page_rect.y0 + r.y1 * page_rect.height)
 
     def to_pixels(self, w: int, h: int) -> tuple[int, int, int, int]:
-        r = self.normalized()
-        return (max(0, int(round(r.x0 * w))), max(0, int(round(r.y0 * h))),
-                min(w, int(round(r.x1 * w))), min(h, int(round(r.y1 * h))))
+        r = self.clipped()
+        return round(r.x0 * w), round(r.y0 * h), round(r.x1 * w), round(r.y1 * h)
 
     @staticmethod
     def from_points(rect: pymupdf.Rect, page_rect: pymupdf.Rect) -> "NRect":
@@ -85,6 +88,11 @@ def same_file(a: str, b: str) -> bool:
         return os.path.exists(a) and os.path.exists(b) and os.path.samefile(a, b)
     except OSError:
         return False
+
+
+def file_stamp(path: str) -> tuple[int, int, int, int]:
+    st = os.stat(path)
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
 
 
 def open_pdf(path: str) -> pymupdf.Document:
@@ -258,12 +266,18 @@ def insert_png(page: pymupdf.Page, display_rect: pymupdf.Rect, png: bytes, mask:
     """Вставляет картинку так, как её видно на экране, с учётом /Rotate страницы.
     display_rect — в координатах отображаемой (повёрнутой) страницы."""
     rot = page.rotation % 360
-    target = display_rect * page.derotation_matrix if rot else display_rect
-    uncover(page, target)
-    # В повёрнутой системе MuPDF игнорирует смещение CropBox при вставке изображения.
+    target = display_rect
     if rot:
+        # У page.derotation_matrix смещение в единицах CropBox без /UserUnit.
+        # Сдвиг обратного поворота берём из фактической видимой области в пунктах.
+        unrotate = pymupdf.Matrix(-rot)
+        turned = page.rect * unrotate
+        unrotate.e, unrotate.f = -turned.x0, -turned.y0
+        target = display_rect * unrotate
+        # MuPDF учитывает смещение CropBox при вставке на неповёрнутую страницу.
         page.set_rotation(0)
     try:
+        uncover(page, target)
         xref = page.insert_image(target, stream=png, mask=mask, keep_proportion=False, overlay=True, rotate=rot)
     finally:
         if rot:

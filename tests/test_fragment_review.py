@@ -8,11 +8,12 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 
 from app.core.pdfutil import NRect
-from app.ui.fragment_review import open_fragment_review
+from app.ui.fragment_review import open_fragment_review, review_stamp
+
+app = QApplication.instance() or QApplication([])
 
 
 def test_review_reads_export_preserves_zoom_and_releases_files(tmp_path):
-    app = QApplication.instance() or QApplication([])
     parent = QWidget()
     original, saved = (str(tmp_path / name) for name in ("до.pdf", "после.pdf"))
     with pymupdf.open() as doc:
@@ -52,7 +53,6 @@ def test_review_reads_export_preserves_zoom_and_releases_files(tmp_path):
 
 
 def test_missing_original_does_not_hide_saved_pdf(tmp_path):
-    app = QApplication.instance() or QApplication([])
     parent = QWidget()
     saved = str(tmp_path / "сохранённый.pdf")
     with pymupdf.open() as doc:
@@ -64,4 +64,80 @@ def test_missing_original_does_not_hide_saved_pdf(tmp_path):
     QTest.mouseClick(dlg.before, Qt.LeftButton)
     assert not dlg.before.isEnabled() and "недоступна" in dlg.status.text()
     assert dlg.view.page_item.isVisible()
+    dlg.reject()
+
+
+def _solid_pdf(path, color):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=200, height=150)
+        page.draw_rect(page.rect, color=None, fill=color)
+        doc.save(path)
+
+
+def test_result_replaced_after_export_has_no_stale_highlights(tmp_path, monkeypatch):
+    from app.ui import fragment_review
+
+    parent = QWidget()
+    original, saved, other = (str(tmp_path / name) for name in ("до.pdf", "после.pdf", "другой.pdf"))
+    _solid_pdf(original, (1, 1, 1))
+    _solid_pdf(saved, (1, 0, 0))
+    stamps = review_stamp(saved), review_stamp(original)
+    _solid_pdf(other, (0, 0, 1))
+    os.replace(other, saved)
+    messages = []
+    monkeypatch.setattr(fragment_review, "error", lambda _, text: messages.append(text))
+    assert open_fragment_review(parent, saved, original, {0: [NRect(.1, .1, .5, .5)]}, stamps=stamps) is None
+    assert "сохранённую версию" in messages[0]
+
+
+def test_source_changed_after_cached_comparison_and_result_changed_while_open(tmp_path):
+    parent = QWidget()
+    original, saved = (str(tmp_path / name) for name in ("до.pdf", "после.pdf"))
+    _solid_pdf(original, (1, 1, 1))
+    _solid_pdf(saved, (1, 0, 0))
+    stamps = review_stamp(saved), review_stamp(original)
+    dlg = open_fragment_review(parent, saved, original, {0: [NRect(.1, .1, .5, .5)]}, stamps=stamps)
+    app.processEvents()
+    QTest.mouseClick(dlg.before, Qt.LeftButton)
+    assert dlg._original_image is not None
+    # Меняем версию файла, пока документы всё ещё открыты. Так можно проверить
+    # и Windows, где читатель может заблокировать замену через os.replace.
+    for path in (original, saved):
+        os.utime(path, ns=(os.stat(path).st_atime_ns, os.stat(path).st_mtime_ns + 5_000_000_000))
+        if path == original:
+            QTest.mouseClick(dlg.before, Qt.LeftButton)
+            assert not dlg.before.isEnabled() and "недоступна" in dlg.status.text()
+            assert dlg.view.page_item.pixmap().toImage().pixelColor(100, 100).name() == "#ff0000"
+        else:
+            # QFileSystemWatcher уведомляет асинхронно.
+            for _ in range(100):
+                if dlg.view.page_item is None:
+                    break
+                QTest.qWait(20)
+            assert dlg.view.page_item is None and not dlg._outlines
+            assert not dlg.highlight.isEnabled() and not dlg.pages.isEnabled()
+    dlg.reject()
+
+
+def test_export_opens_first_changed_page_even_when_editing_last(tmp_path, win):
+    original, source, saved = (str(tmp_path / name) for name in ("до.pdf", "рисунок.pdf", "после.pdf"))
+    _solid_pdf(source, (1, 0, 0))
+    with pymupdf.open() as doc:
+        for _ in range(3):
+            doc.new_page(width=200, height=150)
+        doc.save(original)
+    tab = win.fragment
+    win.show_screen(tab)
+    tab.open_src(source)
+    tab.open_dst(original)
+    tab.cb_mode.setCurrentIndex(tab.cb_mode.findData("none"))
+    tab.sp_dst.setValue(3)
+    tab.r_sel.setChecked(True)
+    tab.ed_pages.setText("1,3")
+    tab.view_src.set_nrect(NRect(.1, .1, .6, .6))
+    tab.save(saved)
+    tab.review_last_export()
+    from app.ui.fragment_review import _FragmentReview
+    dlg = tab.findChild(_FragmentReview)
+    assert dlg.pages.currentData() == 0 and dlg.pages.count() == 2
     dlg.reject()

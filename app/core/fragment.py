@@ -40,7 +40,7 @@ def cut(doc: pymupdf.Document, page: int, rect: NRect, mode: str = "blue", sensi
     """RGBA фрагмента. mode: blue/black/color/any — фон убирается; none — вырезается как есть (непрозрачно).
     retouch — ручные правки (мазки «Ластик» / «Вернуть чернила»), накладываются поверх автоматики."""
     auto, crop, box, page_px = cut_parts(doc, page, rect, mode, sensitivity, keep_colors, dpi)
-    if not retouch:
+    if not retouch or box[0] == box[2] or box[1] == box[3]:
         return auto
     return rt.apply(auto, crop, retouch, box, page_px, mode, keep_colors)
 
@@ -84,6 +84,16 @@ class Placement:
     retouch: tuple = ()                       # ручные правки (tuple[retouch.Stroke, ...])
     _png: Optional[bytes] = field(default=None, repr=False, compare=False)
 
+    def check_on_page(self):
+        area = self.dst_rect.clipped()
+        if area.x0 >= area.x1 or area.y0 >= area.y1:
+            raise PdfError(f"Фрагмент целиком вне страницы {self.dst_page + 1}. "
+                           "Переместите его внутрь страницы «Куда».")
+        source = self.src_rect.clipped()
+        if source.x0 >= source.x1 or source.y0 >= source.y1:
+            raise PdfError(f"Рамка целиком вне страницы {self.src_page + 1} исходного файла. "
+                           "Выделите участок на странице «Откуда».")
+
     def png(self) -> bytes:
         if self._png is None:
             with open_pdf(self.src_path) as d:
@@ -111,6 +121,7 @@ def natural_rect(src_doc: pymupdf.Document, src_page: int, src_rect: NRect, rgba
                  at: tuple[float, float] = (0.35, 0.4)) -> NRect:
     """Рамка на целевой странице в натуральную величину (как на исходной), левый верхний угол в at."""
     sp = src_doc[src_page].rect
+    src_rect = src_rect.clipped()
     fx0, fy0, fx1, fy1 = rgba_frac
     w_pt = (src_rect.x1 - src_rect.x0) * sp.width * (fx1 - fx0)
     h_pt = (src_rect.y1 - src_rect.y0) * sp.height * (fy1 - fy0)
@@ -121,6 +132,7 @@ def natural_rect(src_doc: pymupdf.Document, src_page: int, src_rect: NRect, rgba
 
 def ink_rect(src_rect: NRect, rgba_frac) -> NRect:
     """Где на исходной странице (в долях) лежат чернила обрезанного фрагмента."""
+    src_rect = src_rect.clipped()
     fx0, fy0, fx1, fy1 = rgba_frac
     w, h = src_rect.x1 - src_rect.x0, src_rect.y1 - src_rect.y0
     return NRect(src_rect.x0 + fx0 * w, src_rect.y0 + fy0 * h, src_rect.x0 + fx1 * w, src_rect.y0 + fy1 * h)
@@ -163,12 +175,14 @@ def apply(target_path: str, placements: list[Placement], out_path: Optional[str]
     try:
         for pl in placements:
             check_page(doc, pl.dst_page, target_path)
-    except PdfError:
+            if out_path:
+                pl.check_on_page()
+        for pl in placements:
+            page = doc[pl.dst_page]
+            insert_png(page, pl.dst_rect.to_points(page.rect), *pl.pdf_image)
+        if out_path:
+            save_doc(doc, out_path, inputs=tuple({target_path, *[p.src_path for p in placements]}))
+    except Exception:
         doc.close()
         raise
-    for pl in placements:
-        page = doc[pl.dst_page]
-        insert_png(page, pl.dst_rect.to_points(page.rect), *pl.pdf_image)
-    if out_path:
-        save_doc(doc, out_path, inputs=tuple({target_path, *[p.src_path for p in placements]}))
     return doc
