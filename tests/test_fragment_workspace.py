@@ -16,6 +16,16 @@ from app.ui.infra import settings
 from app.ui.tab_fragment import SIDE_BY_SIDE_WIDTH
 
 
+def _wait_for_layout(editor, viewport):
+    # QScrollArea пересчитывает минимум после смены вкладки отложенным LayoutRequest.
+    # У нативного окна Windows resize и пересчёт полосы прокрутки — разные события.
+    for _ in range(100):
+        QTest.qWait(20)
+        if editor.size() == viewport.size():
+            return
+    pytest.fail(f"Редактор {editor.size().toTuple()} не поместился в область {viewport.size().toTuple()}")
+
+
 def test_compact_transfer_keeps_placement_and_opens_written_file(tmp_path, monkeypatch):
     app = QApplication.instance() or QApplication([])
     monkeypatch.setenv("PDFTOOL_SETTINGS", "PdfToolTestFragmentWorkspace")
@@ -51,8 +61,7 @@ def test_compact_transfer_keeps_placement_and_opens_written_file(tmp_path, monke
     modes = set()
     for width, height in ((1440, 900), (1024, 720), (800, 600), (685, 499), (1440, 900)):
         window.resize(width, height)
-        for _ in range(3):
-            app.processEvents()
+        _wait_for_layout(f, viewport)
         screen = window.screen()
         screen_info = (f"request={width}x{height}, window={window.size().toTuple()}, "
                        f"viewport={viewport.size().toTuple()}, editor={f.size().toTuple()}, "
@@ -69,6 +78,7 @@ def test_compact_transfer_keeps_placement_and_opens_written_file(tmp_path, monke
             f.page_tabs.setCurrentIndex(0)
             assert f.card_src.isVisible() and not f.card_dst.isVisible(), screen_info
             f.page_tabs.setCurrentIndex(1)
+            _wait_for_layout(f, viewport)
         assert f.card_dst.isVisible(), screen_info
         assert f.current_placement() == placement
         for button in (f.btn_review, f.btn_save, f.btn_undo):
