@@ -194,6 +194,11 @@ jobs:
           python -m pip install 'pytest-timeout==2.4.0'
           python -m pytest -v -rs --timeout=240 --timeout-method=thread tests > "$RUNNER_TEMP/pytest-mac.log" 2>&1 || {
             tail -100 "$RUNNER_TEMP/pytest-mac.log"
+            detail=$(tail -100 "$RUNNER_TEMP/pytest-mac.log")
+            detail="${detail//'%'/'%25'}"
+            detail="${detail//$'\r'/'%0D'}"
+            detail="${detail//$'\n'/'%0A'}"
+            printf '::error title=pytest macOS %s::%s\n' "${{ matrix.arch }}" "$detail"
             {
               echo '```text'
               tail -100 "$RUNNER_TEMP/pytest-mac.log"
