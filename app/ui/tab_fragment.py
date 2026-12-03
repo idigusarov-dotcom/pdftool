@@ -23,6 +23,7 @@ from .widgets import PageView, ask_open_pdf, ask_save, big_button, card, error, 
 PREVIEW_DPI = 150
 VIEW_DPI = 90
 SIDE_BY_SIDE_WIDTH = 1080   # доступная ширина самого экрана в логических пикселях
+TOOLS_TAB_WIDTH = 730
 
 
 class _PreviewLabel(QLabel):
@@ -58,6 +59,7 @@ class FragmentTab(QWidget, UndoMixin):
         self._last_export = None
         self._before_overlay = None
         self._compact = None
+        self._tools_tab = None
         self._short = None
         s = settings()
         lay = QVBoxLayout(self)
@@ -86,6 +88,7 @@ class FragmentTab(QWidget, UndoMixin):
         self.page_tabs = QTabBar()
         self.page_tabs.addTab("Источник")
         self.page_tabs.addTab("Результат")
+        self.page_tabs.addTab("Настройки")
         self.page_tabs.setAccessibleName("Просмотр страниц переноса")
         work_layout.addWidget(self.page_tabs)
         split = self.split = _PageSplitter(Qt.Horizontal)
@@ -170,7 +173,7 @@ class FragmentTab(QWidget, UndoMixin):
                                      tip="Убрать выделенный фрагмент из списка")
         rowl.addWidget(self.btn_remove)
         self.card_mid = mid
-        tools_scroll = QScrollArea()
+        tools_scroll = self.tools_scroll = QScrollArea()
         tools_scroll.setFrameShape(QFrame.NoFrame)
         tools_scroll.setWidgetResizable(True)
         tools_scroll.setWidget(mid)
@@ -248,7 +251,8 @@ class FragmentTab(QWidget, UndoMixin):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self._compact != (event.size().width() < SIDE_BY_SIDE_WIDTH):
+        width = event.size().width()
+        if self._compact != (width < SIDE_BY_SIDE_WIDTH) or self._tools_tab != (width < TOOLS_TAB_WIDTH):
             self._layout_pages()
 
     def showEvent(self, event):
@@ -271,15 +275,26 @@ class FragmentTab(QWidget, UndoMixin):
         self.layout().setSpacing(6 if short else 12)
         self.header.sub.setVisible(not short)
         self.header.steps.setVisible(not short)
+        for zone in (self.dz_src, self.dz_dst):
+            zone.s.setVisible(not short)
+            zone.layout().setContentsMargins(14, 3 if short else 10, 14, 3 if short else 10)
+        for view in (self.view_src, self.view_dst):
+            view.setMinimumHeight(112 if short else 140)
         for card in (self.card_src, self.card_dst):
             card.findChild(QLabel, "Hint").setVisible(not short)
 
     def _layout_pages(self, *_):
         self._compact = self.width() < SIDE_BY_SIDE_WIDTH
+        self._tools_tab = self.width() < TOOLS_TAB_WIDTH
+        if not self._tools_tab and self.page_tabs.currentIndex() == 2:
+            self.page_tabs.setCurrentIndex(1)
+        self.page_tabs.setTabVisible(2, self._tools_tab)
         self.page_tabs.setVisible(self._compact)
-        show_result = self.page_tabs.currentIndex() == 1
-        self.card_src.setVisible(not self._compact or not show_result)
-        self.card_dst.setVisible(not self._compact or show_result)
+        tab = self.page_tabs.currentIndex()
+        self.card_src.setVisible(not self._compact or tab == 0)
+        self.card_dst.setVisible(not self._compact or tab == 1)
+        self.tools_scroll.setVisible(not self._tools_tab or tab == 2)
+        self.tools_scroll.setMaximumWidth(16777215 if self._tools_tab else 300)
         self.split.setSizes([420, 255, 420])
 
     def _show_before(self):

@@ -13,6 +13,7 @@ from app.core.pdfutil import NRect
 from app.main import MainWindow, setup_app
 from app.ui.fragment_review import _FragmentReview
 from app.ui.infra import settings
+from app.ui.tab_fragment import SIDE_BY_SIDE_WIDTH
 
 
 def test_compact_transfer_keeps_placement_and_opens_written_file(tmp_path, monkeypatch):
@@ -47,8 +48,8 @@ def test_compact_transfer_keeps_placement_and_opens_written_file(tmp_path, monke
     assert f.btn_review.isEnabled() and f.btn_undo.isEnabled()
 
     viewport = window.tabs.widget(window.tabs.currentIndex()).viewport()
-    for width, height, compact in ((1440, 900, False), (1024, 720, True), (800, 600, True),
-                                   (1440, 900, False)):
+    modes = set()
+    for width, height in ((1440, 900), (1024, 720), (800, 600), (685, 499), (1440, 900)):
         window.resize(width, height)
         for _ in range(3):
             app.processEvents()
@@ -57,8 +58,14 @@ def test_compact_transfer_keeps_placement_and_opens_written_file(tmp_path, monke
                        f"viewport={viewport.size().toTuple()}, editor={f.size().toTuple()}, "
                        f"screen={screen.availableGeometry().getRect()}, dpr={window.devicePixelRatioF()}, "
                        f"maximized={window.isMaximized()}, minimized={window.isMinimized()}")
+        # Windows ограничивает окно площадью рабочего стола с учётом DPI.
+        compact = viewport.width() < SIDE_BY_SIDE_WIDTH
         assert f.page_tabs.isVisible() == compact, screen_info
+        modes.add(compact)
         if compact:
+            if f.page_tabs.isTabVisible(2):
+                f.page_tabs.setCurrentIndex(2)
+                assert f.tools_scroll.isVisible() and f.btn_retouch.isVisible(), screen_info
             f.page_tabs.setCurrentIndex(0)
             assert f.card_src.isVisible() and not f.card_dst.isVisible(), screen_info
             f.page_tabs.setCurrentIndex(1)
@@ -68,6 +75,8 @@ def test_compact_transfer_keeps_placement_and_opens_written_file(tmp_path, monke
             corner = button.mapTo(viewport, button.rect().bottomRight())
             assert button.isVisible() and viewport.rect().contains(corner), (
                 f"{button.text() or button.toolTip()}: corner={corner.toTuple()}, {screen_info}")
+    if app.platformName() == "offscreen":
+        assert modes == {False, True}
 
     f.view_dst.zoom(1.3)
     scale = f.view_dst.transform()
