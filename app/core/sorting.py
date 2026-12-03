@@ -6,13 +6,13 @@ import os
 import re
 import tempfile
 import unicodedata
-from bisect import bisect_right
 from collections import Counter
 from typing import Optional
 
 import pymupdf
 
 from .intake import opened_from
+from .pages import reorder_pages
 from .pdfutil import PdfError, check_output_path, file_stamp, open_pdf, staged_pdf
 
 _NUM = r"(\d+(?:[-/]\d+)*(?:-?[а-яёa-z])?)(?!\w)"
@@ -78,36 +78,6 @@ def check_source(path, expected_stamp):
     raise PdfError("Исходный файл изменился или был перемещён. Откройте его заново и проверьте порядок страниц.")
 
 
-def _reorder_pages(doc, order):
-    if order == list(range(len(doc))):
-        return
-    # select строит поддокумент, очищая каталог от AcroForm, вложений, слоёв и XMP.
-    # Здесь остаются ВСЕ страницы с прежними ссылками на объекты, меняется только дерево страниц.
-    catalog = doc.pdf_catalog()
-    original = doc.xref_object(catalog)
-    rules = sorted(doc.get_page_labels(), key=lambda rule: rule["startpage"])
-    doc.select(order)
-    pages_ref = doc.xref_get_key(doc.pdf_catalog(), "Pages")[1]
-    doc.update_object(doc.pdf_catalog(), original)
-    doc.xref_set_key(doc.pdf_catalog(), "Pages", pages_ref)
-
-    if rules:
-        starts = [rule["startpage"] for rule in rules]
-        reordered = []
-        for new, old in enumerate(order):
-            index = bisect_right(starts, old) - 1
-            rule = rules[index] if index >= 0 else {"startpage": 0, "style": "D"}
-            style, prefix = rule.get("style", ""), rule.get("prefix", "")
-            number = rule.get("firstpagenum", 1) + old - rule["startpage"]
-            if reordered:
-                prev = reordered[-1]
-                if (style == prev["style"] and prefix == prev["prefix"]
-                        and (not style or number == prev["firstpagenum"] + new - prev["startpage"])):
-                    continue
-            reordered.append(dict(startpage=new, style=style, prefix=prefix, firstpagenum=number))
-        doc.set_page_labels(reordered)
-
-
 def export_sorted(src_path: str, values: list[Optional[str]], out_path: str, descending=False,
                   rotations: dict | None = None, *, expected_stamp=None) -> list[int]:
     check_source(src_path, expected_stamp)
@@ -119,7 +89,7 @@ def export_sorted(src_path: str, values: list[Optional[str]], out_path: str, des
             if degrees % 360:
                 p = doc[page]
                 p.set_rotation((p.rotation + degrees) % 360)
-        _reorder_pages(doc, order)
+        reorder_pages(doc, order)
         with staged_pdf(doc, os.fspath(out_path), inputs=(src_path, opened_from(src_path))) as tmp:
             check_source(src_path, expected_stamp)
             os.replace(tmp, out_path)

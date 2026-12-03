@@ -22,8 +22,9 @@ from .widgets import open_document, open_folder, ask_open_pdf, ask_save, big_but
 class PagesTab(QWidget, UndoMixin):
     edit_text = Signal(str, int, object)
 
-    def __init__(self):
+    def __init__(self, *, fixed_document=False):
         super().__init__()
+        self.fixed_document = fixed_document
         self.init_undo()
         self.loader = None
         self._pix: dict[int, QPixmap] = {}
@@ -240,6 +241,8 @@ class PagesTab(QWidget, UndoMixin):
         return 3 if key in self._exported else 1
 
     def accept_files(self, paths: list[str]):
+        if self.fixed_document:
+            return
         if len(paths) > 1:
             self.add_files(paths)
         else:
@@ -270,6 +273,8 @@ class PagesTab(QWidget, UndoMixin):
 
     # --- объединение ---
     def add_files(self, paths=None):
+        if self.fixed_document:
+            return
         if not paths:
             paths, _ = QFileDialog.getOpenFileNames(self, "Файлы для объединения", last_dir(), OPEN_FILTER)
             if paths:
@@ -401,6 +406,8 @@ class PagesTab(QWidget, UndoMixin):
         return answer == QMessageBox.Discard
 
     def open(self, path: str = ""):
+        if self.fixed_document and self.doc is not None:
+            return
         path = path or ask_open_pdf(self)
         if not path:
             return

@@ -2,13 +2,14 @@
 
 Нужна для CI (проверить, что в exe попали шрифты, иконки, модель цифр, что работают PyMuPDF и Qt,
 пути с кириллицей и пробелами) и для поддержки: на любом ПК можно запустить и прислать selftest.json.
-Ничего не меняет в настройках пользователя: свои настройки и папка шаблонов внутри <папки>.
+Использует отдельные настройки, папку шаблонов и временную библиотеку штампов.
 """
 from __future__ import annotations
 
 import json
 import os
 import sys
+import tempfile
 import time
 import traceback
 
@@ -81,7 +82,7 @@ def run(out_dir: str) -> int:
         elif sys.platform.startswith("win"):
             assert fam.startswith("Segoe UI") or fam == "Inter", fam
         icons = [n for n in ("pen-tool", "eraser", "brush", "layers", "scissors", "image", "files", "save", "circle-help",
-                             "chevron-up", "chevron-down")
+                             "chevron-up", "chevron-down", "stamp")
                  if style.icon(n).isNull()]
         assert not icons, f"не загрузились иконки: {icons}"
         assert os.path.isfile(style.asset("icons", "app-logo.png")), "нет логотипа"
@@ -164,13 +165,50 @@ def run(out_dir: str) -> int:
             return converted.page_count
     check("импорт CSV отдельным процессом", import_csv)
 
+    def stamp_workflow(w):
+        import io
+
+        import pymupdf
+        from PIL import Image
+        from .core import stamps
+        from .core.pdfutil import NRect
+
+        ink = (197, 39, 73)
+        image = Image.new("RGBA", (32, 32))
+        image.paste(ink + (255,), (8, 8, 24, 24))
+        with io.BytesIO() as data:
+            image.save(data, "PNG")
+            template = stamps.save_stamp("Тестовый штамп", data.getvalue())
+        source = os.path.join(work, "Лист для штампа.pdf")
+        result = os.path.join(work, "Лист со штампом.pdf")
+        with pymupdf.open() as doc:
+            doc.new_page(width=200, height=200)
+            doc.save(source)
+        if not w.more_tools.isChecked():
+            w.more_tools.click()
+        w.nav["stamps"].click()
+        tab = w.stamps
+        assert w.current() is tab and tab.open(source), "не открылся экран штампов с PDF"
+        tab.btn_library.click()
+        assert tab.library.current_stamp().id == template.id, "шаблон не появился в библиотеке"
+        tab.choose_button.click()
+        tab.view.set_nrect(NRect(.25, .25, .75, .75), tab.view.box.pixmap)
+        tab.btn_place.click()
+        assert tab.save(result), "не удалось сохранить поставленный штамп"
+        with pymupdf.open(result) as doc:
+            pix = doc[0].get_pixmap()
+            assert pix.pixel(100, 100) == ink and pix.pixel(57, 57) == (255, 255, 255)
+        tab.close_document()
+        return os.path.basename(result)
+
     def window():
         from .ui.infra import settings
-        for k in ("sign", "batch", "fragment", "sort", "image", "pages", "text", "compress"):   # без приглашений к подсказкам
+        for k in ("sign", "batch", "fragment", "sort", "image", "pages", "text", "compress", "stamps"):
             settings().setValue(f"tour/{k}", True)
         w = MainWindow()
         w.show()
         app.processEvents()
+        check("библиотека штампов и экспорт PDF", lambda: stamp_workflow(w))
         w.about()
         about = w._about_dialog
         assert about.isVisible() and about.network is None, "не удалось открыть сведения о программе без запроса в сеть"
@@ -223,7 +261,16 @@ def run(out_dir: str) -> int:
             t.undo_stack.setClean()
         w.close()
         return {"shots": shots, "compact_at_1024": bool(w._compact)}
-    check("окно программы", window)
+    previous_stamps = os.environ.get("PDFTOOL_STAMPS")
+    with tempfile.TemporaryDirectory(prefix="штампы-", dir=work) as folder:
+        os.environ["PDFTOOL_STAMPS"] = folder
+        try:
+            check("окно программы", window)
+        finally:
+            if previous_stamps is None:
+                del os.environ["PDFTOOL_STAMPS"]
+            else:
+                os.environ["PDFTOOL_STAMPS"] = previous_stamps
 
     report["ok"] = all(c["ok"] for c in report["checks"].values())
     with open(os.path.join(out_dir, "selftest.json"), "w", encoding="utf-8") as f:

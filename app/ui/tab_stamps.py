@@ -1,0 +1,518 @@
+"""Размещение штампов из локальной библиотеки на страницах PDF."""
+from __future__ import annotations
+
+import os
+from dataclasses import replace
+
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
+from PySide6.QtGui import QPixmap, QTransform
+from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QGraphicsPixmapItem, QHBoxLayout,
+                               QLabel, QLineEdit, QSizePolicy, QSpinBox, QVBoxLayout, QWidget)
+
+from ..core import pages, stamps
+from ..core.intake import file_label, is_image
+from ..core.pdfutil import Cancelled, NRect, PdfError, file_stamp, safe_output_path
+from .chrome import DropZone, ScreenHeader
+from .infra import UndoMixin, confirm_discard
+from .stamp_library import StampLibrary
+from .thumbs import page_pixmap
+from .tour import Step
+from .widgets import PageView, ask_open_pdf, ask_save, big_button, error, info, open_document, open_folder, progress_window, zoom_bar
+
+
+def _bounded(rect):
+    """Сохраняет пропорции и сдвигает рамку внутрь видимой страницы."""
+    r = rect.normalized()
+    w, h = r.x1 - r.x0, r.y1 - r.y0
+    scale = max(1., w, h)
+    w, h = w / scale, h / scale
+    x, y = max(0., min(r.x0, 1. - w)), max(0., min(r.y0, 1. - h))
+    return NRect(x, y, x + w, y + h)
+
+
+class StampPageView(PageView):
+    placedClicked = Signal(int)
+
+    def mousePressEvent(self, event):
+        pos = event.position().toPoint()
+        item = self.itemAt(pos)
+        if event.button() == Qt.LeftButton and item is not None and item.data(0) is not None:
+            self.placedClicked.emit(item.data(0))
+            # При размещении нового штампа щелчок по существующему задаёт
+            # положение картинки так же, как щелчок на пустой части листа.
+            if self.itemAt(pos) is item and self.box is not None:
+                center = self.mapToScene(pos)
+                self.box.setPos(center - self.box.rect().center())
+                self.rectChanged.emit(self.active)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event):
+        offsets = {Qt.Key_Left: (-1, 0), Qt.Key_Right: (1, 0), Qt.Key_Up: (0, -1), Qt.Key_Down: (0, 1)}
+        if self.box is not None and event.key() in offsets and not (event.modifiers() & ~Qt.ShiftModifier):
+            x, y = offsets[event.key()]
+            step = 10 if event.modifiers() & Qt.ShiftModifier else 1
+            self.box.moveBy(step * x, step * y)
+            self.rectChanged.emit(self.active)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
+class StampsTab(QWidget, UndoMixin):
+    def __init__(self, draft_mode=False):
+        super().__init__()
+        self.init_undo()
+        self.draft_mode = draft_mode
+        self.doc = None
+        self.path = ""
+        self.stamp = None
+        self.placements = []
+        self._names = []
+        self._pixmaps = {}
+        self._overlays = []
+        self._pending = None             # (имя, PNG) до явного нажатия «Поставить»
+        self._selected = -1
+        self._saved = False
+        self._short = None
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(6)
+        self.header = ScreenHeader("Штампы", "Выберите штамп из библиотеки и укажите, где его поставить.",
+                                   ["Откройте файл", "Поставьте штампы", "Сохраните PDF"])
+        layout.addWidget(self.header)
+        self.dz = DropZone("Открыть документ", "Нажмите или перетащите PDF")
+        self.dz.clicked.connect(lambda: self.open())
+        self.dz.files.connect(self.accept_files)
+        layout.addWidget(self.dz)
+
+        row = QHBoxLayout()
+        self.btn_library = big_button("Выбрать штамп…", self.open_library, icon_name="stamp",
+                                      tip="Открыть библиотеку штампов и создать новый")
+        row.addWidget(self.btn_library)
+        self.list = QComboBox()
+        self.list.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.list.setMinimumContentsLength(5)
+        self.list.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.list.setAccessibleName("Поставленные штампы")
+        self.list.setToolTip("Выберите поставленный штамп, чтобы передвинуть его или убрать")
+        self.list.activated.connect(self._select_placed)
+        row.addWidget(self.list, 1)
+        self.btn_remove = big_button("", self.remove_selected, icon_name="trash-2", tip="Убрать выбранный штамп")
+        row.addWidget(self.btn_remove)
+        layout.addLayout(row)
+        self.view = StampPageView(color="#176ec5")
+        self.view.draw_enabled = False
+        self.view.setResizeAnchor(PageView.ViewportAnchor.AnchorViewCenter)
+        self.view.setAccessibleName("Страница со штампами")
+        self.view.setToolTip("Перетащите штамп или передвиньте стрелками. Shift + стрелка — большой шаг. "
+                             "Потяните за угол, чтобы изменить размер.")
+        self.view.show_message("Откройте документ, чтобы разместить штамп")
+        self.view.rectChanged.connect(self._box_changed)
+        self.view.placedClicked.connect(self._click_placed)
+        layout.addWidget(self.view, 1)
+        nav = zoom_bar(self.view)
+        nav.addWidget(QLabel("Страница"))
+        self.spin = QSpinBox()
+        self.spin.setAccessibleName("Номер страницы со штампами")
+        self.spin.setRange(1, 1)
+        self.spin.setKeyboardTracking(False)
+        self.spin.valueChanged.connect(self._page_changed)
+        nav.addWidget(self.spin)
+        layout.addLayout(nav)
+        target = QHBoxLayout()
+        self.where = QComboBox()
+        self.where.setAccessibleName("Страницы для нового штампа")
+        for title, key in (("Эта страница", "current"), ("Все страницы", "all"), ("Диапазон", "range")):
+            self.where.addItem(title, key)
+        self.where.currentIndexChanged.connect(self._sync)
+        target.addWidget(self.where)
+        self.range = QLineEdit()
+        self.range.setAccessibleName("Диапазон страниц")
+        self.range.setPlaceholderText("1–3, 5")
+        self.range.setMinimumWidth(45)
+        self.range.setMaximumWidth(140)
+        target.addWidget(self.range)
+        target.addStretch(1)
+        self.btn_place = big_button("Поставить", self.place, icon_name="stamp")
+        target.addWidget(self.btn_place)
+        layout.addLayout(target)
+        footer = QHBoxLayout()
+        self.btn_undo = big_button("", self.undo_stack.undo, icon_name="undo-2", tip="Отменить правку штампов")
+        self.btn_redo = big_button("", self.undo_stack.redo, icon_name="redo-2", tip="Повторить правку штампов")
+        self.undo_stack.canUndoChanged.connect(self.btn_undo.setEnabled)
+        self.undo_stack.canRedoChanged.connect(self.btn_redo.setEnabled)
+        self.btn_undo.setEnabled(False)
+        self.btn_redo.setEnabled(False)
+        footer.addWidget(self.btn_undo)
+        footer.addWidget(self.btn_redo)
+        footer.addStretch(1)
+        self.btn_save = big_button("Сохранить PDF…", self.save, primary=True, icon_name="save")
+        footer.addWidget(self.btn_save)
+        layout.addLayout(footer)
+        if draft_mode:
+            self.header.hide()
+            self.dz.hide()
+            self.btn_save.hide()
+
+        self.library_dialog = QDialog(self)
+        self.library_dialog.setWindowTitle("Библиотека штампов")
+        lib_layout = QVBoxLayout(self.library_dialog)
+        self.library = StampLibrary()
+        lib_layout.addWidget(self.library, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.choose_button = buttons.button(QDialogButtonBox.Ok)
+        self.choose_button.setText("Выбрать штамп")
+        buttons.button(QDialogButtonBox.Cancel).setText("Отмена")
+        self.library.chosen.connect(lambda data, _: self.choose_button.setEnabled(bool(data)))
+        buttons.accepted.connect(self._choose_library_stamp)
+        buttons.rejected.connect(self.library_dialog.reject)
+        lib_layout.addWidget(buttons)
+        self._sync_list()
+        self.reset_undo()
+
+    @property
+    def number(self):
+        return self.spin.value() - 1
+
+    @property
+    def has_pending(self):
+        return self.doc is not None and self._pending is not None
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.library.refresh()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        short = self.window().height() < 660 or event.size().width() < 600
+        if short != self._short:
+            self._short = short
+            self.header.sub.setVisible(not short)
+            self.header.steps.setVisible(not short)
+            self.dz.s.setVisible(not short)
+            self.view.setMinimumHeight(106 if short else 140)
+
+    def open_library(self):
+        self.library.refresh()
+        self.choose_button.setEnabled(self.library.current_stamp() is not None)
+        self.library_dialog.resize(QSize(600, 500).boundedTo(self.screen().availableSize() - QSize(20, 60)))
+        self.library_dialog.open()
+
+    def _choose_library_stamp(self):
+        stamp = self.library.current_stamp()
+        if stamp:
+            try:
+                self.choose_stamp(stamp.path.read_bytes(), stamp.name)
+            except (OSError, PdfError) as exc:
+                error(self.library_dialog, str(exc))
+                return
+            self.library_dialog.accept()
+
+    def choose_stamp(self, png, name):
+        self._pixmap(png)
+        self._pending = (name, png)
+        self._selected = -1
+        self._sync_list()
+        self._paint_stamps()
+
+    def _pixmap(self, png):
+        if png not in self._pixmaps:
+            pix = QPixmap()
+            if not pix.loadFromData(png, "PNG"):
+                raise PdfError("Не удалось прочитать изображение штампа.")
+            if max(pix.width(), pix.height()) > 1400:
+                pix = pix.scaled(1400, 1400, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            self._pixmaps[png] = pix
+        return self._pixmaps[png]
+
+    def _sync(self, *_):
+        if not hasattr(self, "btn_place"):
+            return
+        active = self._selected >= 0
+        self.btn_place.setEnabled(self.doc is not None and (self._pending is not None or active))
+        self.btn_place.setText("Ещё копия" if active else "Поставить")
+        self.where.setEnabled(self.doc is not None and self._pending is not None)
+        self.range.setVisible(self.where.currentData() == "range")
+        self.range.setEnabled(self.where.isEnabled())
+        self.btn_save.setEnabled(bool(self.placements) and self._pending is None)
+        save_hint = ("Нажмите «Поставить» или снимите предпросмотр кнопкой с корзиной." if self._pending
+                     else "Сохранить документ со всеми поставленными штампами")
+        self.btn_save.setToolTip(save_hint)
+        self.btn_save.setAccessibleDescription(save_hint)
+        self.btn_remove.setEnabled(active or self._pending is not None)
+        remove_label = "Снять предпросмотр" if self._pending else "Убрать выбранный штамп"
+        self.btn_remove.setAccessibleName(remove_label)
+        self.btn_remove.setToolTip(remove_label)
+        self.spin.setEnabled(self.doc is not None)
+
+    def _sync_list(self, *, rebuild=True):
+        with QSignalBlocker(self.list):
+            if rebuild:
+                self.list.clear()
+                self.list.addItem("")
+                for name, placement in zip(self._names, self.placements):
+                    self.list.addItem(f"{name} · стр. {placement.page + 1}")
+            label = f"Предпросмотр: {self._pending[0]}" if self._pending else "Поставленные штампы"
+            self.list.setItemText(0, label)
+            self.list.setCurrentIndex(self._selected + 1)
+        self.list.setToolTip(self.list.currentText())
+        self._sync()
+
+    def _click_placed(self, index):
+        if self._pending is None:
+            self._select_placed(index + 1)
+
+    def _select_placed(self, index, *, rebuild=False):
+        self._pending = None
+        self._selected = index - 1
+        if self._selected >= 0 and self.placements[self._selected].page != self.number:
+            with QSignalBlocker(self.spin):
+                self.spin.setValue(self.placements[self._selected].page + 1)
+            self._page_changed(rebuild=rebuild)
+        else:
+            self._paint_stamps()
+            self._sync_list(rebuild=rebuild)
+
+    def _page_changed(self, *_, rebuild=False):
+        if self.doc is None:
+            return
+        if self._selected >= 0 and self.placements[self._selected].page != self.number:
+            self._selected = -1
+        self._overlays.clear()
+        self.view.clear_boxes()
+        self.view.set_page(page_pixmap(self.doc, self.number, 90))
+        self._paint_stamps()
+        self._sync_list(rebuild=rebuild)
+
+    def _paint_stamps(self, candidate=None):
+        if self.doc is None or self.view.page_item is None:
+            return
+        for item in self._overlays:
+            self.view.scene().removeItem(item)
+        self._overlays.clear()
+        self.view.clear_boxes()
+        width, height = self.view._size()
+        visible_pngs = {p.png for p in self.placements if p.page == self.number}
+        if self._pending is not None:
+            visible_pngs.add(self._pending[1])
+        self._pixmaps = {png: pix for png, pix in self._pixmaps.items() if png in visible_pngs}
+        for index, pl in enumerate(self.placements):
+            if pl.page != self.number:
+                continue
+            pix = self._pixmap(pl.png)
+            if index == self._selected:
+                self.view.set_nrect(pl.rect, pix, emit=False)
+                self.view.box.setZValue(index + 1)
+                continue
+            item = self.view.scene().addPixmap(pix)
+            item.setTransformationMode(Qt.SmoothTransformation)
+            item.setShapeMode(QGraphicsPixmapItem.BoundingRectShape)
+            item.setData(0, index)
+            item.setAcceptedMouseButtons(Qt.NoButton)
+            item.setPos(pl.rect.x0 * width, pl.rect.y0 * height)
+            item.setTransform(QTransform.fromScale((pl.rect.x1 - pl.rect.x0) * width / pix.width(),
+                                                    (pl.rect.y1 - pl.rect.y0) * height / pix.height()))
+            item.setZValue(index + 1)
+            self._overlays.append(item)
+        if self._pending is not None:
+            pix = self._pixmap(self._pending[1])
+            ratio = pix.height() * width / (pix.width() * height)
+            w = min(.26, .32 / ratio)
+            h = w * ratio
+            self.view.set_nrect(candidate or NRect(.5 - w / 2, .5 - h / 2, .5 + w / 2, .5 + h / 2), pix, emit=False)
+            self.view.box.setZValue(len(self.placements) + 1)
+
+    def _box_changed(self, *_):
+        rect = self.view.get_nrect()
+        if rect is None:
+            return
+        bounded = _bounded(rect)
+        if bounded != rect:
+            self.view.set_nrect(bounded, self.view.box.pixmap, emit=False)
+        if self._selected >= 0:
+            pl = self.placements[self._selected]
+            self.view.box.setZValue(self._selected + 1)
+            self.placements[self._selected] = replace(pl, rect=bounded)
+            self.commit("место штампа")
+
+    def place(self):
+        if self.doc is None:
+            return
+        if self._selected >= 0:
+            pl = self.placements[self._selected]
+            self.choose_stamp(pl.png, self._names[self._selected])
+            self._paint_stamps(_bounded(NRect(pl.rect.x0 + .025, pl.rect.y0 + .025, pl.rect.x1 + .025, pl.rect.y1 + .025)))
+            return
+        rect = self.view.get_nrect()
+        if self._pending is None or rect is None:
+            return
+        rect = _bounded(rect)
+        target = self.where.currentData()
+        dest = [self.number]
+        if target == "all":
+            dest = range(len(self.doc))
+        elif target == "range":
+            try:
+                dest = sorted({n for group in pages.parse_ranges(self.range.text(), len(self.doc)) for n in group})
+            except ValueError as exc:
+                error(self, str(exc))
+                return
+        name, png = self._pending
+        source_size = self.doc[self.number].rect
+        start = len(self.placements)
+        for page in dest:
+            box = self.doc[page].rect
+            w = (rect.x1 - rect.x0) * source_size.width / box.width
+            h = (rect.y1 - rect.y0) * source_size.height / box.height
+            r = rect if page == self.number else _bounded(NRect(rect.x0, rect.y0, rect.x0 + w, rect.y0 + h))
+            self.placements.append(stamps.StampPlacement(page, r, png))
+            self._names.append(name)
+        idx = dest.index(self.number) if self.number in dest else 0
+        self._selected = start + idx
+        self._pending = None
+        self._select_placed(self._selected + 1, rebuild=True)
+        self.commit("добавить штамп")
+
+    def remove_selected(self):
+        if self._pending is not None:
+            self._pending = None
+            self._sync_list()
+            self._paint_stamps()
+        elif self._selected >= 0:
+            self.placements.pop(self._selected)
+            self._names.pop(self._selected)
+            self._selected = -1
+            self._sync_list()
+            self._paint_stamps()
+            self.commit("убрать штамп")
+
+    def get_state(self):
+        return tuple(self.placements), tuple(self._names)
+
+    def set_state(self, state):
+        self.placements, self._names = map(list, state)
+        self._selected = -1
+        self._pending = None
+        self._sync_list()
+        self._paint_stamps()
+
+    def open(self, path="", page=0):
+        if self.draft_mode and self.doc is not None:
+            return False
+        path = path or ask_open_pdf(self, "Документ для штампов")
+        if not path:
+            return False
+        path, doc = open_document(self, path)
+        if doc is None:
+            return False
+        try:
+            stamp = file_stamp(path)
+        except OSError:
+            doc.close()
+            error(self, "Исходный PDF перемещён или недоступен. Выберите его заново.")
+            return False
+        if self.is_dirty() and not confirm_discard(self, "поставленные штампы"):
+            doc.close()
+            return False
+        pending = self._pending if self.doc is None else None
+        self.close_document()
+        self._pending = pending
+        self.doc, self.path, self.stamp = doc, path, stamp
+        with QSignalBlocker(self.spin):
+            self.spin.setRange(1, len(doc))
+            self.spin.setSuffix(f" из {len(doc)}")
+            self.spin.setValue(max(1, min(page + 1, len(doc))))
+        self.dz.set_loaded(file_label(path))
+        self._page_changed()
+        return True
+
+    def close_document(self):
+        if self.doc is not None:
+            self.doc.close()
+            self.doc = None
+        self.path = ""
+        self.stamp = None
+        self.placements.clear()
+        self._names.clear()
+        self._overlays.clear()
+        self._pixmaps.clear()
+        self._pending = None
+        self._selected = -1
+        self._saved = False
+        self.view.show_message("Откройте документ для штампов")
+        self.dz.set_loaded("")
+        with QSignalBlocker(self.spin):
+            self.spin.setRange(1, 1)
+            self.spin.setSuffix("")
+        self._sync_list()
+        self.reset_undo()
+
+    def save(self, out=""):
+        if self.draft_mode or not self.placements or self._pending is not None:
+            return False
+        out = out or ask_save(self, safe_output_path(self.path, "со_штампами"))
+        if not out:
+            return False
+        try:
+            with progress_window(self, "Ставим штампы…") as job:
+                job.run(stamps.apply_stamps, self.path, out, tuple(self.placements), expected_stamp=self.stamp)
+        except Cancelled:
+            return False
+        except Exception as exc:
+            error(self, str(exc))
+            return False
+        self.mark_saved()
+        self._saved = True
+        info(self, f"Сохранён {os.path.basename(out)}. Штампов: {len(self.placements)}.",
+             action=("Открыть папку", lambda: open_folder(out)))
+        return True
+
+    def accept_files(self, paths):
+        # При совместном перетаскивании сначала открываем назначение, затем
+        # предлагаем размещение импортированной картинки независимо от порядка.
+        for path in sorted(paths, key=is_image):
+            if is_image(path):
+                stamp = self.library.import_image(path)
+                if stamp is not None:
+                    try:
+                        self.choose_stamp(stamp.path.read_bytes(), stamp.name)
+                    except (OSError, PdfError) as exc:
+                        error(self, str(exc))
+            elif not self.draft_mode and not self.open(path):
+                return
+
+    def step_index(self):
+        if self.doc is None:
+            return 0
+        if self._saved and not self.is_dirty():
+            return 3
+        return 2 if self.placements else 1
+
+    def tour_steps(self):
+        steps = []
+        for step in self.help_steps():
+            if step.target is self.view and self.view.box is None:
+                continue
+            if step.target is not None and not step.target.isEnabled():
+                continue
+            if step.target is self.btn_place and self._selected >= 0:
+                step = Step(self.btn_place, "Ещё копия", "Подготовьте ещё один оттиск выбранного штампа. "
+                            "Затем укажите страницы и нажмите «Поставить».")
+            steps.append(step)
+        return steps
+
+    def help_steps(self):
+        return [
+            Step(None, "Штампы", "Выберите штамп и поставьте его на нужные страницы."),
+            Step(self.dz, "Документ", "Откройте файл, в котором нужны штампы."),
+            Step(self.btn_library, "Библиотека", "Выберите готовый штамп или создайте свой из изображения или текста. "
+                 "Нажмите «Выбрать штамп», чтобы увидеть его на открытой странице."),
+            Step(self.view, "Место и размер", "Двигайте штамп мышью или стрелками. Потяните за синий угол рамки, чтобы изменить размер."),
+            Step(self.where, "Страницы", "Поставьте штамп на текущую страницу, диапазон или весь документ."),
+            Step(self.btn_place, "Поставить", "Добавьте штамп на выбранные страницы. Затем нажмите «Сохранить PDF» "
+                 "или подготовьте следующий оттиск кнопкой «Ещё копия»."),
+            Step(self.btn_save, "Сохранить", "Запишите результат в новый PDF."),
+        ]

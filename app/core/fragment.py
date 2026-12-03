@@ -12,7 +12,7 @@ from PIL import Image
 
 from . import retouch as rt
 from .ink import extract_ink, to_png_bytes
-from .pdfutil import NRect, PdfError, check_page, insert_png, render_page, save_doc, open_pdf
+from .pdfutil import Cancelled, NRect, PdfError, check_page, insert_png, render_page, save_doc, open_pdf
 
 CUT_DPI = 300
 
@@ -168,7 +168,7 @@ def follow_rect(old_dst: NRect, old_ink: NRect, new_ink: NRect, same_source: boo
     return NRect(x0, y0, x0 + w, y0 + h)
 
 
-def apply(target_path: str, placements: list[Placement], out_path: Optional[str] = None) -> pymupdf.Document:
+def apply(target_path: str, placements: list[Placement], out_path: Optional[str] = None, progress=None) -> pymupdf.Document:
     """Ставит все фрагменты. С out_path — сохраняет (исходники не перезаписываются), иначе возвращает документ
     в памяти (для предпросмотра)."""
     doc = open_pdf(target_path)
@@ -177,9 +177,13 @@ def apply(target_path: str, placements: list[Placement], out_path: Optional[str]
             check_page(doc, pl.dst_page, target_path)
             if out_path:
                 pl.check_on_page()
-        for pl in placements:
+        for i, pl in enumerate(placements):
+            if progress and progress(i, len(placements)) is False:
+                raise Cancelled()
             page = doc[pl.dst_page]
             insert_png(page, pl.dst_rect.to_points(page.rect), *pl.pdf_image)
+        if progress and progress(len(placements), len(placements)) is False:
+            raise Cancelled()
         if out_path:
             save_doc(doc, out_path, inputs=tuple({target_path, *[p.src_path for p in placements]}))
     except Exception:

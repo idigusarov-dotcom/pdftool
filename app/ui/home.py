@@ -17,7 +17,8 @@ MAIN_TASKS = [
 ]
 MORE_TASKS = [
     ("image", "Картинка", "Вставить изображение (логотип, штамп, схему) в PDF", "image"),
-    ("fragment", "Вырезать и перенести", "Скопировать участок страницы в другой PDF", "scissors"),
+    ("fragment", "Вырезать и перенести", "Скопировать участок страницы в PDF или сохранить как штамп", "scissors"),
+    ("stamps", "Штампы", "Сохранить логотип или надпись и проставить на страницах PDF", "stamp"),
     ("compress", "Сжатие", "Уменьшить размер PDF для почты", "file-down"),
     ("sort", "Сортировка", "Упорядочить страницы по номерам или меткам", "list-ordered"),
 ]
@@ -108,7 +109,7 @@ class HomePage(PdfDropFrame):
             grid.addWidget(card, i // 2, i % 2)
             self.cards[key] = card
         lay.addLayout(grid)
-        self.more = Collapsible("Все инструменты: картинка, вырезать и перенести, сжатие, сортировка")
+        self.more = Collapsible("Все инструменты")
         more = QGridLayout()
         more.setSpacing(10)
         for i, (key, title, text, icon_name) in enumerate(MORE_TASKS):
@@ -140,6 +141,9 @@ class HomePage(PdfDropFrame):
                       "программа сама переводит в PDF.")]
         for key, title, text, _ in MAIN_TASKS:
             steps.append(Step(self.cards[key], title, text + "."))
+        steps.append(Step(self.cards["stamps"], "Штампы", "Добавьте изображение или надпись в свою библиотеку. "
+                          "Штамп из «Вырезать и перенести» тоже появится здесь.",
+                          prepare=lambda: self.more.set_expanded(True)))
         steps.append(Step(self.cards["sort"], "Все инструменты",
                           "Здесь остальные инструменты. Они же — в левой панели под «Ещё инструменты».",
                           prepare=lambda: self.more.set_expanded(True)))

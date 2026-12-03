@@ -6,15 +6,16 @@ from dataclasses import replace
 
 import numpy as np
 from PySide6.QtCore import QEvent, QSignalBlocker, Qt, QTimer, Signal
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-                               QRadioButton, QScrollArea, QSlider, QSpinBox, QSplitter, QTabBar, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
+                               QMessageBox, QRadioButton, QScrollArea, QSlider, QSpinBox, QSplitter, QTabBar,
+                               QVBoxLayout, QWidget)
 
 from ..core import fragment as fr
 from ..core import pages
 from ..core.ink import FRAGMENT_MODES
 from ..core.logsetup import log
-from ..core.intake import file_label
-from ..core.pdfutil import NRect, safe_output_path
+from ..core.intake import file_label, opened_from
+from ..core.pdfutil import NRect, PdfError, safe_output_path
 from .chrome import DropZone, ScreenHeader
 from .fragment_view import FragmentPageView
 from .fragment_review import fragment_page_pixmap, open_fragment_review, review_stamp
@@ -44,8 +45,9 @@ class _PageSplitter(QSplitter):
 
 
 class FragmentTab(QWidget, UndoMixin):
-    def __init__(self):
+    def __init__(self, *, fixed_document=False):
         super().__init__()
+        self.fixed_document = fixed_document
         self.init_undo()
         self.src = self.dst = None
         self.src_path = self.dst_path = ""
@@ -55,6 +57,7 @@ class FragmentTab(QWidget, UndoMixin):
         self.cur_frac = (0.0, 0.0, 1.0, 1.0)
         self.cur_retouch: tuple = ()      # ручные правки текущего фрагмента (мазки ластика / кисти)
         self._ink = None                  # (файл, страница, где чернила на «Откуда») — для масштаба на «Куда»
+        self._active_png = None
         self._retouch_page = None         # страница-источник, к которой относятся правки
         self._loading = False
         self._saved = False
@@ -87,7 +90,7 @@ class FragmentTab(QWidget, UndoMixin):
         top.setSpacing(12)
         self.dz_src = DropZone("Откуда", "Перетащите файл, из которого вырезать (или нажмите)")
         self.dz_src.clicked.connect(self.open_src)
-        self.dz_src.files.connect(lambda ps: self.open_src(ps[0]))
+        self.dz_src.files.connect(self.accept_files if fixed_document else lambda ps: self.open_src(ps[0]))
         self.dz_dst = DropZone("Куда", "Перетащите файл, в который вставить (или нажмите)")
         self.dz_dst.clicked.connect(self.open_dst)
         self.dz_dst.files.connect(lambda ps: self.open_dst(ps[0]))
@@ -171,6 +174,10 @@ class FragmentTab(QWidget, UndoMixin):
                                       tip="Стереть лишнее или вернуть пропавшие штрихи в большом окне")
         self.btn_retouch.setEnabled(False)
         mv.addWidget(self.btn_retouch)
+        self.btn_stamp = big_button("Сохранить как штамп…", self.save_stamp, icon_name="stamp",
+                                    tip="Добавить выделенный фрагмент в библиотеку штампов")
+        self.btn_stamp.setEnabled(False)
+        mv.addWidget(self.btn_stamp)
         self.lbl_retouch = QLabel()
         self.lbl_retouch.setObjectName("Muted")
         self.lbl_retouch.setVisible(False)
@@ -187,6 +194,11 @@ class FragmentTab(QWidget, UndoMixin):
         self.lst.setToolTip("Закреплённые фрагменты. Выделите и нажмите «Убрать», чтобы удалить")
         self.lst.setMaximumHeight(90)
         mv.addWidget(self.lst, 1)
+        self.btn_placed_stamp = big_button("", lambda: self.save_stamp(placed=True), icon_name="stamp", ghost=True,
+                                           tip="Сохранить выбранный закреплённый фрагмент как штамп")
+        self.btn_placed_stamp.setEnabled(False)
+        self.lst.currentRowChanged.connect(lambda row: self.btn_placed_stamp.setEnabled(0 <= row < len(self.placed)))
+        rowl.addWidget(self.btn_placed_stamp)
         self.btn_remove = big_button("", self.remove_placed, icon_name="x", ghost=True,
                                      tip="Убрать выделенный фрагмент из списка")
         rowl.addWidget(self.btn_remove)
@@ -360,7 +372,7 @@ class FragmentTab(QWidget, UndoMixin):
     # ---------- состояние ----------
     def _pl_tuple(self, p: fr.Placement):
         return (p.src_path, p.src_page, p.src_rect, p.dst_page, p.dst_rect, p.mode, p.sensitivity, p.keep_colors,
-                p.retouch)
+                p.retouch, p._png)
 
     def get_state(self):
         return dict(placed=[self._pl_tuple(p) for p in self.placed], src=self.view_src.get_nrect(),
@@ -370,7 +382,8 @@ class FragmentTab(QWidget, UndoMixin):
 
     def set_state(self, st):
         self._loading = True
-        self.placed = [fr.Placement(*t[:8], retouch=t[8] if len(t) > 8 else ()) for t in st["placed"]]
+        self.placed = [fr.Placement(*t[:8], retouch=t[8] if len(t) > 8 else (), _png=t[9] if len(t) > 9 else None)
+                       for t in st["placed"]]
         # Закреплённые фрагменты помнят свои файлы. У активной рамки и мазков свой лист-источник.
         source = (self._source_generation, self.sp_src.value())
         same_source = st.get("selection_source", source) == source
@@ -401,7 +414,12 @@ class FragmentTab(QWidget, UndoMixin):
         return 2 if (self.placed or self.cur_rgba is not None) else 1
 
     def accept_files(self, paths):
-        if len(paths) >= 2:
+        if self.fixed_document:
+            if len(paths) == 1:
+                self.open_src(paths[0])
+            elif paths:
+                error(self, "Выберите один файл-источник. Фрагмент будет добавлен в открытый черновик.")
+        elif len(paths) >= 2:
             opened_source = self.open_src(paths[0])
             self.open_dst(paths[1])
             if opened_source:
@@ -420,9 +438,16 @@ class FragmentTab(QWidget, UndoMixin):
         path, doc = open_document(self, path)
         if doc is None:
             return False
+        if (self.fixed_document and self.view_src.get_nrect() is not None
+                and QMessageBox.question(self, "Заменить источник?", "Текущее выделение ещё не закреплено. "
+                                         "Сбросить его и открыть другой источник?", QMessageBox.Yes | QMessageBox.No,
+                                         QMessageBox.No) != QMessageBox.Yes):
+            doc.close()
+            return False
         if self.src is not None:
             self.src.close()
         self.src_path, self.src = path, doc
+        self._active_png = None
         self._source_generation += 1
         self.dz_src.set_loaded(f"{file_label(path)} · {len(self.src)} стр.")
         with QSignalBlocker(self.sp_src):
@@ -442,6 +467,8 @@ class FragmentTab(QWidget, UndoMixin):
         return True
 
     def open_dst(self, path: str = ""):
+        if self.fixed_document and self.dst is not None:
+            return
         path = path or ask_open_pdf(self, "Файл, в который вставить")
         if not path:
             return
@@ -497,6 +524,7 @@ class FragmentTab(QWidget, UndoMixin):
     def src_rect_changed(self, key="main"):
         if not self._loading:
             self._timer.start()
+            self.btn_stamp.setEnabled(self.view_src.get_nrect() is not None)
 
     def settings_changed(self, *_):
         if self._loading:
@@ -560,6 +588,7 @@ class FragmentTab(QWidget, UndoMixin):
     # ---------- ручная доработка ----------
     def _retouch_ui(self):
         self.btn_retouch.setEnabled(self.cur_rgba is not None)
+        self.btn_stamp.setEnabled(self.view_src.get_nrect() is not None)
         n = len(self.cur_retouch)
         self.lbl_retouch.setText(f"Ручных правок: {n}" if n else "")
         self.lbl_retouch.setToolTip("Правки сохраняются при смене чувствительности, режима и рамки; "
@@ -624,6 +653,42 @@ class FragmentTab(QWidget, UndoMixin):
     def _copies(self, pl: fr.Placement) -> list[fr.Placement]:
         return [replace(pl, dst_page=i) for i in self.target_pages()]
 
+    def _current_png(self):
+        area = self.view_src.get_nrect()
+        if self.src is None or area is None:
+            raise PdfError("Обведите фрагмент на странице источника.")
+        params = self._params()
+        key = (self._source_generation, self.sp_src.value(), area, params, self.cur_retouch)
+        if self._active_png is not None and self._active_png[0] == key:
+            return self._active_png[1]
+        rgba = fr.cut(self.src, self.sp_src.value() - 1, area, *params, retouch=self.cur_retouch)
+        if np.count_nonzero(rgba[..., 3] > 30) < 10:
+            raise PdfError("В рамке ничего не найдено. Измените выделение или режим вырезания.")
+        png = fr.to_png_bytes(fr.trim(rgba)[0])
+        self._active_png = (key, png)
+        return png
+
+    def save_stamp(self, *, placed=False):
+        from ..core.stamps import save_stamp
+
+        try:
+            if placed:
+                row = self.lst.currentRow()
+                if not 0 <= row < len(self.placed):
+                    raise PdfError("Выберите закреплённый фрагмент в списке.")
+                pl = self.placed[row]
+                png, path, page = pl.png(), pl.src_path, pl.src_page + 1
+            else:
+                png, path, page = self._current_png(), self.src_path, self.sp_src.value()
+            title = os.path.splitext(os.path.basename(opened_from(path)))[0]
+            name, ok = QInputDialog.getText(self, "Сохранить как штамп", "Название штампа",
+                                            text=f"{title} — стр. {page}")
+            if ok:
+                stamp = save_stamp(name, png)
+                info(self, f"Штамп «{stamp.name}» сохранён в библиотеке.")
+        except Exception as exc:
+            error(self, str(exc))
+
     def current_placement(self) -> fr.Placement | None:
         if self._timer.isActive():
             # При быстром сохранении сразу после выделения не брать прошлый предпросмотр.
@@ -646,7 +711,11 @@ class FragmentTab(QWidget, UndoMixin):
         try:
             pl.check_on_page()
             copies = self._copies(pl)
-        except ValueError as e:
+            # Все страницы и история отмены используют один снимок открытого донора.
+            png = self._current_png()
+            for copy in copies:
+                copy._png = png
+        except Exception as e:
             return error(self, str(e))
         self.placed.extend(copies)
         self.view_src.remove_box("main")
@@ -689,12 +758,13 @@ class FragmentTab(QWidget, UndoMixin):
         cur = self.current_placement()
         if cur is None or self._cur_empty():
             return list(self.placed)
+        cur._png = self._current_png()
         return self.placed + self._copies(cur)
 
     def save(self, out: str = ""):
         try:
             pls = self.all_placements()
-        except ValueError as e:
+        except Exception as e:
             return error(self, str(e))
         if self.dst is not None and not pls and self._cur_empty():
             # иначе сохранялся файл без видимой вставки, а сообщение говорило «Поставлено фрагментов: 1»
@@ -747,6 +817,8 @@ class FragmentTab(QWidget, UndoMixin):
                       "цветной штамп, всё кроме белого или участок как есть, вместе с бумагой."),
             pane_step(2, self.lbl_prev, "Проверьте", "Здесь видно, что вырезалось; клетки — прозрачный фон. "
                       "Лишнее убирается рамкой, ползунком чувствительности или кнопкой «Доработать»."),
+            pane_step(2, self.btn_stamp, "Сохраните штамп", "Сохраните выделенный фрагмент для других документов. "
+                      "Для закреплённого фрагмента выберите его в списке и нажмите рядом значок сохранения."),
             pane_step(1, self.card_dst, "Поставьте на место", "Перетащите вставку мышью или подвиньте стрелками. "
                       "Потяните за синий уголок или нажмите Shift со стрелкой, чтобы изменить размер. "
                       "Кнопка «1:1» вернёт исходный размер."),

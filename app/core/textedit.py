@@ -9,6 +9,7 @@ from functools import lru_cache
 
 import pymupdf as pdf
 
+from .pages import reorder_pages
 from .pdfutil import Cancelled, PdfError, check_output_path, file_stamp, open_pdf, page_derotation, page_user_unit, save_doc, uncover
 from .resources import resource
 from .scan_space import ScanInk
@@ -783,8 +784,7 @@ def arrange(doc, layout):
     if layout is None:
         return
     order = [number for number, _ in layout]
-    if order != list(range(len(doc))):
-        doc.select(order)
+    reorder_pages(doc, order)
     for index, (_, rotation) in enumerate(layout):
         if rotation:
             page = doc[index]

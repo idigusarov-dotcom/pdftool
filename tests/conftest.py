@@ -53,6 +53,7 @@ def win(monkeypatch, tmp_path):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     import e2e_lib  # noqa: F401 — QApplication и заглушки окон-сообщений
     monkeypatch.setenv("PDFTOOL_TEMPLATES", str(tmp_path / "tpl"))
+    monkeypatch.setenv("PDFTOOL_STAMPS", str(tmp_path / "stamps"))
     monkeypatch.setenv("PDFTOOL_SETTINGS", "PdfToolTestE2E")
     from app.main import MainWindow, setup_app
     if not getattr(e2e_lib.app, "_pdftool_setup", False):

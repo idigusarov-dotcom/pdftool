@@ -26,7 +26,8 @@ def test_fragment_tour_opens_panes_and_restores_initial_tab(win, tmp_path, finis
     screen.page_tabs.setCurrentIndex(1 if finish_early else 0)
     before = screen.page_tabs.currentIndex()
     tour = win.start_tour()
-    assert len(tour.steps) == 9
+    assert len(tour.steps) == 10
+    assert any(step.target is screen.btn_stamp for step in tour.steps)
     for step in tour.steps:
         QTest.qWait(20)
         if step.target is not None:

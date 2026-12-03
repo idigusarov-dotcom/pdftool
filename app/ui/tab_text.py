@@ -8,10 +8,10 @@ from dataclasses import replace
 import pymupdf as pdf
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSignalBlocker, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QImage, QKeySequence, QPainterPath, QPen, QPixmap, QShortcut, QTransform
-from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
+from PySide6.QtWidgets import (QBoxLayout, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
                                QDoubleSpinBox, QFileDialog, QFormLayout, QGraphicsView, QHBoxLayout, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QProgressDialog,
-                               QPushButton, QScrollArea, QSpinBox, QToolButton, QVBoxLayout, QWidget)
+                               QPushButton, QScrollArea, QSizePolicy, QSpinBox, QToolButton, QVBoxLayout, QWidget)
 
 from ..core import ocr
 from ..core import textedit as editor
@@ -743,8 +743,9 @@ class EditDialog(QDialog):
 
 
 class TextTab(QWidget, UndoMixin):
-    def __init__(self):
+    def __init__(self, *, fixed_document=False):
         super().__init__()
+        self.fixed_document = fixed_document
         self.init_undo()
         self.path = ""
         self.doc = None
@@ -758,6 +759,8 @@ class TextTab(QWidget, UndoMixin):
         self.ink_rgb = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 18, 24, 16)
+        if fixed_document:
+            layout.setContentsMargins(8, 4, 8, 4)
         self.header = ScreenHeader("Текст", "Редактируйте текст на странице, исправляйте сканы и заполняйте формы.",
                                    ["Откройте файл", "Внесите правки", "Сохраните копию"])
         layout.addWidget(self.header)
@@ -773,18 +776,22 @@ class TextTab(QWidget, UndoMixin):
         self.dz.files.connect(self.accept_files)
         self.dz.clicked.connect(lambda: self.open(ask_open_pdf(self)))
         layout.addWidget(self.dz)
-        toolbar = QHBoxLayout()
+        self.toolbar = QBoxLayout(QBoxLayout.TopToBottom if fixed_document else QBoxLayout.LeftToRight)
+        edit_tools = QHBoxLayout()
+        find_tools = QHBoxLayout()
+        self.toolbar.addLayout(edit_tools)
+        self.toolbar.addLayout(find_tools, 1)
         self.mode = QComboBox()
         self.mode.setAccessibleName("Инструмент редактирования")
         for key, (name, _) in MODES.items():
             self.mode.addItem(name, key)
-        toolbar.addWidget(self.mode)
+        edit_tools.addWidget(self.mode)
         self.btn_left = big_button("Влево", lambda: self.rotate_current(-90), icon_name="rotate-ccw",
                                    tip="Повернуть эту страницу против часовой стрелки")
         self.btn_rot = big_button("Вправо", lambda: self.rotate_current(90), icon_name="rotate-cw",
                                   tip="Повернуть эту страницу по часовой стрелке")
-        toolbar.addWidget(self.btn_left)
-        toolbar.addWidget(self.btn_rot)
+        edit_tools.addWidget(self.btn_left)
+        edit_tools.addWidget(self.btn_rot)
         self.query = QLineEdit()
         self.query.setPlaceholderText("Найти текст в документе")
         self.query.setClearButtonEnabled(True)
@@ -793,17 +800,20 @@ class TextTab(QWidget, UndoMixin):
             button.setAccessibleName("Очистить поиск")
         self.query.returnPressed.connect(self.search)
         QShortcut(QKeySequence.Find, self, context=Qt.WidgetWithChildrenShortcut, activated=self.focus_search)
-        toolbar.addWidget(self.query, 1)
+        find_tools.addWidget(self.query, 1)
         self.btn_search = big_button("Найти…", self.search, icon_name="scan-search")
-        toolbar.addWidget(self.btn_search)
-        layout.addLayout(toolbar)
+        find_tools.addWidget(self.btn_search)
+        layout.addLayout(self.toolbar)
         self.hint = QLabel()
         self.hint.setWordWrap(True)
         layout.addWidget(self.hint)
         self.scan_tools = QWidget()
-        tools = QHBoxLayout(self.scan_tools)
+        tools = QBoxLayout(QBoxLayout.TopToBottom if fixed_document else QBoxLayout.LeftToRight, self.scan_tools)
         tools.setContentsMargins(0, 0, 0, 0)
         tools.setSpacing(8)
+        scan_actions, brush_options = QHBoxLayout(), QHBoxLayout()
+        tools.addLayout(scan_actions)
+        tools.addLayout(brush_options)
         self.scan_group = QButtonGroup(self)
         self.scan_group.setExclusive(True)
         self.btn_cover = big_button("Закрасить", icon_name="square",
@@ -818,15 +828,15 @@ class TextTab(QWidget, UndoMixin):
         for button in (self.btn_cover, self.btn_pick, self.btn_draw):
             button.setCheckable(True)
             self.scan_group.addButton(button)
-            tools.addWidget(button)
+            scan_actions.addWidget(button)
         self.btn_cover.setChecked(True)
         self.ink_swatch = QLabel()
         self.ink_swatch.setFixedSize(18, 18)
         self.ink_label = QLabel("Цвет не взят")
         self.ink_label.setObjectName("Muted")
-        tools.addWidget(self.ink_swatch)
-        tools.addWidget(self.ink_label)
-        tools.addWidget(QLabel("Толщина"))
+        brush_options.addWidget(self.ink_swatch)
+        brush_options.addWidget(self.ink_label)
+        brush_options.addWidget(QLabel("Толщина"))
         self.pen_width = QDoubleSpinBox()
         self.pen_width.setAccessibleName("Толщина линии")
         self.pen_width.setDecimals(1)
@@ -835,8 +845,8 @@ class TextTab(QWidget, UndoMixin):
         self.pen_width.setValue(2.0)
         self.pen_width.setSuffix(" пт")
         self.pen_width.setMaximumWidth(92)
-        tools.addWidget(self.pen_width)
-        tools.addStretch(1)
+        brush_options.addWidget(self.pen_width)
+        brush_options.addStretch(1)
         layout.addWidget(self.scan_tools)
         self.view = TextView()
         self.mode.currentIndexChanged.connect(self.update_mode)
@@ -857,6 +867,12 @@ class TextTab(QWidget, UndoMixin):
         self.thumbs.setIconSize(QSize(68, 76))
         self.thumbs.setGridSize(QSize(82, 108))
         self.thumbs.setFixedWidth(106)
+        if fixed_document:
+            for panel in (self.view, self.thumbs):
+                policy = panel.sizePolicy()
+                policy.setVerticalPolicy(QSizePolicy.Ignored)
+                panel.setSizePolicy(policy)
+                panel.setMinimumHeight(135)
         self.thumbs.currentRowChanged.connect(lambda row: self.page_num.setValue(row + 1) if row >= 0 else None)
         self.thumb_timer = QTimer(self, interval=15, singleShot=True)
         self.thumb_timer.timeout.connect(self.next_thumbnail)
@@ -877,6 +893,18 @@ class TextTab(QWidget, UndoMixin):
         layout.addLayout(footer)
         self.update_mode()
         self.reset_undo()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.fixed_document:
+            self._fit_draft_tools()
+
+    def _fit_draft_tools(self):
+        width = self.width() - self.layout().contentsMargins().left() * 2
+        for controls in (self.toolbar, self.scan_tools.layout()):
+            needed = sum(controls.itemAt(i).sizeHint().width() for i in range(controls.count()))
+            controls.setDirection(QBoxLayout.TopToBottom if width < needed + controls.spacing() + 16
+                                  else QBoxLayout.LeftToRight)
 
     def get_state(self):
         return {"edits": tuple(self.edits), "turns": {k: v for k, v in self.turns.items() if v % 360}}
@@ -948,6 +976,8 @@ class TextTab(QWidget, UndoMixin):
         self.refresh_steps()
 
     def accept_files(self, paths):
+        if self.fixed_document:
+            return
         if len(paths) == 1:
             self.open(paths[0])
         elif paths:
@@ -955,7 +985,7 @@ class TextTab(QWidget, UndoMixin):
             self.window().pages.accept_files(paths)
 
     def open(self, path, page_number=0, layout=None):
-        if not path:
+        if not path or (self.fixed_document and self.doc is not None):
             return False
         path, doc = open_document(self, path)
         if doc is None:
