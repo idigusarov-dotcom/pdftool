@@ -35,7 +35,7 @@ IS_MAC = sys.platform == "darwin"
 COMPACT_BELOW = 1180          # уже этого окна боковая панель показывает только значки
 THEMES = [("system", "Как в системе"), ("light", "Светлая"), ("dark", "Тёмная")]
 
-SCREENS = [("pages", "Страницы", "files", "Открыть PDF, изменить порядок страниц или объединить файлы"),
+SCREENS = [("pages", "Страницы", "files", "Открыть документ, изменить порядок страниц или объединить файлы"),
            ("text", "Текст", "pencil", "Изменить текст, исправить скан или заполнить форму"),
            ("image", "Картинка", "image", "Вставить изображение в PDF"),
            ("fragment", "Вырезать и перенести", "scissors", "Скопировать участок страницы (штамп, схему, надпись) в другой PDF"),
@@ -644,39 +644,63 @@ class MainWindow(QMainWindow):
 
     # ---------- перетаскивание файлов на окно ----------
     def dragEnterEvent(self, e):
-        if pdf_paths(e.mimeData(), (".pdf", ".png", ".jpg", ".jpeg")):
+        from .core.intake import DROP_EXTS
+        if pdf_paths(e.mimeData(), DROP_EXTS):
             e.acceptProposedAction()
 
     def dropEvent(self, e):
-        ps = pdf_paths(e.mimeData(), (".pdf", ".png", ".jpg", ".jpeg"))
+        from .core.intake import DROP_EXTS
+        ps = pdf_paths(e.mimeData(), DROP_EXTS)
         if ps:
             e.acceptProposedAction()
             self.open_files(ps)
 
     def choose_files(self):
-        paths, _ = QFileDialog.getOpenFileNames(self, "Открыть", last_dir(), "PDF и картинки (*.pdf *.png *.jpg *.jpeg)")
+        from .core.intake import OPEN_FILTER, is_supported
+        paths, _ = QFileDialog.getOpenFileNames(self, "Открыть", last_dir(), OPEN_FILTER)
         if paths:
             remember_dir(paths[0])
-            if self.current() is self.pages and self.pages.modes.currentIndex() == 1 and all(
-                    path.lower().endswith(".pdf") for path in paths):
+            if (self.current() is self.pages and self.pages.modes.currentIndex() == 1
+                    and all(is_supported(path) for path in paths)):
                 self.pages.add_files(paths)
             else:
                 self.open_files(paths)
 
     def open_files(self, paths: list[str]):
-        """Файлы, открытые через систему (перетащили на значок в Dock, «Открыть с помощью»)."""
-        paths = [p for p in paths if p.lower().endswith((".pdf", ".png", ".jpg", ".jpeg")) and os.path.isfile(p)]
-        if not paths:
+        """Файлы, открытые через систему (перетащили на значок в Dock, «Открыть с помощью»).
+
+        Картинка — на экран «Картинка» (вместе с PDF это вставка картинки, как раньше).
+        Word, Excel, презентация и текст становятся PDF на текущем экране
+        (со «Справки» и «Главной» — на «Страницах»)."""
+        from .core.intake import is_image, is_pdf, is_supported, legacy_message
+        from .ui.widgets import error
+        files = [p for p in paths if os.path.isfile(p)]
+        ready, notes = [], []
+        for path in files:
+            if is_supported(path):
+                ready.append(path)
+            else:
+                message = legacy_message(path)
+                if message:
+                    notes.append(message)
+        for message in notes[:3]:
+            error(self, message)
+        if not ready:
             return
         self.raise_()
         self.activateWindow()
+        pictures = [p for p in ready if is_image(p)]
+        # Одна картинка или картинка вместе с PDF — вставка, как раньше.
+        # Документ Word, таблица или презентация открываются как PDF.
+        if pictures and all(is_pdf(p) for p in ready if not is_image(p)):
+            self.show_screen(self.image)
+            self.image.accept_files(ready)
+            return
         w = self.current()
-        if any(not p.lower().endswith(".pdf") for p in paths):
-            w = self.image            # Finder может прислать PDF и картинку для вставки вместе
-        elif not hasattr(w, "accept_files"):
-            w = self.pages            # со «Справки» — просто открыть PDF на «Страницах»
+        if not hasattr(w, "accept_files"):
+            w = self.pages
         self.show_screen(w)
-        w.accept_files(paths)
+        w.accept_files(ready)
 
     def show_text_editor(self):
         if (self.current() is self.pages and self.pages.modes.currentIndex() == 0

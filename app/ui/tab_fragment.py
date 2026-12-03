@@ -15,12 +15,13 @@ from ..core import fragment as fr
 from ..core import pages
 from ..core.ink import FRAGMENT_MODES
 from ..core.logsetup import log
+from ..core.intake import file_label
 from ..core.pdfutil import NRect, render_page, safe_output_path
 from .chrome import DropZone, ScreenHeader
 from .infra import UndoMixin, confirm_discard, settings
 from .thumbs import page_pixmap
-from .widgets import (PageView, ask_open_pdf, ask_save, big_button, error, info, np_to_pixmap, open_folder,
-                      try_open_pdf, zoom_bar, card)
+from .widgets import (PageView, ask_open_pdf, ask_save, big_button, error, info, np_to_pixmap, open_document,
+                      open_folder, zoom_bar, card)
 
 PREVIEW_DPI = 150
 VIEW_DPI = 90
@@ -58,10 +59,10 @@ class FragmentTab(QWidget, UndoMixin):
         lay.addWidget(self.header)
         top = QHBoxLayout()
         top.setSpacing(12)
-        self.dz_src = DropZone("Откуда", "Перетащите PDF, из которого вырезать (или нажмите)")
+        self.dz_src = DropZone("Откуда", "Перетащите файл, из которого вырезать (или нажмите)")
         self.dz_src.clicked.connect(self.open_src)
         self.dz_src.files.connect(lambda ps: self.open_src(ps[0]))
-        self.dz_dst = DropZone("Куда", "Перетащите PDF, в который вставить (или нажмите)")
+        self.dz_dst = DropZone("Куда", "Перетащите файл, в который вставить (или нажмите)")
         self.dz_dst.clicked.connect(self.open_dst)
         self.dz_dst.files.connect(lambda ps: self.open_dst(ps[0]))
         top.addWidget(self.dz_src, 1)
@@ -249,26 +250,26 @@ class FragmentTab(QWidget, UndoMixin):
 
     # ---------- файлы ----------
     def open_src(self, path: str = ""):
-        path = path or ask_open_pdf(self, "PDF, из которого вырезать")
+        path = path or ask_open_pdf(self, "Файл, из которого вырезать")
         if not path:
             return
-        doc = try_open_pdf(self, path)
+        path, doc = open_document(self, path)
         if doc is None:
             return
         if self.src is not None:
             self.src.close()
         self.src_path, self.src = path, doc
-        self.dz_src.set_loaded(f"{os.path.basename(path)} · {len(self.src)} стр.")
+        self.dz_src.set_loaded(f"{file_label(path)} · {len(self.src)} стр.")
         self.sp_src.setMaximum(len(self.src))
         self.view_src.clear_boxes()
         self._drop_retouch("открыт другой файл")
         self.show_src()
 
     def open_dst(self, path: str = ""):
-        path = path or ask_open_pdf(self, "PDF, в который вставить")
+        path = path or ask_open_pdf(self, "Файл, в который вставить")
         if not path:
             return
-        doc = try_open_pdf(self, path)
+        path, doc = open_document(self, path)
         if doc is None:
             return
         if self.placed and not confirm_discard(self, f"вставленные фрагменты ({len(self.placed)})"):
@@ -277,7 +278,7 @@ class FragmentTab(QWidget, UndoMixin):
         if self.dst is not None:
             self.dst.close()
         self.dst_path, self.dst = path, doc
-        self.dz_dst.set_loaded(f"{os.path.basename(path)} · {len(self.dst)} стр.")
+        self.dz_dst.set_loaded(f"{file_label(path)} · {len(self.dst)} стр.")
         self.sp_dst.setMaximum(len(self.dst))
         self.placed = []
         self.refresh_list()

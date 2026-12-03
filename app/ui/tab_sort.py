@@ -16,7 +16,8 @@ from .infra import UndoMixin, load_rect, run_task, save_rect, settings
 from .chrome import Collapsible, DropZone, ScreenHeader
 from .templbar import TemplateBar
 from .thumbs import ThumbLoader, page_pixmap, placeholder_icon, visible_rows
-from .widgets import try_open_pdf, open_folder, PageView, ask_open_pdf, ask_save, big_button, error, info, zoom_bar
+from ..core.intake import file_label
+from .widgets import open_document, open_folder, PageView, ask_open_pdf, ask_save, big_button, error, info, zoom_bar
 
 HELP = ("Откройте PDF. Номер страницы впишите в таблицу (двойной щелчок) или нажмите «Распознать номера» — "
         "перед этим нарисуйте на странице справа зелёную зону, где написан номер (для страниц другого вида — зону 2). "
@@ -47,11 +48,11 @@ class SortTab(QWidget, UndoMixin):
         lay.setSpacing(12)
         self.header = ScreenHeader("Сортировка страниц",
                                    "Задайте страницам номера или текстовые метки и сохраните PDF по порядку. Номера можно взять из текста или распознать на скане.",
-                                   ["Откройте PDF", "Проверьте метки", "Сохраните по порядку"])
+                                   ["Откройте файл", "Проверьте метки", "Сохраните по порядку"])
         lay.addWidget(self.header)
         top = QHBoxLayout()
         top.setSpacing(10)
-        self.dz = DropZone("PDF для сортировки", "Перетащите сюда PDF или нажмите, чтобы выбрать")
+        self.dz = DropZone("Файл для сортировки", "Перетащите сюда документ или нажмите, чтобы выбрать")
         self.dz.clicked.connect(self.open)
         self.dz.files.connect(lambda ps: self.open(ps[0]))
         top.addWidget(self.dz, 1)
@@ -169,12 +170,12 @@ class SortTab(QWidget, UndoMixin):
         path = path or ask_open_pdf(self)
         if not path:
             return
-        doc = try_open_pdf(self, path)
+        path, doc = open_document(self, path)
         if doc is None:
             return
         if self.is_dirty():
-            box = QMessageBox(QMessageBox.Question, "Открыть другой PDF?",
-                              f"Сохранить текущий порядок страниц в «{os.path.basename(self.path)}»?",
+            box = QMessageBox(QMessageBox.Question, "Открыть другой документ?",
+                              f"Сохранить текущий порядок страниц в «{file_label(self.path)}»?",
                               QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, self)
             box.button(QMessageBox.Save).setText("Сохранить PDF…")
             box.button(QMessageBox.Discard).setText("Пропустить")
@@ -192,7 +193,7 @@ class SortTab(QWidget, UndoMixin):
         if self.doc is not None:
             self.doc.close()
         self.path, self.doc = path, doc
-        self.dz.set_loaded(f"{os.path.basename(path)} · {len(self.doc)} стр.")
+        self.dz.set_loaded(f"{file_label(path)} · {len(self.doc)} стр.")
         self.unsure = set()
         self._saved = False
         self.tpl_names = {}

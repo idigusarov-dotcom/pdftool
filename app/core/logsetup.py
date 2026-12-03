@@ -14,7 +14,8 @@ log = logging.getLogger("pdftool")
 
 # Путь в тексте журнала: «C:\…», «\\сервер\…», «/…», «~/…». С пробелами внутри — только до известного
 # расширения (иначе не понять, где путь кончается); без расширения — до пробела.
-_EXT = r"pdf|png|jpe?g|tiff?|bmp|gif|webp|heic|csv|json|txt|log|ini|zip|xlsx?|docx?|ttf|otf|py|pyc|tmp"
+_EXT = (r"pdf|png|jpe?g|jfif|tiff?|bmp|gif|webp|heic|csv|json|txt|html?|svg|log|ini|zip|"
+        r"xlsx?|xlsm|xltx|docx?|docm|dotx|pptx|pptm|potx|ppsx|ttf|otf|py|pyc|tmp")
 _START = r"(?<![\w.:/\\])(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|/)"
 _PATH_RE = re.compile(
     rf"{_START}[^\n\r\t\"'<>|*?«»]*?\.(?:{_EXT})(?![\w])"
@@ -40,7 +41,8 @@ def short_path(path: str) -> str:
 
 
 # Имя файла без папки в кавычках «…» (так его пишут сообщения программы) — тоже код: в имени бывает фамилия.
-_DOC_EXT = r"pdf|png|jpe?g|tiff?|bmp|gif|webp|heic|csv|json|txt|zip|xlsx?|docx?"
+_DOC_EXT = (r"pdf|png|jpe?g|jfif|tiff?|bmp|gif|webp|heic|csv|json|txt|html?|svg|zip|"
+            r"xlsx?|xlsm|xltx|docx?|docm|dotx|pptx|pptm|potx|ppsx")
 _QUOTED_NAME_RE = re.compile(rf"(?<=«)[^«»\n\\/]+?\.(?:{_DOC_EXT})(?=»)", re.IGNORECASE)
 
 

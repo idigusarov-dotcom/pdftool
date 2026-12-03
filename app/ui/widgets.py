@@ -17,9 +17,10 @@ EMOJI_ICONS = {"📄": "file-plus", "🖼": "image", "💾": "save", "👁": "ey
 
 # подсказки по умолчанию для кнопок (по тексту без эмодзи)
 TIPS = {
-    "Открыть источник…": "Выбрать PDF, из которого берётся область",
-    "Открыть назначение…": "Выбрать PDF, на страницы которого ставится область",
-    "Открыть PDF…": "Выбрать PDF-файл с компьютера",
+    "Открыть источник…": "Выбрать файл, из которого берётся область",
+    "Открыть назначение…": "Выбрать файл, на страницы которого ставится область",
+    "Открыть файл…": "Выбрать документ: PDF, Word, Excel, PowerPoint или картинку",
+    "Открыть PDF…": "Выбрать документ: PDF, Word, Excel, PowerPoint или картинку",
     "Распознать номера и сопоставить": "Прочитать номера в зелёных зонах и подобрать страницу источника к каждой странице назначения",
     "Распознать номера": "Прочитать рукописные номера в зелёной зоне (заполняются только пустые ячейки)",
     "Из текста PDF": "Найти номера в текстовом слое PDF (работает только для не-сканов)",
@@ -29,7 +30,7 @@ TIPS = {
     "Сохранить новый PDF…": "Создать новый PDF с результатом. Исходные файлы не меняются",
     "Сохранить отсортированный PDF…": "Создать новый PDF со страницами по порядку номеров",
     "Сохранить список (CSV)…": "Сохранить таблицу «страница — номер» для Excel",
-    "Выбрать картинку…": "Выбрать PNG или JPG (логотип, штамп, схема)",
+    "Выбрать картинку…": "Выбрать картинку: PNG, JPEG, TIFF и другие",
     "Добавить пару…": "Добавить в пакет пару: PDF-источник и PDF назначения",
     "Убрать": "Убрать выбранную строку из списка",
     "Проверить пару": "Открыть выбранную пару на экране «Перенос областей», чтобы проверить пары страниц",
@@ -87,9 +88,10 @@ def np_to_pixmap(arr: np.ndarray) -> QPixmap:
     return QPixmap.fromImage(img.copy())
 
 
-def ask_open_pdf(parent: QWidget, title="Выберите PDF") -> str:
+def ask_open_pdf(parent: QWidget, title="Выберите файл") -> str:
+    from ..core.intake import OPEN_FILTER
     from .infra import last_dir, remember_dir
-    p, _ = QFileDialog.getOpenFileName(parent, title, last_dir(), "PDF (*.pdf)")
+    p, _ = QFileDialog.getOpenFileName(parent, title, last_dir(), OPEN_FILTER)
     remember_dir(p)
     return p
 
@@ -246,16 +248,28 @@ class progress_window:
         return False
 
 
-def try_open_pdf(parent: QWidget, path: str):
-    """Открыть PDF; если нельзя (пустой, битый, с паролем) — понятное уведомление и None."""
+def open_document(parent: QWidget, path: str):
+    """(путь PDF, документ) или (None, None).
+
+    Word, Excel, PowerPoint, текст и картинки сначала становятся PDF. Исходный файл не меняется.
+    Если файл нельзя открыть — понятное уведомление."""
+    from ..core.intake import ensure_pdf_path
     from ..core.logsetup import log
     from ..core.pdfutil import PdfError, open_pdf
+    if not path:
+        return None, None
     try:
-        return open_pdf(path)
+        pdf_path = ensure_pdf_path(path)
+        return pdf_path, open_pdf(pdf_path)
     except PdfError as e:
         log.warning("Не открылся %s: %s", path, e)
         error(parent, str(e))
-        return None
+        return None, None
+
+
+def try_open_pdf(parent: QWidget, path: str):
+    """Открыть документ; если нельзя — понятное уведомление и None."""
+    return open_document(parent, path)[1]
 
 
 def open_folder(path: str):

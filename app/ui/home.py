@@ -4,6 +4,7 @@ from __future__ import annotations
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
+from ..core.intake import DROP_EXTS
 from . import style
 from .chrome import Collapsible, FileOpenButton, PdfDropFrame, ScreenHeader
 
@@ -71,25 +72,27 @@ class HomePage(PdfDropFrame):
     open_clicked = Signal()
 
     def __init__(self):
-        super().__init__(exts=(".pdf", ".png", ".jpg", ".jpeg"))
+        super().__init__(exts=DROP_EXTS)
         self.setObjectName("Home")
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 18, 24, 16)
         lay.setSpacing(14)
         self.header = ScreenHeader("Что нужно сделать?",
-                                   "Выберите задачу или просто перетащите PDF в окно. Исходные файлы никогда не меняются.",
+                                   "Выберите задачу или перетащите файл в окно. Word, Excel, PowerPoint и картинки "
+                                   "сами станут PDF. Исходные файлы никогда не меняются.",
                                    [])
         lay.addWidget(self.header)
         start = QHBoxLayout()
-        self.btn_open = FileOpenButton("Открыть PDF…")
+        self.btn_open = FileOpenButton("Открыть файл…")
         self.btn_open.setProperty("kind", "primary")
         self.btn_open.setIcon(style.icon("folder-open", "white"))
-        self.btn_open.setToolTip("Открыть PDF на экране «Страницы» (Ctrl + O)")
+        self.btn_open.setToolTip("Открыть файл на экране «Страницы» (Ctrl + O). "
+                                 "PDF, Word, Excel, PowerPoint и картинки")
         self.btn_open.setCursor(Qt.PointingHandCursor)
         self.btn_open.setMinimumHeight(40)
         self.btn_open.clicked.connect(self.open_clicked)
         start.addWidget(self.btn_open)
-        drop = QLabel("или перетащите файл сюда — он откроется на «Страницах»")
+        drop = QLabel("или перетащите файл сюда — документ откроется на «Страницах»")
         drop.setObjectName("Muted")
         start.addWidget(drop, 1)
         lay.addLayout(start)
@@ -129,8 +132,9 @@ class HomePage(PdfDropFrame):
 
     def tour_steps(self):
         from .tour import Step
-        steps = [Step(self.btn_open, "Открыть PDF", "Откройте документ — он появится на экране «Страницы». "
-                      "Файл можно и просто перетащить в окно.")]
+        steps = [Step(self.btn_open, "Открыть файл", "Откройте документ — он появится на экране «Страницы». "
+                      "Файл можно просто перетащить в окно. Word, Excel, PowerPoint и картинки "
+                      "программа сама переводит в PDF.")]
         for key, title, text, _ in MAIN_TASKS:
             steps.append(Step(self.cards[key], title, text + "."))
         steps.append(Step(self.cards["sort"], "Все инструменты",

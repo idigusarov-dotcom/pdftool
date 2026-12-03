@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QDialogBut
 
 from ..core import batch, compress
 from ..core import templates as tp
+from ..core.intake import OPEN_FILTER, ensure_pdf_path, file_label, is_supported, opened_from
 from ..core.pdfutil import PdfError, open_pdf, safe_output_path
 from . import style
 from .infra import UndoMixin, last_dir, remember_dir, run_task
@@ -41,7 +42,7 @@ class _MiddleElide(QStyledItemDelegate):
 
 def pair_order(first, second):
     def role(path):
-        name = os.path.splitext(os.path.basename(path))[0].casefold()
+        name = os.path.splitext(file_label(path))[0].casefold()
         if re.search(r"(?:^|[^а-яё])(?:акт(?:ы|ов|а)?|источник)(?:$|[^а-яё])", name):
             return "acts"
         if re.search(r"(?:^|[^а-яё])(?:расписк[аиу]?|назначение)(?:$|[^а-яё])", name):
@@ -61,7 +62,7 @@ class PairFilesDialog(QDialog):
         self.setWindowTitle("Собрать пары файлов")
         self.resize(600, 380)
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("В каждой паре первым идёт PDF-источник, вторым — PDF назначения."))
+        layout.addWidget(QLabel("В каждой паре первым идёт источник, вторым — назначение."))
         self.files = QListWidget()
         self.files.setAccessibleName("Файлы в порядке обработки")
         self.files.setDragDropMode(QAbstractItemView.InternalMove)
@@ -97,17 +98,23 @@ class PairFilesDialog(QDialog):
             item = QListWidgetItem()
             item.setSizeHint(QSize(0, max(30, self.files.fontMetrics().height() + 10)))
             item.setData(Qt.UserRole, path)
-            item.setToolTip(path)
+            item.setToolTip(opened_from(path))
             self.files.addItem(item)
         if self.files.count() and self.files.currentRow() < 0:
             self.files.setCurrentRow(0)
         self.refresh()
 
     def choose(self):
-        paths, _ = QFileDialog.getOpenFileNames(self, "Добавить PDF в пары", last_dir(), "PDF (*.pdf)")
+        paths, _ = QFileDialog.getOpenFileNames(self, "Добавить файлы в пары", last_dir(), OPEN_FILTER)
         if paths:
             remember_dir(paths[0])
-            self.append_files(paths)
+            ready = []
+            for path in paths:
+                try:
+                    ready.append(ensure_pdf_path(path))
+                except PdfError as exc:
+                    error(self, str(exc))
+            self.append_files(ready)
 
     def move(self, step):
         row = self.files.currentRow()
@@ -126,7 +133,7 @@ class PairFilesDialog(QDialog):
         for i in range(n):
             item = self.files.item(i)
             role = "Назначение" if i % 2 else "Источник"
-            item.setText(f"{i // 2 + 1}. {role}  ·  {os.path.basename(item.data(Qt.UserRole))}")
+            item.setText(f"{i // 2 + 1}. {role}  ·  {file_label(item.data(Qt.UserRole))}")
         self.note.setText("Для последней пары нужен второй PDF." if n % 2 else f"Полных пар: {n // 2}")
         self.ok.setText(f"Добавить в пакет ({n // 2})")
         self.ok.setEnabled(n > 0 and n % 2 == 0)
@@ -192,7 +199,7 @@ class BatchTab(QWidget, UndoMixin):
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.verticalHeader().hide()
         self.table.itemChanged.connect(self.item_edited)
-        self.dz = DropZone("Добавить пару", "Перетащите PDF сюда. Для нескольких пар можно проверить роли и порядок файлов.",
+        self.dz = DropZone("Добавить пару", "Перетащите файлы сюда. Для нескольких пар можно проверить роли и порядок.",
                            icon_name="files")
         self.dz.clicked.connect(self.add_pair)
         self.dz.files.connect(self.accept_files)
@@ -272,12 +279,13 @@ class BatchTab(QWidget, UndoMixin):
         self.status[row] = ""
 
     def readable(self, paths: list[str]) -> list[str]:
-        """Только PDF, которые открываются; про остальные — сразу понятное сообщение, а не при запуске."""
+        """Файлы, которые открываются. Word, Excel, презентация и картинка сначала становятся PDF."""
         ok, bad = [], []
         for p in paths:
             try:
-                open_pdf(p).close()
-                ok.append(p)
+                pdf_path = ensure_pdf_path(p)
+                open_pdf(pdf_path).close()
+                ok.append(pdf_path)
             except PdfError as e:
                 bad.append(str(e))
         if bad:
@@ -287,7 +295,7 @@ class BatchTab(QWidget, UndoMixin):
     def accept_files(self, paths: list[str]):
         if self._busy():
             return
-        pdfs = [p for p in paths if p.lower().endswith(".pdf")]
+        pdfs = [p for p in paths if is_supported(p)]
         if not pdfs:
             return
         n = len(pdfs)
@@ -305,7 +313,7 @@ class BatchTab(QWidget, UndoMixin):
         if self._busy():
             return
         if not paths:
-            paths, _ = QFileDialog.getOpenFileNames(self, "PDF для пакетной обработки", last_dir(), "PDF (*.pdf)")
+            paths, _ = QFileDialog.getOpenFileNames(self, "Файлы для пакетной обработки", last_dir(), OPEN_FILTER)
         if not paths:
             return
         remember_dir(paths[0])
@@ -324,10 +332,13 @@ class BatchTab(QWidget, UndoMixin):
     def compress_files(self):
         if self._busy():
             return
-        paths, _ = QFileDialog.getOpenFileNames(self, "PDF для пакетного сжатия", last_dir(), "PDF (*.pdf)")
+        paths, _ = QFileDialog.getOpenFileNames(self, "Файлы для пакетного сжатия", last_dir(), OPEN_FILTER)
         if not paths:
             return
         remember_dir(paths[0])
+        paths = self.readable(paths)
+        if not paths:
+            return
         levels = {level.title: key for key, level in compress.LEVELS.items()}
         title, ok = QInputDialog.getItem(self, "Сжать несколько PDF",
                                         f"Файлов: {len(paths)}. Копии сохранятся рядом с оригиналами.\nСтепень сжатия",
@@ -409,8 +420,8 @@ class BatchTab(QWidget, UndoMixin):
         self.table.setRowCount(len(self.items))
         for r, it in enumerate(self.items):
             self.table.setItem(r, C_N, self._ro(str(r + 1)))
-            self.table.setItem(r, C_ACTS, self._ro(os.path.basename(it.acts_path), it.acts_path))
-            self.table.setItem(r, C_REC, self._ro(os.path.basename(it.receipts_path), it.receipts_path))
+            self.table.setItem(r, C_ACTS, self._ro(file_label(it.acts_path), opened_from(it.acts_path)))
+            self.table.setItem(r, C_REC, self._ro(file_label(it.receipts_path), opened_from(it.receipts_path)))
             cb = self.table.cellWidget(r, C_TPL)
             if not isinstance(cb, QComboBox):   # виджеты не пересоздаём — только обновляем список
                 cb = QComboBox()
@@ -453,15 +464,16 @@ class BatchTab(QWidget, UndoMixin):
     def add_pair(self, acts: str = "", receipts: str = "", template: str | None = None, out: str = ""):
         if self._busy():
             return
-        acts = acts or ask_open_pdf(self, "Пара: PDF-источник")
+        acts = acts or ask_open_pdf(self, "Пара: файл-источник")
         if not acts:
             return
-        receipts = receipts or ask_open_pdf(self, "Пара: PDF назначения")
+        receipts = receipts or ask_open_pdf(self, "Пара: файл назначения")
         if not receipts:
             return
-        if len(self.readable([acts, receipts])) != 2:
+        opened = self.readable([acts, receipts])
+        if len(opened) != 2:
             return
-        self.append_pair(acts, receipts, template, out)
+        self.append_pair(opened[0], opened[1], template, out)
         self.fill()
         self.table.setCurrentCell(len(self.items) - 1, C_ACTS)
         self.commit("пара добавлена")

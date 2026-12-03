@@ -9,13 +9,14 @@ from PySide6.QtWidgets import (QCheckBox, QFileDialog, QHBoxLayout, QLabel, QLin
 
 from ..core import imageinsert, pages
 from ..core.logsetup import log
+from ..core.intake import IMAGE_FILTER, IMAGES, file_label, is_image
 from ..core.pdfutil import Cancelled, NRect, PdfError, safe_output_path
 from .infra import UndoMixin, confirm_discard, last_dir, remember_dir
 from .thumbs import page_pixmap
 from .chrome import DropZone, ScreenHeader
-from .widgets import try_open_pdf, open_folder, PageView, ask_open_pdf, ask_save, big_button, error, info, np_to_pixmap, zoom_bar, progress_window
+from .widgets import open_document, open_folder, PageView, ask_open_pdf, ask_save, big_button, error, info, np_to_pixmap, zoom_bar, progress_window
 
-HELP = ("Откройте PDF и картинку (PNG/JPG). Перетащите картинку мышью, размер — синим квадратиком в углу. "
+HELP = ("Откройте документ и картинку. Перетащите картинку мышью, размер — синим квадратиком в углу. "
         "Масштаб — Ctrl+колесо. Выберите страницы и нажмите «Сохранить». Ctrl+Z — отменить.")
 
 
@@ -33,15 +34,15 @@ class ImageTab(QWidget, UndoMixin):
         lay.setSpacing(12)
         self.header = ScreenHeader("Вставка картинки",
                                    "Добавьте фотографию, рисунок или логотип на выбранные страницы PDF.",
-                                   ["Откройте PDF и картинку", "Поставьте картинку на место", "Сохраните новый PDF"])
+                                   ["Откройте файл и картинку", "Поставьте картинку на место", "Сохраните новый PDF"])
         lay.addWidget(self.header)
         top = QHBoxLayout()
         top.setSpacing(12)
-        self.dz_pdf = DropZone("PDF", "Перетащите сюда PDF или нажмите")
+        self.dz_pdf = DropZone("Документ", "Перетащите сюда документ или нажмите")
         self.dz_pdf.clicked.connect(self.open_pdf)
         self.dz_pdf.files.connect(lambda ps: self.open_pdf(ps[0]))
-        self.dz_img = DropZone("Картинка", "Перетащите PNG или JPEG сюда или нажмите",
-                               exts=(".png", ".jpg", ".jpeg"), icon_name="image")
+        self.dz_img = DropZone("Картинка", "Перетащите PNG, JPEG, TIFF или другую картинку",
+                               exts=IMAGES, icon_name="image")
         self.dz_img.clicked.connect(self.open_image)
         self.dz_img.files.connect(lambda ps: self.open_image(ps[0]))
         top.addWidget(self.dz_pdf, 1)
@@ -100,10 +101,10 @@ class ImageTab(QWidget, UndoMixin):
 
     def accept_files(self, paths: list[str]):
         for p in paths:
-            if p.lower().endswith(".pdf"):
-                self.open_pdf(p)
-            else:
+            if is_image(p):
                 self.open_image(p)
+            else:
+                self.open_pdf(p)
 
     def tour_steps(self):
         from .tour import Step
@@ -111,7 +112,7 @@ class ImageTab(QWidget, UndoMixin):
             Step(None, "Вставка картинки", "Добавьте изображение на одну или несколько страниц PDF. "
                  "Нажимайте «Далее»."),
             Step(self.dz_pdf, "1. Откройте PDF", "Нажмите или перетащите сюда документ."),
-            Step(self.dz_img, "…и картинку", "Выберите фотографию или рисунок в формате PNG или JPEG."),
+            Step(self.dz_img, "…и картинку", "Выберите фотографию или рисунок: PNG, JPEG, TIFF и другие."),
             Step(self.chk_white, "Убрать белый фон", "Отметьте, чтобы белый фон картинки стал прозрачным и не "
                  "закрывал текст документа."),
             Step(self.view, "2. Поставьте на место", "Перетащите картинку мышью. Размер — за синий квадратик "
@@ -147,7 +148,7 @@ class ImageTab(QWidget, UndoMixin):
     def open_pdf(self, path: str = ""):
         path = path or ask_open_pdf(self)
         if path:
-            doc = try_open_pdf(self, path)
+            path, doc = open_document(self, path)
             if doc is None:
                 return
             if self.doc is not None and not confirm_discard(self, "положение картинки"):
@@ -159,7 +160,7 @@ class ImageTab(QWidget, UndoMixin):
             self._saved = False
             self.spin.setMaximum(len(self.doc))
             self.lbl.setText(f"из {len(self.doc)}")
-            self.dz_pdf.set_loaded(f"{os.path.basename(path)} · {len(self.doc)} стр.")
+            self.dz_pdf.set_loaded(f"{file_label(path)} · {len(self.doc)} стр.")
             self.show_page()
             if self.img_path:
                 self.reload_image(initial=self.view.get_nrect() is None)
@@ -167,7 +168,7 @@ class ImageTab(QWidget, UndoMixin):
 
     def open_image(self, path: str = ""):
         if not path:
-            path, _ = QFileDialog.getOpenFileName(self, "Картинка", last_dir(), "Картинки (*.png *.jpg *.jpeg)")
+            path, _ = QFileDialog.getOpenFileName(self, "Картинка", last_dir(), IMAGE_FILTER)
             remember_dir(path)
         if path:
             try:
@@ -220,7 +221,7 @@ class ImageTab(QWidget, UndoMixin):
 
     def save(self, out: str = ""):
         if not (self.doc and self.img is not None and self.view.get_nrect()):
-            return error(self, "Откройте PDF и выберите картинку.")
+            return error(self, "Откройте документ и выберите картинку.")
         try:
             tp = self.target_pages()
             out = out or ask_save(self, safe_output_path(self.path, "с_картинкой"))

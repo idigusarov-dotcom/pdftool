@@ -15,6 +15,7 @@ from ..core import templates as tp
 from ..core import signatures as sig
 from ..core.ink import INK_MODES
 from ..core.logsetup import log
+from ..core.intake import file_label
 from ..core.pdfutil import Cancelled, NRect, safe_output_path
 from . import style
 from .infra import UndoMixin, confirm_discard, load_rect, run_task, save_rect, settings
@@ -22,7 +23,7 @@ from .chrome import Collapsible, DropZone, ScreenHeader
 from .preview import open_preview
 from .templbar import NONE, TemplateBar
 from .thumbs import ThumbLoader, page_pixmap, placeholder_icon, visible_rows
-from .widgets import (try_open_pdf, open_folder, PageView, ask_open_pdf, ask_save, big_button, error, info, np_to_pixmap, zoom_bar, card, progress_window)
+from .widgets import (open_document, open_folder, PageView, ask_open_pdf, ask_save, big_button, error, info, np_to_pixmap, zoom_bar, card, progress_window)
 
 HELP = ("1) Откройте PDF-источник и PDF назначения.  2) Сопоставьте страницы: вручную в таблице или кнопкой "
         "«Распознать номера» (сначала задайте зелёную «зону номера» на обоих файлах).  3) Красная рамка — откуда "
@@ -57,14 +58,14 @@ class SignTab(QWidget, UndoMixin):
         self.header = ScreenHeader("Перенос областей",
                                    "Одна и та же область переносится со страниц одного PDF на соответствующие "
                                    "страницы другого. Исходные файлы не меняются.",
-                                   ["Откройте оба PDF", "Проверьте пары и рамки", "Сохраните новый PDF"])
+                                   ["Откройте оба файла", "Проверьте пары и рамки", "Сохраните новый PDF"])
         lay.addWidget(self.header)
         top = QHBoxLayout()
         top.setSpacing(12)
-        self.dz_acts = DropZone("Источник", "PDF, из которого берётся область. Перетащите сюда или нажмите")
+        self.dz_acts = DropZone("Источник", "Файл, из которого берётся область. Перетащите сюда или нажмите")
         self.dz_acts.clicked.connect(self.open_acts)
         self.dz_acts.files.connect(lambda ps: self.open_acts(ps[0]))
-        self.dz_rec = DropZone("Назначение", "PDF, на страницы которого ставится область. Перетащите сюда или нажмите")
+        self.dz_rec = DropZone("Назначение", "Файл, на страницы которого ставится область. Перетащите сюда или нажмите")
         self.dz_rec.clicked.connect(self.open_receipts)
         self.dz_rec.files.connect(lambda ps: self.open_receipts(ps[0]))
         top.addWidget(self.dz_acts, 1)
@@ -214,9 +215,9 @@ class SignTab(QWidget, UndoMixin):
 
     # ---------- загрузка ----------
     def open_acts(self, path: str = "") -> bool:
-        path = path or ask_open_pdf(self, "PDF-источник")
+        path = path or ask_open_pdf(self, "Файл-источник")
         if path:
-            doc = try_open_pdf(self, path)
+            path, doc = open_document(self, path)
             if doc is None:
                 return False
             if self.job and not confirm_discard(self, "пары страниц и рамки"):
@@ -225,7 +226,7 @@ class SignTab(QWidget, UndoMixin):
             self._cancel_recognize()
             old, self.acts_path, self.acts = self.acts, path, doc
             self._close_doc(old)
-            self.dz_acts.set_loaded(f"{os.path.basename(path)} · {len(self.acts)} стр.")
+            self.dz_acts.set_loaded(f"{file_label(path)} · {len(self.acts)} стр.")
             self.nums_act = []
             self.page_tpl = {"act": {}, "rec": {}}
             self.rebuild()
@@ -233,9 +234,9 @@ class SignTab(QWidget, UndoMixin):
         return False
 
     def open_receipts(self, path: str = "") -> bool:
-        path = path or ask_open_pdf(self, "PDF назначения")
+        path = path or ask_open_pdf(self, "Файл назначения")
         if path:
-            doc = try_open_pdf(self, path)
+            path, doc = open_document(self, path)
             if doc is None:
                 return False
             if self.job and not confirm_discard(self, "пары страниц и рамки"):
@@ -244,7 +245,7 @@ class SignTab(QWidget, UndoMixin):
             self._cancel_recognize()
             old, self.rec_path, self.rec = self.rec, path, doc
             self._close_doc(old)
-            self.dz_rec.set_loaded(f"{os.path.basename(path)} · {len(self.rec)} стр.")
+            self.dz_rec.set_loaded(f"{file_label(path)} · {len(self.rec)} стр.")
             self.nums_rec = []
             self.page_tpl = {"act": {}, "rec": {}}
             self.rebuild()
@@ -520,10 +521,10 @@ class SignTab(QWidget, UndoMixin):
                   src_overrides=None, dst_overrides=None, reviewed_settings=None):
         # Оба файла открываем до смены экрана. Иначе при сбое второго остаётся чужая пара
         # (новый источник и старое назначение), а Ctrl+Z уже нечего возвращать.
-        acts_doc = try_open_pdf(self, acts)
+        acts, acts_doc = open_document(self, acts)
         if acts_doc is None:
             return False
-        rec_doc = try_open_pdf(self, receipts)
+        receipts, rec_doc = open_document(self, receipts)
         if rec_doc is None:
             acts_doc.close()
             return False
@@ -536,8 +537,8 @@ class SignTab(QWidget, UndoMixin):
         old_rec, self.rec_path, self.rec = self.rec, receipts, rec_doc
         self._close_doc(old_acts)
         self._close_doc(old_rec)
-        self.dz_acts.set_loaded(f"{os.path.basename(acts)} · {len(self.acts)} стр.")
-        self.dz_rec.set_loaded(f"{os.path.basename(receipts)} · {len(self.rec)} стр.")
+        self.dz_acts.set_loaded(f"{file_label(acts)} · {len(self.acts)} стр.")
+        self.dz_rec.set_loaded(f"{file_label(receipts)} · {len(self.rec)} стр.")
         self.nums_act = []
         self.nums_rec = []
         self.page_tpl = {"act": {}, "rec": {}}

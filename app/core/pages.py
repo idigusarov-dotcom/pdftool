@@ -7,6 +7,7 @@ import re
 import pymupdf
 
 from .logsetup import log
+from .intake import file_label
 from .pdfutil import PdfError, save_doc, open_pdf
 
 META_KEYS = ("title", "author", "subject", "keywords", "creator")
@@ -147,7 +148,7 @@ def parse_ranges(text: str, n_pages: int) -> list[list[int]]:
 def split(path: str, groups: list[list[int]], out_dir: str, progress=None,
           rotations: dict[int, int] | None = None) -> list[str]:
     src = open_pdf(path)
-    base = os.path.splitext(os.path.basename(path))[0]
+    base = os.path.splitext(file_label(path))[0]
     outs = []
     try:
         for k, g in enumerate(groups):
@@ -155,7 +156,7 @@ def split(path: str, groups: list[list[int]], out_dir: str, progress=None,
                 progress(k, len(groups))
             out = pymupdf.open()
             try:
-                _copy_pages(out, src, os.path.basename(path), g)
+                _copy_pages(out, src, file_label(path), g)
                 _carry_over(out, src, g, files=False)
                 if rotations:
                     for n, i in enumerate(g):
@@ -189,7 +190,7 @@ def rebuild(path: str, order: list[int], rotations: dict[int, int], out_path: st
     with open_pdf(path) as src, pymupdf.open() as doc:
         if progress:
             progress(0, len(order))
-        _copy_pages(doc, src, os.path.basename(path), order)
+        _copy_pages(doc, src, file_label(path), order)
         _carry_over(doc, src, order)
         for k, i in enumerate(order):
             if progress and k % 10 == 0:

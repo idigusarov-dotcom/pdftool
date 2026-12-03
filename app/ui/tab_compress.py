@@ -7,13 +7,14 @@ import time
 from PySide6.QtWidgets import QButtonGroup, QFrame, QHBoxLayout, QLabel, QRadioButton, QSpinBox, QVBoxLayout, QWidget
 
 from ..core import compress as cz
+from ..core.intake import file_label
 from ..core.logsetup import log
 from ..core.pdfutil import Cancelled, safe_output_path
 from .chrome import DropZone, ScreenHeader
 from .infra import UndoMixin, settings
 from .preview import open_preview
-from .widgets import ask_open_pdf, ask_save, big_button, card, error, info, np_to_pixmap, open_folder, \
-    progress_window, try_open_pdf
+from .widgets import ask_open_pdf, ask_save, big_button, card, error, info, np_to_pixmap, open_document, open_folder, \
+    progress_window
 
 MAIL_LIMIT = 25 * 1024 * 1024     # почта обычно принимает вложения до 25 МБ
 
@@ -31,10 +32,10 @@ class CompressTab(QWidget, UndoMixin):
         outer.setSpacing(12)
         self.header = ScreenHeader("Сжатие", "Уменьшает PDF со сканами, чтобы его можно было отправить по почте. "
                                    "Сохраняется новый файл, исходный не меняется.",
-                                   ["Откройте PDF", "Выберите степень", "Сохраните"])
+                                   ["Откройте файл", "Выберите степень", "Сохраните"])
         outer.addWidget(self.header)
 
-        self.dz = DropZone("PDF для сжатия", "Перетащите сюда PDF или нажмите", icon_name="file-down")
+        self.dz = DropZone("Файл для сжатия", "Перетащите сюда документ или картинку", icon_name="file-down")
         self.dz.clicked.connect(self.open)
         self.dz.files.connect(lambda ps: self.open(ps[0]))
         outer.addWidget(self.dz)
@@ -157,10 +158,10 @@ class CompressTab(QWidget, UndoMixin):
 
     # ---------- действия ----------
     def open(self, path: str = ""):
-        path = path or ask_open_pdf(self, "PDF для сжатия")
+        path = path or ask_open_pdf(self, "Файл для сжатия")
         if not path:
             return
-        doc = try_open_pdf(self, path)
+        path, doc = open_document(self, path)
         if doc is None:
             return
         try:
@@ -173,14 +174,14 @@ class CompressTab(QWidget, UndoMixin):
         self.result.hide()
         self.page_spin.setMaximum(max(1, self.pages))
         self.page_spin.setValue(1)
-        self.dz.set_loaded(os.path.basename(path))
+        self.dz.set_loaded(file_label(path))
         size = cz.human_size(os.path.getsize(path))
         self.lbl_file.setText(f"Сейчас: {size} · страниц: {self.pages} · картинок (сканов): {n_img}"
                               + ("" if n_img else " — сжимать нечего, в файле только текст и линии."))
 
     def preview(self):
         if not self.path:
-            return error(self, "Сначала откройте PDF, который нужно сжать.")
+            return error(self, "Сначала откройте файл, который нужно сжать.")
         index = self.page_spin.value() - 1
         level = self.level()
         try:
@@ -199,7 +200,7 @@ class CompressTab(QWidget, UndoMixin):
 
     def save(self, out: str = ""):
         if not self.path:
-            return error(self, "Сначала откройте PDF, который нужно сжать.")
+            return error(self, "Сначала откройте файл, который нужно сжать.")
         out = out or ask_save(self, safe_output_path(self.path, "сжатый"))
         if not out:
             return

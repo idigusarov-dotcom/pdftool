@@ -9,13 +9,14 @@ from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QGroupBox, QHBoxL
                                QListWidget, QListWidgetItem, QMessageBox, QTabBar, QVBoxLayout, QWidget)
 
 from ..core import pages
+from ..core.intake import OPEN_FILTER, file_label, opened_from
 from ..core.logsetup import log
 from ..core.pdfutil import Cancelled, safe_output_path
 from .infra import UndoMixin, last_dir, remember_dir
 from .preview import open_preview
 from .thumbs import ThumbLoader, page_pixmap, placeholder_icon, visible_rows
 from .chrome import Collapsible, DropZone, FileStartPanel, ScreenHeader
-from .widgets import try_open_pdf, open_folder, ask_open_pdf, ask_save, big_button, error, info, progress_window
+from .widgets import open_document, open_folder, ask_open_pdf, ask_save, big_button, error, info, progress_window
 
 
 class PagesTab(QWidget, UndoMixin):
@@ -32,8 +33,9 @@ class PagesTab(QWidget, UndoMixin):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(24, 18, 24, 16)
         outer.setSpacing(12)
-        self.header = ScreenHeader("Страницы", "Поворачивайте и переставляйте страницы, извлекайте листы или объединяйте документы.",
-                                   ["Откройте PDF", "Внесите изменения", "Сохраните результат"])
+        self.header = ScreenHeader("Страницы", "Поворачивайте и переставляйте страницы, извлекайте листы или объединяйте документы. "
+                                   "Word, Excel, PowerPoint и картинки открываются как PDF.",
+                                   ["Откройте файл", "Внесите изменения", "Сохраните результат"])
         outer.addWidget(self.header)
         self.modes = QTabBar()
         self.modes.setExpanding(False)
@@ -44,10 +46,12 @@ class PagesTab(QWidget, UndoMixin):
         outer.addWidget(self.modes, 0, Qt.AlignLeft)
         workspace = QVBoxLayout()
         outer.addLayout(workspace, 1)
-        self.start_one = FileStartPanel("Откройте PDF", "Перетащите документ сюда", "Выбрать PDF…", self.open)
+        self.start_one = FileStartPanel("Откройте документ", "Перетащите PDF, Word, Excel, презентацию или картинку",
+                                        "Выбрать файл…", self.open)
         self.start_one.files.connect(self.accept_files)
         workspace.addWidget(self.start_one)
-        self.start_merge = FileStartPanel("Объедините документы", "Перетащите сюда файлы в формате PDF",
+        self.start_merge = FileStartPanel("Объедините документы",
+                                          "Перетащите сюда PDF, Word, Excel или презентации",
                                           "Выбрать файлы…", self.add_files)
         self.start_merge.files.connect(self.add_files)
         workspace.addWidget(self.start_merge)
@@ -58,7 +62,7 @@ class PagesTab(QWidget, UndoMixin):
         # --- объединение ---
         g = QGroupBox("Объединить несколько PDF")
         v = QVBoxLayout(g)
-        self.dz_merge = DropZone("Файлы для объединения", "Перетащите сюда несколько PDF или нажмите",
+        self.dz_merge = DropZone("Файлы для объединения", "Перетащите сюда несколько файлов или нажмите",
                                  icon_name="files")
         self.dz_merge.clicked.connect(self.add_files)
         self.dz_merge.files.connect(self.add_files)
@@ -88,7 +92,7 @@ class PagesTab(QWidget, UndoMixin):
         g2 = QGroupBox("Страницы одного PDF")
         v2 = QVBoxLayout(g2)
         top = QHBoxLayout()
-        self.dz = DropZone("PDF для правки", "Перетащите сюда PDF или нажмите")
+        self.dz = DropZone("Документ для правки", "Перетащите сюда файл или нажмите")
         self.dz.clicked.connect(self.open)
         self.dz.files.connect(self.accept_files)
         top.addWidget(self.dz, 1)
@@ -248,8 +252,9 @@ class PagesTab(QWidget, UndoMixin):
                  "Исходные файлы не меняются."),
             Step(self.modes, "Что делаем", "«Один PDF» — повернуть, удалить, переставить или разделить страницы. "
                  "«Объединить файлы» — собрать несколько PDF в один. Работа в другом режиме сохраняется."),
-            Step(self.start_one.button, "Открыть документ", "Выберите PDF или перетащите его в окно."),
-            Step(self.start_merge.button, "Добавить документы", "Выберите несколько PDF для объединения."),
+            Step(self.start_one.button, "Открыть документ", "Выберите файл или перетащите его в окно. "
+                 "Не-PDF программа сначала переводит в PDF."),
+            Step(self.start_merge.button, "Добавить документы", "Выберите несколько файлов для объединения."),
             Step(self.merge_list, "Порядок файлов", "Файлы склеятся сверху вниз, порядок меняется перетаскиванием. "
                  "Затем нажмите «Объединить и сохранить»."),
             Step(self.dz, "Правка одного PDF", "Откройте файл, страницы которого нужно изменить."),
@@ -266,16 +271,16 @@ class PagesTab(QWidget, UndoMixin):
     # --- объединение ---
     def add_files(self, paths=None):
         if not paths:
-            paths, _ = QFileDialog.getOpenFileNames(self, "PDF для объединения", last_dir(), "PDF (*.pdf)")
+            paths, _ = QFileDialog.getOpenFileNames(self, "Файлы для объединения", last_dir(), OPEN_FILTER)
             if paths:
                 remember_dir(paths[0])
         added = 0
         for p in paths or []:
-            doc = try_open_pdf(self, p)      # пароль, битый, пустой — сразу понятное сообщение
+            pdf_path, doc = open_document(self, p)   # пароль, битый, пустой — сразу понятное сообщение
             if doc is None:
                 continue
             doc.close()
-            self._add_merge_item(p)
+            self._add_merge_item(pdf_path)
             added += 1
         if added:
             self.modes.setCurrentIndex(1)
@@ -283,9 +288,9 @@ class PagesTab(QWidget, UndoMixin):
             self.commit("добавить файлы")
 
     def _add_merge_item(self, p):
-        it = QListWidgetItem(os.path.basename(p))
+        it = QListWidgetItem(file_label(p))
         it.setData(Qt.UserRole, p)
-        it.setToolTip(p)
+        it.setToolTip(opened_from(p))
         self.merge_list.addItem(it)
 
     def remove_file(self):
@@ -383,7 +388,7 @@ class PagesTab(QWidget, UndoMixin):
         if not self._changed["pages"]:
             return True
         box = QMessageBox(QMessageBox.Question, "Открыть другой PDF?",
-                          f"Сохранить изменения страниц в «{os.path.basename(self.path)}»?",
+                          f"Сохранить изменения страниц в «{file_label(self.path)}»?",
                           QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, self)
         box.button(QMessageBox.Save).setText("Сохранить копию…")
         box.button(QMessageBox.Discard).setText("Пропустить")
@@ -399,7 +404,7 @@ class PagesTab(QWidget, UndoMixin):
         path = path or ask_open_pdf(self)
         if not path:
             return
-        doc = try_open_pdf(self, path)
+        path, doc = open_document(self, path)
         if doc is None:
             return
         if not self.confirm_replacement():
@@ -411,7 +416,7 @@ class PagesTab(QWidget, UndoMixin):
         self.modes.setCurrentIndex(0)
         self.update_workspace()
         self._exported.discard("pages")
-        self.dz.set_loaded(f"{os.path.basename(path)} · {len(self.doc)} стр.")
+        self.dz.set_loaded(f"{file_label(path)} · {len(self.doc)} стр.")
         self.grid.clear()
         self._pix = {}
         if self.loader:
@@ -449,7 +454,7 @@ class PagesTab(QWidget, UndoMixin):
             return
         doc = self.doc
         order, rotations = self.state()
-        name = os.path.basename(self.path)
+        name = file_label(self.path)
 
         def render(index):
             original = order[index]
@@ -464,7 +469,7 @@ class PagesTab(QWidget, UndoMixin):
 
     def save(self, out: str = "", *, selected_only: bool = False):
         if not self.doc:
-            return error(self, "Сначала откройте PDF.")
+            return error(self, "Сначала откройте документ.")
         order, rot = self.state()
         if selected_only:
             selected = {item.data(Qt.UserRole) for item in self.grid.selectedItems()}
@@ -510,7 +515,7 @@ class PagesTab(QWidget, UndoMixin):
 
     def split_ranges(self, out_dir: str = ""):
         if not self.doc:
-            return error(self, "Сначала откройте PDF.")
+            return error(self, "Сначала откройте документ.")
         order, _ = self.state()
         if not order:
             return error(self, "Не осталось ни одной страницы.")
@@ -524,7 +529,7 @@ class PagesTab(QWidget, UndoMixin):
 
     def split_every(self, out_dir: str = ""):
         if not self.doc:
-            return error(self, "Сначала откройте PDF.")
+            return error(self, "Сначала откройте документ.")
         order, _ = self.state()
         if not order:
             return error(self, "Не осталось ни одной страницы.")

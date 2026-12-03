@@ -265,9 +265,10 @@ class ElideLabel(QLabel):
 class PdfDropFrame(QFrame):
     files = Signal(list)
 
-    def __init__(self, parent=None, exts=(".pdf",)):
+    def __init__(self, parent=None, exts=None):
+        from ..core.intake import DROP_EXTS
         super().__init__(parent)
-        self.exts = exts
+        self.exts = DROP_EXTS if exts is None else exts
         self.setAcceptDrops(True)
 
     def dragEnterEvent(self, e):
@@ -333,11 +334,11 @@ class FileStartPanel(PdfDropFrame):
 
 
 class DropZone(PdfDropFrame):
-    """Плашка «Перетащите PDF сюда или нажмите»; после загрузки показывает имя файла."""
+    """Плашка «Перетащите файл сюда или нажмите»; после загрузки показывает имя файла."""
     clicked = Signal()
 
-    def __init__(self, title: str, hint: str = "Перетащите PDF сюда или нажмите, чтобы выбрать",
-                 exts=(".pdf",), icon_name: str = "file-plus", parent=None):
+    def __init__(self, title: str, hint: str = "Перетащите файл сюда или нажмите, чтобы выбрать",
+                 exts=None, icon_name: str = "file-plus", parent=None):
         super().__init__(parent, exts)
         self.setObjectName("DropZone")
         self.setFocusPolicy(Qt.StrongFocus)
