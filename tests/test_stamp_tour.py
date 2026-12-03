@@ -37,7 +37,7 @@ def test_stamp_tour_on_first_visit_selection_and_placed_stamp(win, tmp_path):
     QTest.mouseClick(win.nav["stamps"], Qt.LeftButton)
     tab = win.stamps
     assert wait_until(QApplication.instance(), tab.header.offer.isVisible, timeout=3)
-    basic = [None, tab.dz, tab.btn_library]
+    basic = [None, tab.dz, None, tab.btn_library]
     assert tab.header.offer.isVisible() and saved.value("tour/stamps", False, type=bool)
     walk(win, tab.header.offer_show, basic)
 
