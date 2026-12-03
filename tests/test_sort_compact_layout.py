@@ -42,13 +42,13 @@ def test_sort_compact_keeps_export_and_editable_column_visible(win, tmp_path):
 
     def geometry(width, height, index):
         rows = (("файл", tab.file_controls), ("порядок", tab.order_controls), ("зоны", tab.preview_controls),
-                ("шаблоны", tab.template_controls))
+                ("шаблоны", tab.template_controls), ("сохранение", tab.export_controls))
         sizes = {name: (row.minimumSize().width(), row.geometry().width()) for name, row in rows}
         return (f"{width}×{height}, окно {win.size().toTuple()}, панель {index}, экран {viewport.size().toTuple()}, "
                 f"рабочая область {tab.work_scroll.viewport().size().toTuple()}, "
                 f"содержимое {tab.work_scroll.widget().size().toTuple()}, ряды (мин., факт.) {sizes}")
 
-    for width, height in ((470, 504), (500, 504), (560, 504), (685, 499), (745, 560), (780, 660)):
+    for width, height in ((460, 504), (470, 504), (500, 504), (560, 504), (685, 499), (745, 560), (780, 660)):
         win.resize(width, height)
         tab.advanced.set_expanded(True)
         for index in (0, 1):

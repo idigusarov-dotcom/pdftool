@@ -123,7 +123,7 @@ class SortTab(QWidget, UndoMixin):
         self.direction.setAccessibleName("Порядок сортировки PDF и CSV")
         self.direction.setToolTip("Одинаковые номера сохраняют исходный порядок. Пустые остаются в конце.")
         self.direction.currentIndexChanged.connect(self.sort_table)
-        order = QHBoxLayout()
+        order = self.order_fields = QHBoxLayout()
         order.setSpacing(4)
         order.addWidget(self.direction)
         order.addWidget(self.btn_order)
@@ -153,10 +153,11 @@ class SortTab(QWidget, UndoMixin):
         self.tbar = TemplateBar(self.capture_template)
         self.tbar.applied.connect(self.apply_template)
         self.tbar.cb.setAccessibleName("Шаблон страниц")
+        self.tbar.chk_auto.setAccessibleName(self.tbar.chk_auto.text())
         self.template_controls = self.tbar.layout().itemAt(0).layout()
         self._template_label = self.template_controls.itemAt(0).widget()
         template_buttons = QHBoxLayout()
-        template_buttons.setSpacing(4)
+        template_buttons.setSpacing(1)
         for button in self.tbar.buttons.values():
             self.template_controls.removeWidget(button)
             template_buttons.addWidget(button)
@@ -278,8 +279,13 @@ class SortTab(QWidget, UndoMixin):
     def _fit_workspace(self, size):
         compact, short = size.width() < 990, size.height() < 670
         narrow_table = size.width() < 560
+        self.order_fields.setDirection(QBoxLayout.TopToBottom if size.width() < 400 else QBoxLayout.LeftToRight)
+        if narrow_table != self._narrow_table or short != self._short:
+            side = 6 if narrow_table else (12 if short else 24)
+            self.layout().setContentsMargins(side, 8 if short else 18, side, 8 if short else 16)
         if narrow_table != self._narrow_table:
             self._narrow_table = narrow_table
+            self.list_panel.setMinimumWidth(310 if narrow_table else 330)
             self.table.setColumnWidth(0, 96 if narrow_table else 126)
             self.table.setColumnWidth(1, 130 if narrow_table else 164)
             self.table.setColumnWidth(2, self.table.horizontalHeader().minimumSectionSize() if narrow_table else 88)
@@ -306,7 +312,6 @@ class SortTab(QWidget, UndoMixin):
                 button.setText("" if compact else name)
         if short != self._short:
             self._short = short
-            self.layout().setContentsMargins(*((12, 8, 12, 8) if short else (24, 18, 24, 16)))
             self.layout().setSpacing(6 if short else 12)
             self.header.sub.setVisible(not short)
             self.header.steps.setVisible(not short)
