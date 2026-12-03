@@ -58,6 +58,24 @@ def test_open_pdf_bad_files_give_clear_message(files, key, word):
     assert word in str(e.value) and os.path.basename(files[key]) in str(e.value)
 
 
+def test_open_pdf_releases_damaged_file_while_error_is_still_in_use(tmp_path):
+    path = tmp_path / "незавершённый"
+    path.write_bytes(b"invalid revision")
+    with pytest.raises(PdfError, match="повреждён") as held:
+        open_pdf(str(path))
+    # POSIX позволяет удалить даже открытый файл. Проверяем дескрипторы, пока исключение живо.
+    if os.path.isdir("/dev/fd"):
+        stat = path.stat()
+        for name in os.listdir("/dev/fd"):
+            try:
+                fd_stat = os.fstat(int(name))
+            except OSError:
+                continue  # дескриптор уже закрыт, например у самого listdir
+            assert not os.path.samestat(stat, fd_stat)
+    path.unlink()  # в Windows не сработает при открытом MuPDF-потоке
+    assert path.name in str(held.value)
+
+
 def test_open_pdf_missing(files):
     with pytest.raises(PdfError, match="не найден"):
         open_pdf(os.path.join(files["dir"], "нет такого.pdf"))

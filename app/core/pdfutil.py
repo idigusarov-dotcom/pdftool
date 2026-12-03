@@ -112,8 +112,12 @@ def open_pdf(path: str) -> pymupdf.Document:
         raise PdfError(f"Файл «{name}» не читается: {e.strerror or e}.") from e
     try:
         doc = pymupdf.open(path)
-    except Exception as e:  # noqa: BLE001
-        raise PdfError(f"Не удалось открыть «{name}»: файл повреждён или это не PDF.") from e
+    except Exception:  # noqa: BLE001
+        # Кадры исключения MuPDF держат открытый FzStream. Выйти из except до передачи ошибки
+        # вызывающему коду, чтобы он сразу мог удалить или заменить этот файл в Windows.
+        doc = None
+    if doc is None:
+        raise PdfError(f"Не удалось открыть «{name}»: файл повреждён или это не PDF.")
     if not doc.is_pdf:
         doc.close()
         raise PdfError(f"Файл «{name}» — не PDF.")
