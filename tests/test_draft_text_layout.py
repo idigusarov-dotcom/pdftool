@@ -17,7 +17,7 @@ def test_draft_text_and_scan_tools_fit_after_resizing(win, tmp_path):
     dlg = DraftEditor(win, draft)
     dlg.open()
     try:
-        dlg.tools.setCurrentIndex(dlg.tools.findData("text"))
+        dlg.tools.setCurrentIndex(dlg.tools.findText("Текст"))
         app = QApplication.instance()
         assert wait_until(app, lambda: dlg.key == "text", timeout=3)
         tab = dlg.tab
@@ -41,8 +41,14 @@ def test_draft_text_and_scan_tools_fit_after_resizing(win, tmp_path):
                     return True
 
                 assert wait_until(app, fits, timeout=3), (width, height, key, tab.size(), viewport.size())
-                dlg.scroll.ensureWidgetVisible(tab.page_num, 0, 2)
-                assert wait_until(app, lambda: 0 <= tab.page_num.mapTo(viewport, QPoint()).y()
-                                  <= viewport.height() - tab.page_num.height(), timeout=3)
+                def page_selector_reachable():
+                    bar = dlg.scroll.verticalScrollBar()
+                    bar.setValue(bar.maximum())
+                    top = tab.page_num.mapTo(viewport, QPoint()).y()
+                    return 0 <= top <= viewport.height() - tab.page_num.height()
+
+                assert wait_until(app, page_selector_reachable, timeout=3), (
+                    width, height, key, dlg.scroll.verticalScrollBar().maximum(),
+                    tab.page_num.mapTo(viewport, QPoint()), tab.page_num.size(), viewport.size())
     finally:
         dlg.reject()

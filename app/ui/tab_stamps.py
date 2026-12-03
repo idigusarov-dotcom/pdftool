@@ -5,7 +5,7 @@ import os
 from dataclasses import replace
 
 from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
-from PySide6.QtGui import QPixmap, QTransform
+from PySide6.QtGui import QKeySequence, QPixmap, QShortcut, QTransform
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QGraphicsPixmapItem, QHBoxLayout,
                                QLabel, QLineEdit, QSizePolicy, QSpinBox, QVBoxLayout, QWidget)
 
@@ -167,6 +167,10 @@ class StampsTab(QWidget, UndoMixin):
         self.choose_button.setText("Выбрать штамп")
         buttons.button(QDialogButtonBox.Cancel).setText("Отмена")
         self.library.chosen.connect(lambda data, _: self.choose_button.setEnabled(bool(data)))
+        self.library.list.itemDoubleClicked.connect(lambda _: self.choose_button.click())
+        for key in (Qt.Key_Return, Qt.Key_Enter):
+            QShortcut(QKeySequence(key), self.library.list, context=Qt.WidgetShortcut,
+                      activated=self.choose_button.click)
         buttons.accepted.connect(self._choose_library_stamp)
         buttons.rejected.connect(self.library_dialog.reject)
         lib_layout.addWidget(buttons)

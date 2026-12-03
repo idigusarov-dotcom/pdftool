@@ -1,5 +1,6 @@
 import io
 
+import pymupdf
 from PIL import Image
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QImage
@@ -119,3 +120,36 @@ def test_library_thumbnail_and_filter_follow_selected_row(win, tmp_path, monkeyp
     library.import_image(path)
     assert not library.search.text() and library.current_stamp().name == "Проверено"
     library.close()
+
+
+def test_picker_confirms_focused_stamp_with_enter_or_double_click(win, tmp_path, monkeypatch):
+    monkeypatch.setenv("PDFTOOL_STAMPS", str(tmp_path / "library"))
+    path = tmp_path / "лист.pdf"
+    with pymupdf.open() as pdf:
+        pdf.new_page()
+        pdf.save(path)
+    for name, color in (("Первый", "blue"), ("Второй", "green")):
+        buf = io.BytesIO()
+        Image.new("RGBA", (24, 12), color).save(buf, "PNG")
+        stamps.save_stamp(name, buf.getvalue())
+    tab = win.stamps
+    win.show_screen(tab)
+    assert tab.open(str(path))
+    win.refresh_workspaces()
+    app = QApplication.instance()
+    box = tab.library.list
+    for row, key in ((1, Qt.Key_Return), (0, None), (1, Qt.Key_Enter)):
+        tab.open_library()
+        tab.library_dialog.activateWindow()
+        box.setFocus()
+        assert wait_until(app, box.hasFocus, timeout=3)
+        item = box.item(row)
+        pos = box.visualItemRect(item).center()
+        QTest.mouseClick(box.viewport(), Qt.LeftButton, pos=pos)
+        if key is None:
+            QTest.mouseDClick(box.viewport(), Qt.LeftButton, pos=pos)
+        else:
+            QTest.keyClick(box, key)
+        assert wait_until(app, lambda: not tab.library_dialog.isVisible(), timeout=3)
+        assert tab.has_pending and tab._pending[0] == item.text()
+        tab.btn_remove.click()
