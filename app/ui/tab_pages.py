@@ -511,6 +511,7 @@ class PagesTab(QWidget, UndoMixin):
             log.exception("Разделение")
             return error(self, str(e))
         self._exported.add("pages")
+        self.header.state_changed.emit()
         info(self, f"Готово! Создано файлов: {len(outs)}", action=("Открыть папку", lambda: open_folder(out_dir)))
 
     def split_ranges(self, out_dir: str = ""):

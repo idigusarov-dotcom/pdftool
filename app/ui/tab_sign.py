@@ -716,6 +716,7 @@ class SignTab(QWidget, UndoMixin):
             act = job.mapping[index]
             if job is self.job:
                 self._reviewed = True
+                self.header.state_changed.emit()
             return pixmap, "Без переноса" if act is None else f"Область из источника, стр. {act + 1}"
 
         open_preview(self, "Предпросмотр результата", "ReceiptPreview", "Страница", len(self.rec), render)

@@ -23,6 +23,8 @@ HELP = ("Откройте PDF. Номер страницы впишите в т�
         "перед этим нарисуйте на странице справа зелёную зону, где написан номер (для страниц другого вида — зону 2). "
         "Повторы — красные, неуверенно распознанные — оранжевые (проверьте!). Ctrl+Z — отменить.")
 
+FILTERS = (("all", "Все страницы"), ("missing", "Пропуски"), ("duplicate", "Повторы"), ("unsure", "Неуверенные"))
+
 DEFAULT_ZONE = NRect(0.345, 0.218, 0.455, 0.256)
 
 
@@ -104,7 +106,19 @@ class SortTab(QWidget, UndoMixin):
         self.table.currentCellChanged.connect(lambda r, *_: self.show_page(r))
         self.table.currentCellChanged.connect(lambda *_: self.sync_actions())
         self.table.verticalScrollBar().valueChanged.connect(self.request_thumbs)
-        split.addWidget(self.table)
+        list_panel = QWidget()
+        list_layout = QVBoxLayout(list_panel)
+        list_layout.setContentsMargins(0, 0, 0, 0)
+        self.issue_filter = QComboBox()
+        self.issue_filter.setAccessibleName("Фильтр страниц для проверки")
+        self.issue_filter.setToolTip("Выбирает страницы для проверки. При сохранении в PDF и CSV войдут все страницы.")
+        for key, title in FILTERS:
+            self.issue_filter.addItem(f"{title} (0)", key)
+        self.filtered_pages = {}
+        self.issue_filter.currentIndexChanged.connect(self.apply_filter)
+        list_layout.addWidget(self.issue_filter)
+        list_layout.addWidget(self.table, 1)
+        split.addWidget(list_panel)
         right = QWidget()
         rv = QVBoxLayout(right)
         rv.setContentsMargins(0, 0, 0, 0)
@@ -207,6 +221,8 @@ class SortTab(QWidget, UndoMixin):
         self.loader.ready.connect(self.thumb_ready)
         with QSignalBlocker(self.direction):
             self.direction.setCurrentIndex(0)
+        with QSignalBlocker(self.issue_filter):
+            self.issue_filter.setCurrentIndex(0)
         self._fill(list(range(len(self.doc))), sorting.guess_all(self.doc), preserve=False)
         self.reset_undo()
 
@@ -235,7 +251,8 @@ class SortTab(QWidget, UndoMixin):
     def request_thumbs(self, *_):
         if self.loader:
             rows = visible_rows(self.table)
-            self.loader.request([self.table.item(r, 0).data(Qt.UserRole) for r in rows if self.table.item(r, 0)])
+            self.loader.request([self.table.item(r, 0).data(Qt.UserRole) for r in rows
+                                 if not self.table.isRowHidden(r) and self.table.item(r, 0)])
 
     def thumb_ready(self, path, p, img):
         if path != self.path:
@@ -405,8 +422,12 @@ class SortTab(QWidget, UndoMixin):
                         self.btn_rot, self.btn_save, self.btn_csv):
             control.setEnabled(self.doc is not None)
         self.btn_recognize.setEnabled(self.doc is not None and self._reading is None)
-        self.btn_next.setEnabled(bool(self.issue_pages))
+        filter_key = self.issue_filter.currentData()
+        self.issue_filter.setEnabled(self.doc is not None)
+        self.btn_next.setEnabled(bool(self.issue_pages if filter_key == "all" else self.filtered_pages.get(filter_key)))
         item = self.table.item(self.table.currentRow(), 0)
+        self.btn_left.setEnabled(item is not None)
+        self.btn_rot.setEnabled(item is not None)
         self.btn_confirm.setEnabled(item is not None and item.data(Qt.UserRole) in self.unsure)
 
     def confirm_number(self):
@@ -420,7 +441,7 @@ class SortTab(QWidget, UndoMixin):
         count = self.table.rowCount()
         for offset in range(1, count + 1):
             row = (self.table.currentRow() + offset) % count
-            if self.table.item(row, 0).data(Qt.UserRole) in self.issue_pages:
+            if not self.table.isRowHidden(row) and self.table.item(row, 0).data(Qt.UserRole) in self.issue_pages:
                 self.table.setCurrentCell(row, 1)
                 self.table.scrollToItem(self.table.currentItem())
                 self.table.setFocus()
@@ -494,7 +515,16 @@ class SortTab(QWidget, UndoMixin):
             return
         vals = self.values_by_page()
         dup = sorting.duplicates(vals)
-        self.issue_pages = set()
+        self.filtered_pages = {
+            "missing": {p for p, value in enumerate(vals) if not value},
+            "duplicate": {p for p, value in enumerate(vals) if value in dup},
+            "unsure": self.unsure,
+        }
+        self.issue_pages = set().union(*self.filtered_pages.values())
+        with QSignalBlocker(self.issue_filter):
+            for index, (key, title) in enumerate(FILTERS):
+                count = len(vals) if key == "all" else len(self.filtered_pages[key])
+                self.issue_filter.setItemText(index, f"{title} ({count})")
         self.table.blockSignals(True)
         for r in range(self.table.rowCount()):
             p = self.table.item(r, 0).data(Qt.UserRole)
@@ -506,8 +536,6 @@ class SortTab(QWidget, UndoMixin):
                 note, color = "ПОВТОР", style.mark("#ffcdd2")
             elif p in self.unsure:
                 note, color = "проверьте (распознано неуверенно)", style.mark("#ffcc80")
-            if note:
-                self.issue_pages.add(p)
             for c in (1, 2):
                 self.table.item(r, c).setBackground(color)
             if self.tpl_names.get(p):
@@ -516,12 +544,36 @@ class SortTab(QWidget, UndoMixin):
             self.table.item(r, 1).setToolTip(v)
             self.table.item(r, 2).setToolTip(note)
         self.table.blockSignals(False)
-        empty = sum(1 for v in vals if not v)
-        self.sync_actions()
+        empty = len(self.filtered_pages["missing"])
+        self.apply_filter()
         self.stat.setToolTip(", ".join(sorted(dup, key=sorting.apt_key)))
         shown = sorted(dup, key=sorting.apt_key)[:4]
         self.stat.setText(f"Страниц: {len(vals)}   без номера: {empty}   повторы: "
                           f"{', '.join(shown) or 'нет'}" + (f" и ещё {len(dup) - len(shown)}" if len(dup) > len(shown) else ""))
+
+    def apply_filter(self, *_):
+        if not self.doc:
+            return
+        selected = self.table.currentRow()
+        allowed = self.filtered_pages.get(self.issue_filter.currentData())
+        visible = []
+        with QSignalBlocker(self.table):
+            for row in range(self.table.rowCount()):
+                page = self.table.item(row, 0).data(Qt.UserRole)
+                show = allowed is None or page in allowed
+                self.table.setRowHidden(row, not show)
+                if show:
+                    visible.append(row)
+        if selected not in visible:
+            if visible:
+                row = next((r for r in visible if r >= selected), visible[0])
+                self.table.setCurrentCell(row, 1)
+                self.table.scrollToItem(self.table.currentItem())
+            else:
+                self.table.setCurrentCell(-1, -1)
+                self.view.show_message("Нет страниц для проверки по этому фильтру.")
+        self.sync_actions()
+        self.request_thumbs()
 
     def sort_table(self):
         if not self.doc:

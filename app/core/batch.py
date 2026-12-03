@@ -4,11 +4,12 @@ from __future__ import annotations
 import os
 import sys
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Optional, Sequence
 
 from . import signatures as sig
 from . import templates as tp
+from .intake import ensure_pdf_path, opened_from
 from .logsetup import log
 from .pdfutil import NRect, PdfError, open_pdf, windows_name_problem
 
@@ -65,7 +66,7 @@ def path_key(path: str):
 def check_items(items: Sequence[BatchItem], *, check_files=True, pair_numbers=None) -> list[str]:
     """Ошибки до запуска: совпадающие выходные файлы, выход = вход, нет файлов."""
     errs = []
-    inputs = {path_key(p) for it in items for p in (it.acts_path, it.receipts_path)}
+    inputs = {path_key(path) for it in items for p in (it.acts_path, it.receipts_path) for path in (p, opened_from(p))}
     seen = {}
     for index, it in enumerate(items):
         k = pair_numbers[index] if pair_numbers is not None else index + 1
@@ -101,6 +102,8 @@ def build_job(it: BatchItem, temps: Sequence[tp.Template]) -> sig.TransferJob:
     mapping = (mapping + [None] * n_r)[:n_r]
     job = sig.TransferJob(it.acts_path, it.receipts_path, mapping)
     t = next((x for x in temps if x.name == it.template), None) if it.template else None
+    if it.template and t is None and it.reviewed_settings is None:
+        raise PdfError(f"Шаблон «{it.template}» не найден. Выберите другой шаблон для этой пары.")
     if t is not None:
         job.src_rect = t.src_rect or job.src_rect
         job.dst_rect = t.dst_rect or job.dst_rect
@@ -116,16 +119,22 @@ def build_job(it: BatchItem, temps: Sequence[tp.Template]) -> sig.TransferJob:
 
 
 def run_batch(items: Sequence[BatchItem], temps: Sequence[tp.Template] = (),
-              progress: Callable[[int, int], bool | None] | None = None, *, pair_numbers=None) -> list[dict]:
+              progress: Callable[[int, int], bool | None] | None = None, *, pair_numbers=None, on_result=None) -> list[dict]:
     """Обрабатывает пары по очереди. progress(сделано, всего) может вернуть False — отмена.
     Возвращает итог по каждой паре: status ok/error/cancelled/skipped, placed, blank, empty_ink, error."""
-    errs = check_items(items, pair_numbers=pair_numbers)
+    errs = check_items(items, check_files=False, pair_numbers=pair_numbers)
     if errs:
         raise ValueError("\n".join(errs))
     sizes = []
     for it in items:
-        with open_pdf(it.receipts_path) as r:
-            sizes.append(len(r))
+        try:
+            if it.receipts_path.lower().endswith(".pdf"):
+                with open_pdf(it.receipts_path) as r:
+                    sizes.append(len(r))
+            else:
+                sizes.append(1)    # восстановленная пара Office будет переведена перед её обработкой
+        except PdfError:
+            sizes.append(1)
     total, base = sum(sizes), 0
     results: list[dict] = []
     cancelled = False
@@ -137,12 +146,13 @@ def run_batch(items: Sequence[BatchItem], temps: Sequence[tp.Template] = (),
             continue
 
         def prog(i, n, base=base):
-            if progress and progress(base + i, total) is False:
+            if progress and progress(base + (sizes[k] * i // max(n, 1)), total) is False:
                 raise Cancelled()
 
         try:
             prog(0, 0)
-            job = build_job(it, temps)
+            ready = replace(it, acts_path=ensure_pdf_path(it.acts_path), receipts_path=ensure_pdf_path(it.receipts_path))
+            job = build_job(ready, temps)
             rep = sig.apply_transfer(job, it.out_path, progress=prog)
             res.update(placed=len(rep["placed"]), blank=rep["blank"], empty_ink=rep["empty_ink"])
         except Cancelled:
@@ -152,6 +162,8 @@ def run_batch(items: Sequence[BatchItem], temps: Sequence[tp.Template] = (),
             log.exception("Пакет: пара %d", k + 1)
             res["status"], res["error"] = "error", str(e)
         results.append(res)
+        if on_result is not None:
+            on_result(res)
         base += sizes[k]
     if progress and not cancelled:
         progress(total, total)

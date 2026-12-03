@@ -199,6 +199,7 @@ jobs:
     needs: [linux-tests, windows, macos]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
           pattern: PdfTool-*
@@ -208,5 +209,7 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: out/*
+          body_path: ${{ hashFiles(format('.github/release-notes/{0}.md', github.ref_name)) != '' && format('.github/release-notes/{0}.md', github.ref_name) || '' }}
+          generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
           make_latest: ${{ !contains(github.ref_name, '-') }}

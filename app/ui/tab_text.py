@@ -6,9 +6,9 @@ import re
 
 import pymupdf as pdf
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSignalBlocker, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainterPath, QPen, QPixmap, QShortcut
+from PySide6.QtGui import QColor, QIcon, QImage, QKeySequence, QPainterPath, QPen, QPixmap, QShortcut, QTransform
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
-                               QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+                               QDoubleSpinBox, QFileDialog, QFormLayout, QGraphicsView, QHBoxLayout, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QProgressDialog,
                                QPushButton, QSpinBox, QToolButton, QVBoxLayout, QWidget)
 
@@ -80,6 +80,7 @@ class TextView(PageView):
         self.start = None
         self._stroke = None
         self._ink_item = None
+        self.preview_item = None
         self.highlight = None
         self.current = None         # строка, выбранная с клавиатуры
         self.marks = []
@@ -97,6 +98,7 @@ class TextView(PageView):
         dpi = max(1, min(135, int(2200 * 72 / max(page.rect.width, page.rect.height))))
         self.set_page(page_pixmap(doc, number, dpi))
         self.page = page
+        self.preview_item = None
         self.start = None
         self._stroke = None
         self._ink_item = None
@@ -113,6 +115,27 @@ class TextView(PageView):
         w, h = self._size()
         sx, sy = w / self.page.rect.width, h / self.page.rect.height
         return QRectF(box.x0 * sx, box.y0 * sy, box.width * sx, box.height * sy)
+
+    def preview_scale(self):
+        return min(self._size()[0] / self.page.rect.width, self._size()[1] / self.page.rect.height)
+
+    def show_text_preview(self, image):
+        if self.preview_item is None:
+            self.preview_item = self.scene().addPixmap(QPixmap())
+            self.preview_item.setZValue(1.5)
+            self.preview_item.setTransformationMode(Qt.SmoothTransformation)
+        rgb = QImage(image.samples, image.width, image.height, image.stride, QImage.Format_RGB888).copy()
+        self.preview_item.setPixmap(QPixmap.fromImage(rgb))
+        self.preview_item.setOffset(image.x, image.y)
+        scale = self.preview_scale()
+        w, h = self._size()
+        self.preview_item.setTransform(QTransform.fromScale(w / self.page.rect.width / scale,
+                                                          h / self.page.rect.height / scale))
+
+    def clear_text_preview(self):
+        if self.preview_item is not None:
+            self.scene().removeItem(self.preview_item)
+            self.preview_item = None
 
     def mark(self, rects):
         """Подсветка уже изменённых мест текущей страницы."""
@@ -204,12 +227,15 @@ class TextView(PageView):
             self._ink_item.setPen(pen)
         self._ink_item.setBrush(self.pen_color if len(pts) == 1 else Qt.NoBrush)
 
-    def outline(self, rect=None):
+    def outline(self, rect=None, overflow=False):
         if self.highlight is None:
             return
         if rect is None:
             self.highlight.hide()
             return
+        pen = self.highlight.pen()
+        pen.setColor(QColor("#c63730" if overflow else "#0879db"))
+        self.highlight.setPen(pen)
         self.highlight.setRect(self.scene_rect(rect))
         self.highlight.show()
 
@@ -287,6 +313,56 @@ class TextView(PageView):
         super().mouseReleaseEvent(event)
 
 
+class EditablePage(QGraphicsView):
+    """Фрагмент той же сцены PDF с единственным полем ввода рядом с редактируемым местом."""
+
+    def __init__(self, source, area, field, single_line):
+        super().__init__(source.scene())
+        self.source = source
+        self.area = area
+        self.field = field
+        self.setRenderHints(source.renderHints())
+        self.setInteractive(False)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setAccessibleName("Правка на странице")
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setMinimumSize(250, 160)
+        self.setBackgroundBrush(QColor(style.colors()["page"]))
+        field.setParent(self.viewport())
+        field.setAccessibleName("Текст на странице")
+        field.setPlaceholderText("Введите текст")
+        field.setFixedHeight(field.fontMetrics().lineSpacing() * (1 if single_line else 3) + 18)
+        field.show()
+        self.setFocusProxy(field)
+
+    def position_field(self):
+        if self.source.page is None:
+            return
+        box = self.source.scene_rect(self.area)
+        w, h = self.viewport().width(), self.viewport().height()
+        # Разместить полный результат набора и каретку в одном поле зрения.
+        scale = max(.01, min(1.25, (w - 24) / max(1, box.width()),
+                             (h - self.field.height() - 24) / max(1, box.height())))
+        self.setTransform(QTransform.fromScale(scale, scale))
+        self.centerOn(box.center() + QPointF(0, self.field.height() / (2 * scale)))
+        visible = self.mapFromScene(box).boundingRect()
+        width = min(max(180, visible.width() + 16), max(1, w - 12))
+        left = max(6, min(visible.left(), w - width - 6))
+        top = visible.bottom() + 4
+        if top + self.field.height() > h - 4:
+            top = max(4, visible.top() - self.field.height() - 4)
+        self.field.setGeometry(left, top, width, self.field.height())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.position_field()
+
+    def wheelEvent(self, event):
+        # Во время набора выделение и каретка остаются вместе.
+        event.ignore()
+
+
 class EditDialog(QDialog):
     def __init__(self, tab, target):
         super().__init__(tab)
@@ -295,16 +371,20 @@ class EditDialog(QDialog):
         self.setWindowTitle(MODES[mode][0])
         self.resize(500, 360)
         layout = QVBoxLayout(self)
-        form = QFormLayout()
-        layout.addLayout(form)
+        options = QWidget()
+        form = QFormLayout(options)
+        form.setContentsMargins(0, 0, 0, 0)
         self.input = QPlainTextEdit(self)
         self.choice = None
         self.checkbox = None
         self.custom_fonts = {}
         self.advance = 0            # после «Применить»: 1 — следующая строка, -1 — предыдущая
         self.original_value = None
+        self.preview = None
+        self.text_rect = None
         self.color = QColor.fromRgb(0xff000000 | target.color)
         if mode == "field":
+            layout.addWidget(options)
             field = next((w for w in tab.view.page.widgets() if w.field_name == target.text and
                           w.rect == pdf.Rect(target.rect)), None)
             if field is None:
@@ -335,17 +415,25 @@ class EditDialog(QDialog):
                                   if pdf.Rect(target.rect).contains(pdf.Rect(t.rect)))
             self.original_value = value
             self.input.setPlainText(value)
-            form.addRow("Текст", self.input)
+            self.page_editor = EditablePage(tab.view, target.rect, self.input, mode == "line")
+            layout.addWidget(self.page_editor, 1)
+            self.resize(620, 420)
             if mode == "line":
-                # Одна строка: компактное поле, Enter применяет, Tab — к следующей строке.
-                metrics = self.input.fontMetrics()
-                self.input.setFixedHeight(metrics.lineSpacing() * 2 + 14)
                 self.input.setTabChangesFocus(False)
                 self.input.installEventFilter(self)
                 self.input.moveCursor(self.input.textCursor().MoveOperation.End)
-                self.resize(520, 300)
+            row = QHBoxLayout()
+            self.options_toggle = big_button("Параметры текста", tip="Шрифт, размер, цвет и выравнивание")
+            self.options_toggle.setCheckable(True)
+            self.options_toggle.toggled.connect(options.setVisible)
+            row.addWidget(self.options_toggle)
             if mode == "scan":
-                form.addRow(big_button("Распознать русский и английский текст", self.recognize))
+                row.addWidget(big_button("Распознать текст", self.recognize,
+                                         tip="Распознать русский и английский текст в рамке"))
+            row.addStretch(1)
+            layout.addLayout(row)
+            layout.addWidget(options)
+            options.hide()
             self.font = QComboBox()
             if mode == "line":
                 self.font.addItem("Как в документе", "Как в документе")
@@ -377,9 +465,22 @@ class EditDialog(QDialog):
             self.font_hint = QLabel()
             self.font_hint.setWordWrap(True)
             layout.addWidget(self.font_hint)
-            self.font.currentIndexChanged.connect(self.show_font)
-            self.input.textChanged.connect(self.show_font)
-            self.show_font()
+            self.preview_timer = QTimer(self, singleShot=True, interval=160)
+            self.preview_timer.timeout.connect(self.refresh_preview)
+            for signal in (self.font.currentIndexChanged, self.size.valueChanged,
+                           self.align.currentIndexChanged, self.input.textChanged):
+                signal.connect(lambda *_: self.preview_timer.start())
+            self.preview_timer.start()
+            self.fit_button = big_button("Уместить текст", self.fit_text,
+                                         tip="Подобрать размер шрифта для этой рамки")
+            self.expand_button = big_button("Расширить рамку", self.expand_frame,
+                                            tip="Увеличить область набора с сохранением размера шрифта")
+            fixes = QHBoxLayout()
+            fixes.addWidget(self.fit_button)
+            fixes.addWidget(self.expand_button)
+            layout.addLayout(fixes)
+            self.fit_button.setEnabled(False)
+            self.expand_button.setEnabled(False)
         if mode in ("line", "field") and self.checkbox is None:
             keys = QLabel(EDIT_KEYS)
             keys.setWordWrap(True)
@@ -395,7 +496,7 @@ class EditDialog(QDialog):
         self.message.setWordWrap(True)
         layout.addWidget(self.message)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        apply_button = buttons.button(QDialogButtonBox.Ok)
+        self.apply_button = apply_button = buttons.button(QDialogButtonBox.Ok)
         apply_button.setText("Применить")
         apply_button.setProperty("kind", "primary")
         apply_button.setDefault(True)
@@ -403,6 +504,8 @@ class EditDialog(QDialog):
         buttons.accepted.connect(self.submit)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        if mode != "field":
+            self.input.setFocus()
 
     def eventFilter(self, obj, event):
         if event.type() == QEvent.KeyPress:
@@ -438,14 +541,60 @@ class EditDialog(QDialog):
             index = self.font.count() - 1
         self.font.setCurrentIndex(index)
 
-    def show_font(self):
-        edit = editor.Edit(self.tab.number, self.tab.mode.currentData(), self.target, self.input.toPlainText(),
-                           self.font.currentData(), font_data=self.custom_fonts.get(self.font.currentData()))
+    def current_edit(self):
+        size = self.target.size if self.size.value() == self.initial_size else self.size.value()
+        return editor.Edit(self.tab.number, self.tab.mode.currentData(), self.target, self.input.toPlainText(),
+                           self.font.currentData(), size, self.color.rgb() & 0xffffff, self.align.currentIndex(),
+                           self.custom_fonts.get(self.font.currentData()), text_rect=self.text_rect)
+
+    def refresh_preview(self):
+        self.preview_timer.stop()
+        edit = self.current_edit()
+        view = self.tab.view
+        valid = False
+        overflow = False
+        area = edit.text_rect or edit.target.rect
         try:
-            actual, _, _ = editor.choose_font(self.tab.view.page, edit)
-            self.font_hint.setText(f"Шрифт в сохранённом PDF — {actual.name}")
+            if self.preview is None:
+                self.preview = editor.TextPreview(view.page, edit)
+            scale = view.preview_scale()
+            pix, font = self.preview.render(edit, scale)
+            view.show_text_preview(pix)
+            area = tuple(pdf.Rect(*(v / scale for v in pix.irect)) * view.page.derotation_matrix)
+            self.font_hint.setText(f"Шрифт в PDF — {font}")
+            valid = True
+        except Exception as exc:
+            overflow = isinstance(exc, editor.TextOverflow)
+            self.font_hint.setText(human_error(exc))
+            view.clear_text_preview()
+        view.outline(edit.text_rect or edit.target.rect, overflow=overflow)
+        self.page_editor.area = area
+        self.page_editor.position_field()
+        self.fit_button.setEnabled(overflow)
+        self.expand_button.setEnabled(overflow)
+        self.apply_button.setEnabled(valid)
+
+    def fit_text(self):
+        try:
+            self.size.setValue(self.preview.fit_size(self.current_edit()))
+            self.refresh_preview()
         except PdfError as exc:
             self.font_hint.setText(str(exc))
+
+    def expand_frame(self):
+        try:
+            self.text_rect = self.preview.expand_box(self.current_edit())
+            self.refresh_preview()
+        except PdfError as exc:
+            self.font_hint.setText(str(exc))
+
+    def done(self, result):
+        if hasattr(self, "preview_timer"):
+            self.preview_timer.stop()
+            self.tab.view.clear_text_preview()
+            self.tab.view.outline()
+            self.preview = None
+        super().done(result)
 
     def update_color(self):
         chip = QPixmap(18, 18)
@@ -460,6 +609,7 @@ class EditDialog(QDialog):
         if color.isValid():
             self.color = color
             self.update_color()
+            self.preview_timer.start()
 
     def recognize(self):
         try:
@@ -483,15 +633,13 @@ class EditDialog(QDialog):
                 return
             edit = editor.Edit(tab.number, mode, self.target, value)
         else:
-            size = self.target.size if self.size.value() == self.initial_size else self.size.value()
+            edit = self.current_edit()
+            size = edit.size
             if (mode == "line" and value == self.original_value and self.font.currentData() == "Как в документе"
                     and size == self.target.size and self.color.rgb() & 0xffffff == self.target.color
-                    and self.align.currentIndex() == 0):
+                    and self.align.currentIndex() == 0 and self.text_rect is None):
                 self.accept()
                 return
-            edit = editor.Edit(tab.number, mode, self.target, value, self.font.currentData(),
-                               size, self.color.rgb() & 0xffffff, self.align.currentIndex(),
-                               self.custom_fonts.get(self.font.currentData()))
         try:
             tab.change([edit])
         except Exception as exc:
@@ -787,7 +935,7 @@ class TextTab(QWidget, UndoMixin):
         self.hint.setText(hint if ready else "")
         self.view.outline()
         if ready:
-            self.view.mark([edit.target.rect for edit in self.edits if edit.page == self.number])
+            self.view.mark([edit.text_rect or edit.target.rect for edit in self.edits if edit.page == self.number])
         self.refresh_steps()
 
     def refresh_steps(self):

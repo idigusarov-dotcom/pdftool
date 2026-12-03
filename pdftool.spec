@@ -2,10 +2,20 @@
 # Сборка: pyinstaller pdftool.spec
 #   Windows -> dist/PdfTool.exe (один файл)
 #   macOS   -> dist/PdfTool.app (папка-приложение; в .dmg её упаковывает tools/make_dmg.sh)
+import json
 import os
 import re
 import sys
 
+from pathlib import Path
+
+root = Path(SPECPATH)
+sys.path.insert(0, str(root))
+from app.build_info import package_info
+
+build_file = Path(workpath) / "build.json"
+build_file.parent.mkdir(parents=True, exist_ok=True)
+build_file.write_text(json.dumps(package_info(root), ensure_ascii=False), encoding="utf-8")
 IS_MAC = sys.platform == "darwin"
 VERSION = re.search(r'__version__ = "([^"]+)"', open(os.path.join("app", "__init__.py"), encoding="utf-8").read()).group(1)
 SHORT_VERSION = re.match(r"\d+(\.\d+)*", VERSION).group(0)      # 1.4.0-beta1 -> 1.4.0 (так требует macOS)
@@ -14,11 +24,12 @@ a = Analysis(
     ["run.py"],
     pathex=["."],
     hiddenimports=["pymupdf", "PySide6.QtSvg"],
-    datas=[("app/core/models/digits_cnn.npz", "app/core/models"),
+    datas=[(str(build_file), "app"),
+           ("app/core/models/digits_cnn.npz", "app/core/models"),
            ("app/core/models/tessdata", "app/core/models/tessdata"),
            ("app/ui/assets/fonts", "app/ui/assets/fonts"),
            ("app/ui/assets/icons", "app/ui/assets/icons")],
-    excludes=["tkinter", "matplotlib", "scipy", "pandas", "PySide6.QtNetwork", "PySide6.QtQml",
+    excludes=["tkinter", "matplotlib", "scipy", "pandas", "PySide6.QtQml",
               "PySide6.QtQuick", "PySide6.QtWebEngineCore", "PySide6.QtMultimedia", "PySide6.Qt3DCore", "pytest",
               "pymupdf.layout", "pymupdf4llm", "onnxruntime", "cv2"],
     noarchive=False,

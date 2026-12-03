@@ -13,13 +13,13 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QDialogBut
 
 from ..core import batch, compress
 from ..core import templates as tp
-from ..core.intake import OPEN_FILTER, ensure_pdf_path, file_label, is_supported, opened_from
-from ..core.pdfutil import PdfError, open_pdf, safe_output_path
-from . import style
+from ..core.intake import OPEN_FILTER, file_label, is_supported, opened_from
+from ..core.pdfutil import Cancelled, PdfError, open_pdf, safe_output_path
+from . import batch_queue, style
 from .infra import UndoMixin, last_dir, remember_dir, run_task
 from .templbar import NONE
 from .chrome import DropZone, ScreenHeader
-from .widgets import ask_open_pdf, big_button, error, info, open_folder, progress_window
+from .widgets import ask_open_pdf, big_button, error, info, open_folder, prepare_document, progress_window
 
 HELP = ("Пакетный режим: добавьте несколько пар (PDF-источник + PDF назначения), выберите для каждой шаблон страниц "
         "и имя результата. Сопоставление по умолчанию — по порядку страниц; чтобы проверить и исправить его, "
@@ -111,7 +111,9 @@ class PairFilesDialog(QDialog):
             ready = []
             for path in paths:
                 try:
-                    ready.append(ensure_pdf_path(path))
+                    ready.append(prepare_document(self, path))
+                except Cancelled:
+                    return
                 except PdfError as exc:
                     error(self, str(exc))
             self.append_files(ready)
@@ -223,6 +225,20 @@ class BatchTab(QWidget, UndoMixin):
         bottom.addWidget(self.btn_run)
         lay.addLayout(bottom)
         self._filling = False
+        self.queue_notice = ""
+        self._queue_saved = True
+        try:
+            self.items, self.last_results = batch_queue.load()
+            self.status = [""] * len(self.items)
+            for result in self.last_results:
+                self.status[result["pair"]] = self.describe(result)
+            if self.items:
+                self.fill()
+                remaining = self.remaining_rows()
+                self.table.setCurrentCell(remaining[0] if remaining else 0, C_ACTS)
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+            self.items, self.last_results, self.status = [], [], []
+            self.queue_notice = "Сохранённую очередь не удалось прочитать. Добавьте пары заново."
         self.reset_undo()
         self.table.currentCellChanged.connect(self.sync_actions)
         self.sync_actions()
@@ -246,6 +262,7 @@ class BatchTab(QWidget, UndoMixin):
 
     def _set_running(self, on: bool):
         self.running = on
+        self.header.state_changed.emit()
         self.table.setEnabled(not on)
         self.dz.setEnabled(not on)
         self.btn_cancel.setEnabled(on)
@@ -271,6 +288,8 @@ class BatchTab(QWidget, UndoMixin):
         completed = sum(r["status"] == "ok" for r in self.last_results)
         self.queue_label.setText(f"Пар в очереди: {len(self.items)} · Файлов создано: {completed}"
                                  if self.items else "Добавьте пары: PDF-источник и PDF назначения.")
+        if self.queue_notice:
+            self.queue_label.setText(self.queue_notice)
         self.bar.setVisible(self.running)
         self.btn_cancel.setVisible(self.running)
 
@@ -283,9 +302,11 @@ class BatchTab(QWidget, UndoMixin):
         ok, bad = [], []
         for p in paths:
             try:
-                pdf_path = ensure_pdf_path(p)
+                pdf_path = prepare_document(self, p)
                 open_pdf(pdf_path).close()
                 ok.append(pdf_path)
+            except Cancelled:
+                return []
             except PdfError as e:
                 bad.append(str(e))
         if bad:
@@ -389,6 +410,18 @@ class BatchTab(QWidget, UndoMixin):
         ]
 
     # ---------- Ctrl+Z ----------
+    def _save_queue(self):
+        self._queue_saved = batch_queue.store(batch_queue.pack_items(self.items), self.last_results)
+        self.queue_notice = "" if self._queue_saved else "Не удалось сохранить очередь на этом компьютере."
+        self.sync_actions()
+
+    def commit(self, text="изменение"):
+        super().commit(text)
+        self._save_queue()
+
+    def is_dirty(self):
+        return not self._queue_saved
+
     def get_state(self):
         return copy.deepcopy(self.items)
 
@@ -406,6 +439,7 @@ class BatchTab(QWidget, UndoMixin):
                 self.last_results.append(dict(res, pair=row))
                 self.status[row] = old_status[old_row]
         self.fill()
+        self._save_queue()
 
     # ---------- таблица ----------
     def _ro(self, text, tip=""):
@@ -431,6 +465,8 @@ class BatchTab(QWidget, UndoMixin):
             cb.clear()
             cb.addItem(NONE)
             cb.addItems(names)
+            if it.template and it.template not in names:
+                cb.addItem(it.template)
             cb.setCurrentIndex(max(0, cb.findText(it.template or NONE)))
             cb.blockSignals(False)
             out = QTableWidgetItem(it.out_path)
@@ -544,8 +580,9 @@ class BatchTab(QWidget, UndoMixin):
             return error(self, "Выберите пару в таблице.")
         st = self.sign.export_pair()
         it = self.items[r]
-        if it is not self._review_item or not st or os.path.abspath(st["acts"]) != os.path.abspath(it.acts_path) or \
-                os.path.abspath(st["receipts"]) != os.path.abspath(it.receipts_path):
+        if (it is not self._review_item or not st
+                or batch.path_key(opened_from(st["acts"])) != batch.path_key(opened_from(it.acts_path))
+                or batch.path_key(opened_from(st["receipts"])) != batch.path_key(opened_from(it.receipts_path))):
             return error(self, "На экране «Перенос областей» открыта другая пара файлов. "
                                "Нажмите «Проверить пару» для этой пары.")
         it.mapping = st["mapping"]
@@ -588,6 +625,17 @@ class BatchTab(QWidget, UndoMixin):
         self._set_running(True)
         self.bar.setValue(0)
 
+        records = batch_queue.pack_items(self.items)
+        retained = {r["pair"]: r for r in self.last_results if r["pair"] not in rows}
+
+        def checkpoint(result):
+            # Вызывается рабочим потоком после записи PDF, даже при закрытии окна.
+            if result["status"] == "ok":
+                result["output_stamp"] = batch_queue.file_stamp(result["out"])
+            row = rows[result["pair"]]
+            retained[row] = dict(result, pair=row)
+            batch_queue.store(records, list(retained.values()))
+
         def done(results):
             self.task = None
             previous = [res for res in self.last_results if res["pair"] not in rows]
@@ -597,6 +645,7 @@ class BatchTab(QWidget, UndoMixin):
             self.last_results = sorted(previous + results, key=lambda r: r["pair"])
             self._set_running(False)
             self.fill()
+            self._save_queue()
             self.show_summary(self.last_results)
 
         def fail(msg):
@@ -604,7 +653,8 @@ class BatchTab(QWidget, UndoMixin):
             self._set_running(False)
             error(self, "Нельзя начать обработку: " + msg)
 
-        self.task = run_task(lambda prog: batch.run_batch(items, temps, prog, pair_numbers=[row + 1 for row in rows]), done, fail,
+        self.task = run_task(lambda prog: batch.run_batch(items, temps, prog, pair_numbers=[row + 1 for row in rows],
+                                                          on_result=checkpoint), done, fail,
                              lambda i, n: self.bar.setValue(int(100 * i / max(n, 1))))
 
     def cancel(self):

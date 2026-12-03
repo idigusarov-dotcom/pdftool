@@ -53,6 +53,15 @@ def run(out_dir: str) -> int:
     from .main import MainWindow, setup_app
     from .ui import style
 
+    def build_and_tls():
+        from PySide6.QtNetwork import QSslSocket
+        from .build_info import installed_info
+        build = installed_info()
+        assert build.get("id") and build.get("date"), "не найдена информация о сборке"
+        assert QSslSocket.supportsSsl(), "не загрузился модуль HTTPS для проверки обновлений"
+        return build
+    check("номер сборки и поддержка HTTPS", build_and_tls)
+
     def assets():
         fonts = [style.asset("fonts", f) for f in ("Inter-Regular.ttf", "Inter-Medium.ttf", "Inter-SemiBold.ttf")]
         missing = [f for f in fonts if not os.path.isfile(f)]
@@ -137,6 +146,17 @@ def run(out_dir: str) -> int:
             assert textedit.recognize(page, (55, 72, 310, 120)).strip() == "Проверка текста"
         return os.path.basename(result)
     check("редактор текста и автономное распознавание", text_editor)
+
+    def import_csv():
+        from .ui.widgets import prepare_document
+        import pymupdf
+        path = os.path.join(work, "Таблица с пробелами.csv")
+        with open(path, "w", encoding="utf-8") as file:
+            file.write("Номер,Площадь\n15,30\n")
+        with pymupdf.open(prepare_document(None, path)) as converted:
+            assert "15" in converted[0].get_text(), "преобразованный PDF не содержит ячейку"
+            return converted.page_count
+    check("импорт CSV отдельным процессом", import_csv)
 
     def window():
         from .ui.infra import settings

@@ -248,19 +248,26 @@ class progress_window:
         return False
 
 
+def prepare_document(parent: QWidget, path: str) -> str:
+    from ..core.intake import ensure_pdf_path
+    from .import_process import convert_in_background
+    return ensure_pdf_path(path, converter=lambda source, dest: convert_in_background(parent, source, dest))
+
+
 def open_document(parent: QWidget, path: str):
     """(путь PDF, документ) или (None, None).
 
     Word, Excel, PowerPoint, текст и картинки сначала становятся PDF. Исходный файл не меняется.
     Если файл нельзя открыть — понятное уведомление."""
-    from ..core.intake import ensure_pdf_path
     from ..core.logsetup import log
-    from ..core.pdfutil import PdfError, open_pdf
+    from ..core.pdfutil import Cancelled, PdfError, open_pdf
     if not path:
         return None, None
     try:
-        pdf_path = ensure_pdf_path(path)
+        pdf_path = prepare_document(parent, path)
         return pdf_path, open_pdf(pdf_path)
+    except Cancelled:
+        return None, None
     except PdfError as e:
         log.warning("Не открылся %s: %s", path, e)
         error(parent, str(e))

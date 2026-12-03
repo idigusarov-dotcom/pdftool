@@ -155,17 +155,17 @@ def check_page(doc: pymupdf.Document, index: int, name: str = "") -> None:
 MAX_RENDER_SIDE = 8000   # px: страница 5×5 м при 200 dpi иначе съедала бы гигабайты памяти
 
 
-def render_page(doc: pymupdf.Document, index: int, dpi: int = 150) -> np.ndarray:
+def render_page(doc: pymupdf.Document, index: int, dpi: int = 150, *, max_side: int = MAX_RENDER_SIDE) -> np.ndarray:
     """Растр страницы как RGB-массив (H, W, 3) uint8.
     Огромные страницы рендерятся мельче: длинная сторона не больше MAX_RENDER_SIDE пикселей
     (все вызывающие работают в долях страницы, поэтому точный dpi им не важен)."""
     page = doc[index]
     zoom = dpi / 72.0
     side = max(page.rect.width, page.rect.height) * zoom
-    if side > MAX_RENDER_SIDE:
-        zoom *= MAX_RENDER_SIDE / side
+    if side > max_side:
+        zoom *= max_side / side
     pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False, colorspace=pymupdf.csRGB)
-    arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+    arr = np.frombuffer(pix.samples_mv, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
     return arr[..., :3].copy()
 
 
@@ -260,7 +260,14 @@ def insert_png(page: pymupdf.Page, display_rect: pymupdf.Rect, png: bytes, mask:
     rot = page.rotation % 360
     target = display_rect * page.derotation_matrix if rot else display_rect
     uncover(page, target)
-    xref = page.insert_image(target, stream=png, mask=mask, keep_proportion=False, overlay=True, rotate=rot)
+    # В повёрнутой системе MuPDF игнорирует смещение CropBox при вставке изображения.
+    if rot:
+        page.set_rotation(0)
+    try:
+        xref = page.insert_image(target, stream=png, mask=mask, keep_proportion=False, overlay=True, rotate=rot)
+    finally:
+        if rot:
+            page.set_rotation(rot)
     if mask is not None:
         _smask_device_gray(page.parent, xref)
 

@@ -100,6 +100,7 @@ class MainWindow(QMainWindow):
         self.home = HomePage()
         self.home.chosen.connect(self.open_task)
         self.home.open_clicked.connect(self.choose_files)
+        self.home.btn_drafts.clicked.connect(self.open_drafts)
         self.home.files.connect(self.open_files)
 
         # Каркас как в приложениях macOS: слева боковая панель на всю высоту (название, разделы),
@@ -128,8 +129,10 @@ class MainWindow(QMainWindow):
         if IS_MAC:
             self._build_menubar()
             self.macify()
-        self._step_timer = QTimer(self, interval=400, timeout=self.refresh_steps)
-        self._step_timer.start()
+        self._step_timer = QTimer(self, singleShot=True, timeout=self.refresh_steps)
+        for tab in self.all_tabs():
+            tab.undo_stack.indexChanged.connect(self.schedule_refresh)
+            tab.header.state_changed.connect(self.schedule_refresh)
         self._build_workspaces()
         self.resize(1366, 768)
         self.show_screen(self.home)
@@ -150,6 +153,7 @@ class MainWindow(QMainWindow):
         m = QMenu(self)
         m.addAction("Тёмная / светлая тема", self.toggle_theme)
         m.addAction("Открыть папку с логами", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(log_dir())))
+        m.addAction("Локальные черновики…", self.open_drafts)
         m.addAction("Справка", lambda: self.show_screen(self.helppage))
         m.addAction("Оформление…", self.preferences)
         m.addAction("О программе", self.about)
@@ -376,6 +380,7 @@ class MainWindow(QMainWindow):
         app_m = mb.addMenu("Файл")
         app_m.addAction(self.open_action)
         app_m.addAction(self.save_action)
+        app_m.addAction("Локальные черновики…", self.open_drafts)
         a = app_m.addAction("О программе «PDF-помощник»", self.about)
         a.setMenuRole(QAction.AboutRole)
         a = app_m.addAction("Настройки…", self.preferences)
@@ -461,6 +466,10 @@ class MainWindow(QMainWindow):
         if key == "help":
             self.helppage.refresh()
         QTimer.singleShot(300, self, lambda: self.offer_tour(key))
+
+    def schedule_refresh(self, *_):
+        if isValid(self._step_timer):
+            self._step_timer.start(0)
 
     def refresh_steps(self):
         self.refresh_workspaces()
@@ -718,10 +727,15 @@ class MainWindow(QMainWindow):
             bar.reload()
         self.batch.refresh_templates()
 
+    def open_drafts(self):
+        from .ui.draft_editor import DraftLibrary
+        dialog = DraftLibrary(self)
+        dialog.exec()
+        dialog.deleteLater()
+
     def about(self):
-        QMessageBox.about(self, "О программе", f"{DISPLAY_NAME}\nВерсия {__version__}\n\n"
-                          f"Журнал: {log_file() or 'недоступен'}\nПапка данных: {data_dir()}\n\n"
-                          "Шрифт Inter (SIL OFL 1.1), иконки Lucide (ISC).")
+        from .ui.updates import AboutDialog
+        AboutDialog(self).exec()
 
     def closeEvent(self, e):
         if self.batch.running:
@@ -748,7 +762,8 @@ class MainWindow(QMainWindow):
             if ans != QMessageBox.Yes:
                 e.ignore()
                 return
-        for tab in (self.pages, self.sort):
+        self._step_timer.stop()
+        for tab in (self.pages, self.sort, self.sign):
             if tab.loader is not None:
                 tab.loader.stop()
                 tab.loader = None
@@ -814,6 +829,9 @@ class PdfApp(QApplication):
             self._open_timer.start(0)
 
     def _open_pending(self):
+        if self.activeModalWidget() is not None:
+            self._open_timer.start(250)
+            return
         paths, self.pending = self.pending, []
         self.window.open_files(paths)
 

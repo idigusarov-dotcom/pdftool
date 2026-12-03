@@ -5,7 +5,7 @@ import hashlib
 import os
 import re
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 
 import pymupdf as pdf
@@ -44,6 +44,12 @@ class Edit:
     font_data: bytes | None = None
     # Линии «Рисовать» в режиме исправления скана: каждая — точки (x, y) без поворота страницы.
     strokes: tuple = ()
+    # При расширении меняется область набора, а удаляется только исходное выделение.
+    text_rect: tuple | None = None
+
+
+class TextOverflow(PdfError):
+    """Текст выходит за доступную область при заданном кегле."""
 
 
 def bounds(page):
@@ -223,7 +229,7 @@ def _place_upright(page, edit, font, size, others):
             or any(ink_disp.intersects((pdf.Rect(t.rect) * page.rotation_matrix).normalize())
                    for t in others
                    if not box.intersects((pdf.Rect(t.rect) * page.rotation_matrix).normalize()))):
-        raise PdfError("Текст не помещается. Уменьшите размер или выберите область для абзаца.")
+        raise TextOverflow("Текст не помещается. Уменьшите размер или выберите область для абзаца.")
     point = pdf.Point(x, y) * page.derotation_matrix
     ink = (ink_disp * page.derotation_matrix).normalize()
     return (point.x, point.y), ink
@@ -278,10 +284,32 @@ def apply(page, edit):
                 set_field(field, edit.text)
                 return
         raise PdfError("Поле формы изменилось.")
+    layout, areas, ink, name = prepare_text(page, edit)
+    shape = layout(page) if edit.text else None
+    if areas:
+        _protect(page, areas)
+        for a in areas:
+            page.add_redact_annot(a, fill=paper_color(page, a) if edit.mode == "scan" else False, cross_out=False)
+        jpegs = _jpeg_images(page) if edit.mode == "scan" else {}
+        page.apply_redactions(images=2 if edit.mode == "scan" else 0, graphics=0, text=0)
+        if jpegs:
+            _rejpeg_patched(page, jpegs)
+        if shape is not None:
+            shape = layout(page)
+    if shape is not None:
+        # белый фон поля формы или залитая аннотация иначе закрыли бы новый текст
+        uncover(page, ink)
+        shape.commit()
+    return name
+
+
+def prepare_text(page, edit, *, targets=None, font_info=None):
+    """Геометрия из исходной страницы; layout набирает тем же шрифтом на странице назначения."""
     r = pdf.Rect(edit.target.rect)
-    if r.is_empty or not bounds(page).contains(r):
+    box = pdf.Rect(edit.text_rect or r)
+    if r.is_empty or box.is_empty or not bounds(page).contains(r) or not bounds(page).contains(box):
         raise PdfError("Область выходит за страницу.")
-    font, buf, fontname = choose_font(page, edit)
+    font, buf, fontname = font_info or choose_font(page, edit)
     size = edit.size
     if not 1 <= size <= 400:
         raise PdfError("Размер текста должен быть от 1 до 400 пунктов.")
@@ -292,14 +320,14 @@ def apply(page, edit):
     if edit.mode == "line":
         if not edit.target.horizontal:
             raise PdfError("Для повёрнутой строки используйте выделение области.")
-        others = spans(page)
+        others = list(targets) if targets is not None else spans(page)
         if edit.target not in others:
             raise PdfError("Текст страницы изменился. Выберите строку заново.")
         others.remove(edit.target)
-        if page.rotation % 360 and tuple(edit.target.writing) != (1, 0):
+        if edit.text_rect is None and page.rotation % 360 and tuple(edit.target.writing) != (1, 0):
             text_at, ink = _place_upright(page, edit, font, size, others)
             text_rotate = page.rotation % 360
-        else:
+        elif edit.text_rect is None:
             left, right = line_limits(page, edit.target, others)
             width = font.text_length(edit.text, fontsize=size)
             x = (r.x0, (r.x0 + r.x1 - width) / 2, r.x1 - width)[edit.align]
@@ -308,52 +336,140 @@ def apply(page, edit):
             if ("\n" in edit.text or x < left - .1 or x + width > right + .1
                     or ink.y0 < 0 or ink.y1 > bounds(page).y1
                     or any(ink.intersects(pdf.Rect(t.rect)) for t in others if not r.intersects(pdf.Rect(t.rect)))):
-                raise PdfError("Текст не помещается. Уменьшите размер или выберите область для абзаца.")
+                raise TextOverflow("Текст не помещается. Уменьшите размер или выберите область для абзаца.")
             text_at = (x, y)
         areas = [pdf.Rect(cx-.02, cy-.02, cx+.02, cy+.02) for cx, cy in edit.target.cuts]
         if any(a.intersects(pdf.Rect(t.rect)) for t in others for a in areas):
             raise PdfError("В этой области строки перекрываются. Выделите область вручную.")
     elif edit.mode in ("block", "scan"):
         if edit.mode == "block" and any(r.intersects(pdf.Rect(t.rect)) and
-                                        not r.contains(pdf.Rect(t.rect)) for t in spans(page)):
+                                        not r.contains(pdf.Rect(t.rect)) for t in (targets if targets is not None else spans(page))):
             raise PdfError("Выделите строки абзаца целиком.")
         areas = [r]
     elif edit.mode != "add":
         raise PdfError("Неизвестная операция с текстом.")
 
+    if edit.text_rect and any(box.intersects(pdf.Rect(t.rect)) and not r.intersects(pdf.Rect(t.rect))
+                              for t in (targets if targets is not None else spans(page))):
+        raise TextOverflow("Расширенная рамка перекрывает соседний текст.")
+
     # После удаления текста MuPDF может пересоздать таблицу шрифтов страницы.
     if buf:
         fontname = "PT" + hashlib.sha256(buf).hexdigest()[:16]
 
-    def layout():
+    def layout(output):
         if buf:
-            page.insert_font(fontname=fontname, fontbuffer=buf)
-        shape = page.new_shape()
-        if edit.mode == "line":
+            output.insert_font(fontname=fontname, fontbuffer=buf)
+        shape = output.new_shape()
+        if text_at is not None:
             shape.insert_text(text_at, edit.text, fontname=fontname, fontsize=size, color=rgb,
                               rotate=text_rotate)
-        elif shape.insert_textbox(r, edit.text, fontname=fontname, fontsize=size,
+        elif shape.insert_textbox(box, edit.text, fontname=fontname, fontsize=size,
                                   color=rgb, align=edit.align, rotate=page.rotation) < 0:
-            raise PdfError("Текст не помещается в рамку. Увеличьте область или уменьшите размер.")
+            raise TextOverflow("Текст не помещается в рамку. Увеличьте область или уменьшите размер.")
         return shape
 
-    shape = layout() if edit.text else None
-    if areas:
-        _protect(page, areas)
-        for a in areas:
-            page.add_redact_annot(a, fill=paper_color(page, a) if edit.mode == "scan" else False, cross_out=False)
-        jpegs = _jpeg_images(page) if edit.mode == "scan" else {}
-        page.apply_redactions(images=2 if edit.mode == "scan" else 0, graphics=0, text=0)
-        if jpegs:
-            _rejpeg_patched(page, jpegs)
-        if shape is not None:
-            shape = layout()
-    if shape is not None:
-        # белый фон поля формы или залитая аннотация иначе закрыли бы новый текст
-        uncover(page, ink if edit.mode == "line" else r)
-        shape.commit()
-    return font.name
+    return layout, areas, ink if text_at is not None else box, font.name
 
+
+
+class TextPreview:
+    """Чистая копия одной страницы; скан очищается один раз за сеанс ввода."""
+
+    def __init__(self, source, edit):
+        self.source = source
+        self.targets = spans(source) if edit.mode in ("line", "block") else None
+        with pdf.open() as base:
+            base.insert_pdf(source.parent, from_page=source.number, to_page=source.number)
+            blank = replace(edit, text="", font="Inter", font_data=None)
+            _, areas, _, _ = prepare_text(source, blank, targets=self.targets)
+            if areas:
+                _protect(source, areas)  # копирование одной страницы исключает ссылки на другие страницы
+            apply(base[0], blank)
+            self.background = base.tobytes()
+
+    def render(self, edit, scale):
+        layout, _, ink, name = prepare_text(self.source, edit, targets=self.targets)
+        with pdf.open("pdf", self.background) as doc:
+            page = doc[0]
+            if edit.text:
+                shape = layout(page)
+                uncover(page, ink)
+                shape.commit()
+            clip = ((pdf.Rect(edit.target.rect) | ink) * page.rotation_matrix) + (-3, -3, 3, 3)
+            return page.get_pixmap(matrix=pdf.Matrix(scale, scale), clip=clip), name
+
+    def fit_size(self, edit):
+        # Ищем наибольший допустимый размер с точностью поля ввода 0,01 пт.
+        font_info = choose_font(self.source, edit)
+        with pdf.open("pdf", self.background) as doc:
+            page = doc[0]
+            low, high, best = 100, round(edit.size * 100), None
+            while low <= high:
+                mid = (low + high) // 2
+                candidate = replace(edit, size=mid / 100)
+                try:
+                    prepare_text(self.source, candidate, targets=self.targets, font_info=font_info)[0](page)
+                except TextOverflow:
+                    high = mid - 1
+                else:
+                    best, low = candidate.size, mid + 1
+        if best is None:
+            raise TextOverflow("Текст не помещается даже при размере 1 пт. Расширьте рамку.")
+        return best
+
+    def expand_box(self, edit):
+        # Ищем минимальное расширение вниз, затем вправо или по обеим осям в видимой ориентации.
+        src = self.source
+        box = pdf.Rect(edit.text_rect or edit.target.rect) * src.rotation_matrix
+        original = pdf.Rect(edit.target.rect)
+        if self.targets is None:
+            self.targets = spans(src)
+        font_info = choose_font(src, edit)
+        obstacles = [pdf.Rect(t.rect) * src.rotation_matrix for t in self.targets
+                     if not original.intersects(pdf.Rect(t.rect))]
+        with pdf.open("pdf", self.background) as doc:
+            page = doc[0]
+            limits = (pdf.Rect(box.x0, box.y0, box.x1, src.rect.y1),
+                      pdf.Rect(box.x0, box.y0, src.rect.x1, box.y1),
+                      pdf.Rect(box.x0, box.y0, src.rect.x1, src.rect.y1),
+                      src.rect)
+            for limit in limits:
+                def grown(f):
+                    return pdf.Rect(*(a + f * (b - a) for a, b in zip(box, limit)))
+
+                def candidate(f):
+                    return replace(edit, text_rect=tuple((grown(f) * src.derotation_matrix) & bounds(src)))
+
+                def fits(f):
+                    try:
+                        prepare_text(src, candidate(f), targets=self.targets, font_info=font_info)[0](page)
+                    except TextOverflow:
+                        return False
+                    return True
+
+                # Увеличиваем рамку до ближайшего края соседнего текста.
+                hi = 1.0
+                if any(limit.intersects(r) for r in obstacles):
+                    lo = 0.0
+                    for _ in range(14):
+                        mid = (lo + hi) / 2
+                        if any(grown(mid).intersects(r) for r in obstacles):
+                            hi = mid
+                        else:
+                            lo = mid
+                    hi = lo
+                if hi == 0 or not fits(hi):
+                    continue
+                lo = 0.0
+                for _ in range(14):
+                    mid = (lo + hi) / 2
+                    if fits(mid):
+                        hi = mid
+                    else:
+                        lo = mid
+                return candidate(hi).text_rect
+        raise TextOverflow("Для расширения недостаточно места. Уменьшите размер или выберите другую область.")
 
 def _image_key(page, xref):
     try:
