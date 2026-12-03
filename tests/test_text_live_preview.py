@@ -72,3 +72,25 @@ def test_preview_is_removed_on_cancel_and_fit_keeps_original(win, tmp_path):
     assert "First" in tab.doc[0].get_text() and tab.edits == []
     dlg.reject()
     assert tab.view.preview_item is None and tab.edits == []
+
+
+def test_block_edit_keeps_same_line_across_font_changes(win, tmp_path):
+    from app.ui.tab_text import EditDialog
+
+    path = str(tmp_path / "invoice.pdf")
+    with pdf.open() as doc:
+        page = doc.new_page(width=400, height=220)
+        page.insert_text((32, 68), "Total: ", fontname="helv", fontsize=14)
+        x = 32 + pdf.get_text_length("Total: ", fontname="helv", fontsize=14)
+        page.insert_text((x, 68), "100", fontname="hebo", fontsize=14)
+        page.insert_text((32, 90), "Tax included", fontsize=14)
+        doc.save(path)
+    tab = win.text
+    win.show_screen(tab)
+    assert tab.open(path)
+    tab.mode.setCurrentIndex(tab.mode.findData("block"))
+    dialog = EditDialog(tab, editor.Target((15, 35, 155, 110)))
+    assert dialog.input.toPlainText() == "Total: 100\nTax included"
+    dialog.input.setPlainText(dialog.input.toPlainText().replace("100", "125"))
+    dialog.submit()
+    assert tab.doc[0].get_text().splitlines() == ["Total: 125", "Tax included"]

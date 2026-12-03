@@ -12,6 +12,7 @@ import pymupdf as pdf
 from PIL import Image, ImageFilter
 
 from .resources import resource
+from .pdfutil import page_derotation
 
 TARGET_DPI = 300
 MAX_SIDE = 4200          # пикселей; большие области уменьшаются, чтобы распознавание не тянулось минутами
@@ -27,12 +28,11 @@ class OcrLine:
 
 def _render(page, rect):
     """Участок страницы так, как его видит пользователь (с учётом поворота), примерно в 300 dpi."""
-    clip = pdf.Rect(rect) * page.rotation_matrix
-    clip.normalize()
+    clip = pdf.Rect(rect) * ~page_derotation(page)
     scale = min(TARGET_DPI / 72, MAX_SIDE / max(clip.width, clip.height, 1))
     pix = page.get_pixmap(matrix=pdf.Matrix(scale, scale), clip=clip, alpha=False, colorspace=pdf.csGRAY)
     gray = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.stride)[:, :pix.width]
-    return gray.astype(np.float32), clip, scale
+    return gray.astype(np.float32), pdf.Point(pix.x / scale, pix.y / scale), scale
 
 
 def _flatten(gray):
@@ -187,14 +187,14 @@ def _content_rect(page):
     (левый край при 90°, правый при 270°) в page.rect не попадает, и проверка решала,
     что выделять нечего, не глядя на пиксели.
     """
-    return page.rect * page.derotation_matrix
+    return page.rect * page_derotation(page)
 
 
 def recognize_lines(page, rect) -> list[OcrLine]:
     r = pdf.Rect(rect) & _content_rect(page)
     if r.is_empty or r.width < 2 or r.height < 2:     # нулевая область или за краем страницы — читать нечего
         return []
-    gray, clip, scale = _render(page, r)
+    gray, origin, scale = _render(page, r)
     img, angle = prepare(gray)
     with _ocr_page(img) as ocr:
         grouped = _group_lines(ocr[0])
@@ -203,14 +203,14 @@ def recognize_lines(page, rect) -> list[OcrLine]:
     hr, wr = img.shape[0] - 2 * PAD, img.shape[1] - 2 * PAD
     rad = np.deg2rad(angle)
     cos, sin = np.cos(rad), np.sin(rad)
-    to_page = ~page.rotation_matrix
+    to_page = page_derotation(page)
 
     def back(x, y):
         x, y = x - PAD - wr / 2, y - PAD - hr / 2
         # PIL.rotate(angle) поворачивает против часовой стрелки; обратный поворот — по часовой.
         ox = cos * x - sin * y + w0 / 2
         oy = sin * x + cos * y + h0 / 2
-        return pdf.Point(clip.x0 + ox / scale, clip.y0 + oy / scale) * to_page
+        return pdf.Point(origin.x + ox / scale, origin.y + oy / scale) * to_page
 
     result = []
     for box, words in grouped:

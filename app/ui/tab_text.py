@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+from dataclasses import replace
 
 import pymupdf as pdf
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSignalBlocker, QSize, Qt, QTimer, Signal
@@ -10,12 +11,12 @@ from PySide6.QtGui import QColor, QIcon, QImage, QKeySequence, QPainterPath, QPe
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
                                QDoubleSpinBox, QFileDialog, QFormLayout, QGraphicsView, QHBoxLayout, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QProgressDialog,
-                               QPushButton, QSpinBox, QToolButton, QVBoxLayout, QWidget)
+                               QPushButton, QScrollArea, QSpinBox, QToolButton, QVBoxLayout, QWidget)
 
 from ..core import ocr
 from ..core import textedit as editor
 from ..core.intake import file_label
-from ..core.pdfutil import Cancelled, PdfError, human_error, safe_output_path
+from ..core.pdfutil import Cancelled, PdfError, human_error, page_derotation, safe_output_path
 from . import style
 from .chrome import DropZone, FileStartPanel, ScreenHeader
 from .infra import UndoMixin
@@ -48,7 +49,7 @@ def seen_rect(rect, page):
     """Прямоугольник так, как его видно на экране. Цели хранятся без /Rotate."""
     box = pdf.Rect(rect)
     if page is not None and page.rotation:
-        box = box * page.rotation_matrix
+        box = box * ~page_derotation(page)
     return box
 
 
@@ -98,6 +99,8 @@ class TextView(PageView):
         dpi = max(1, min(135, int(2200 * 72 / max(page.rect.width, page.rect.height))))
         self.set_page(page_pixmap(doc, number, dpi))
         self.page = page
+        self.to_raw = page_derotation(page)
+        self.to_display = ~self.to_raw
         self.preview_item = None
         self.start = None
         self._stroke = None
@@ -111,7 +114,7 @@ class TextView(PageView):
         self.current = None
 
     def scene_rect(self, rect):
-        box = pdf.Rect(rect) * self.page.rotation_matrix
+        box = pdf.Rect(rect) * self.to_display
         w, h = self._size()
         sx, sy = w / self.page.rect.width, h / self.page.rect.height
         return QRectF(box.x0 * sx, box.y0 * sy, box.width * sx, box.height * sy)
@@ -192,10 +195,10 @@ class TextView(PageView):
         pos = self.mapToScene(event.position().toPoint())
         w, h = self._size()
         return pdf.Point(pos.x() * self.page.rect.width / w,
-                         pos.y() * self.page.rect.height / h) * self.page.derotation_matrix
+                         pos.y() * self.page.rect.height / h) * self.to_raw
 
     def _scene_point(self, p):
-        shown = pdf.Point(p) * self.page.rotation_matrix
+        shown = pdf.Point(p) * self.to_display
         w, h = self._size()
         return QPointF(shown.x * w / self.page.rect.width, shown.y * h / self.page.rect.height)
 
@@ -236,6 +239,7 @@ class TextView(PageView):
         pen = self.highlight.pen()
         pen.setColor(QColor("#c63730" if overflow else "#0879db"))
         self.highlight.setPen(pen)
+        self.highlight.setBrush(QColor(198, 55, 48, 34) if overflow else QColor(44, 143, 239, 34))
         self.highlight.setRect(self.scene_rect(rect))
         self.highlight.show()
 
@@ -321,8 +325,11 @@ class EditablePage(QGraphicsView):
         self.source = source
         self.area = area
         self.field = field
+        self._manual_zoom = False
         self.setRenderHints(source.renderHints())
         self.setInteractive(False)
+        self.setDragMode(QGraphicsView.ScrollHandDrag)
+        self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
         self.setFocusPolicy(Qt.NoFocus)
         self.setAccessibleName("Правка на странице")
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -341,10 +348,16 @@ class EditablePage(QGraphicsView):
             return
         box = self.source.scene_rect(self.area)
         w, h = self.viewport().width(), self.viewport().height()
+        if self._manual_zoom:
+            self.field.setGeometry(6, self.viewport().geometry().bottom() + 4, max(1, w - 12), self.field.height())
+            return
         # Разместить полный результат набора и каретку в одном поле зрения.
         scale = max(.01, min(1.25, (w - 24) / max(1, box.width()),
                              (h - self.field.height() - 24) / max(1, box.height())))
         self.setTransform(QTransform.fromScale(scale, scale))
+        # У края страницы centerOn ограничен границами сцены. Поля этого
+        # представления оставляют место для каретки, не меняя основной просмотр.
+        self.setSceneRect(box.adjusted(-w / scale, -h / scale, w / scale, h / scale))
         self.centerOn(box.center() + QPointF(0, self.field.height() / (2 * scale)))
         visible = self.mapFromScene(box).boundingRect()
         width = min(max(180, visible.width() + 16), max(1, w - 12))
@@ -358,9 +371,51 @@ class EditablePage(QGraphicsView):
         super().resizeEvent(event)
         self.position_field()
 
+    def zoom(self, factor):
+        scale = max(.01, min(8.0, self.transform().m11() * factor))
+        if not self._manual_zoom:
+            self._set_manual_zoom(True)
+        self.setSceneRect(self.scene().sceneRect().adjusted(-self.width() / scale, -self.height() / scale,
+                                                           self.width() / scale, self.height() / scale))
+        self.setTransform(QTransform.fromScale(scale, scale))
+        self.position_field()
+
+    def zoom_in(self):
+        self.zoom(1.5)
+
+    def zoom_out(self):
+        self.zoom(1 / 1.5)
+
+    def fit(self):
+        if self._manual_zoom:
+            self._set_manual_zoom(False)
+        self.position_field()
+
+    def _set_manual_zoom(self, on):
+        # При увеличении страницу можно двигать отдельно от каретки. Поле в
+        # нижнем отступе не закрывает ни одной буквы в видимой области страницы.
+        focused = self.field.hasFocus()
+        self._manual_zoom = on
+        self.field.setParent(self if on else self.viewport())
+        self.setViewportMargins(0, 0, 0, self.field.height() + 8 if on else 0)
+        self.field.show()
+        if focused:
+            self.field.setFocus()
+
     def wheelEvent(self, event):
-        # Во время набора выделение и каретка остаются вместе.
-        event.ignore()
+        if event.modifiers() & Qt.ControlModifier:
+            self.zoom(1.15 if event.angleDelta().y() > 0 else 1 / 1.15)
+            event.accept()
+        elif self._manual_zoom:
+            super().wheelEvent(event)
+        else:
+            event.ignore()
+
+    def viewportEvent(self, event):
+        if event.type() == QEvent.NativeGesture and event.gestureType() == Qt.ZoomNativeGesture:
+            self.zoom(1 + event.value())
+            return True
+        return super().viewportEvent(event)
 
 
 class EditDialog(QDialog):
@@ -370,7 +425,16 @@ class EditDialog(QDialog):
         mode = tab.mode.currentData()
         self.setWindowTitle(MODES[mode][0])
         self.resize(500, 360)
-        layout = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        details = QWidget()
+        layout = QVBoxLayout(details)
+        layout.setContentsMargins(0, 0, 4, 0)
+        self.details_scroll = QScrollArea()
+        self.details_scroll.setAccessibleName("Параметры правки и сообщения")
+        self.details_scroll.setFrameShape(QScrollArea.NoFrame)
+        self.details_scroll.setWidgetResizable(True)
+        self.details_scroll.setWidget(details)
+        self.details_scroll.setMinimumHeight(72)
         options = QWidget()
         form = QFormLayout(options)
         form.setContentsMargins(0, 0, 0, 0)
@@ -411,12 +475,11 @@ class EditDialog(QDialog):
         else:
             value = target.text
             if mode == "block":
-                value = "\n".join(t.text for t in editor.spans(tab.view.page)
-                                  if pdf.Rect(target.rect).contains(pdf.Rect(t.rect)))
+                value = tab.view.page.get_textbox(pdf.Rect(target.rect))
             self.original_value = value
             self.input.setPlainText(value)
             self.page_editor = EditablePage(tab.view, target.rect, self.input, mode == "line")
-            layout.addWidget(self.page_editor, 1)
+            outer.addWidget(self.page_editor, 2)
             self.resize(620, 420)
             if mode == "line":
                 self.input.setTabChangesFocus(False)
@@ -495,6 +558,9 @@ class EditDialog(QDialog):
         self.message = QLabel()
         self.message.setWordWrap(True)
         layout.addWidget(self.message)
+        if mode != "field":
+            layout.addStretch(1)
+        outer.addWidget(self.details_scroll, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         self.apply_button = apply_button = buttons.button(QDialogButtonBox.Ok)
         apply_button.setText("Применить")
@@ -503,7 +569,14 @@ class EditDialog(QDialog):
         buttons.button(QDialogButtonBox.Cancel).setText("Отмена")
         buttons.accepted.connect(self.submit)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        if mode == "field":
+            outer.addWidget(buttons)
+        else:
+            footer = zoom_bar(self.page_editor)
+            footer.addWidget(buttons)
+            outer.addLayout(footer)
+        available = tab.screen().availableGeometry().size() - QSize(16, 48)
+        self.resize(self.geometry().size().boundedTo(available))
         if mode != "field":
             self.input.setFocus()
 
@@ -542,10 +615,18 @@ class EditDialog(QDialog):
         self.font.setCurrentIndex(index)
 
     def current_edit(self):
-        size = self.target.size if self.size.value() == self.initial_size else self.size.value()
+        size = self.size.value()
+        if size == self.initial_size and self.size.minimum() <= self.target.size <= self.size.maximum():
+            size = self.target.size  # исходная точность может превышать две цифры на экране
         return editor.Edit(self.tab.number, self.tab.mode.currentData(), self.target, self.input.toPlainText(),
                            self.font.currentData(), size, self.color.rgb() & 0xffffff, self.align.currentIndex(),
                            self.custom_fonts.get(self.font.currentData()), text_rect=self.text_rect)
+
+    def keeps_original(self, edit):
+        return (edit.mode in ("line", "block") and bool(self.original_value)
+                and edit.text == self.original_value and self.font.currentIndex() == 0
+                and self.size.value() == self.initial_size and edit.color == edit.target.color
+                and edit.align == 0 and edit.text_rect is None)
 
     def refresh_preview(self):
         self.preview_timer.stop()
@@ -554,24 +635,35 @@ class EditDialog(QDialog):
         valid = False
         overflow = False
         area = edit.text_rect or edit.target.rect
-        try:
-            if self.preview is None:
-                self.preview = editor.TextPreview(view.page, edit)
-            scale = view.preview_scale()
-            pix, font = self.preview.render(edit, scale)
-            view.show_text_preview(pix)
-            area = tuple(pdf.Rect(*(v / scale for v in pix.irect)) * view.page.derotation_matrix)
-            self.font_hint.setText(f"Шрифт в PDF — {font}")
-            valid = True
-        except Exception as exc:
-            overflow = isinstance(exc, editor.TextOverflow)
-            self.font_hint.setText(human_error(exc))
+        if self.keeps_original(edit):
             view.clear_text_preview()
+            self.font_hint.setText("Исходное оформление")
+            valid = True
+        else:
+            try:
+                if self.preview is None:
+                    targets = view.targets if edit.mode == "line" else None
+                    self.preview = editor.TextPreview(view.page, edit, targets=targets)
+                scale = view.preview_scale()
+                pix, font = self.preview.render(edit, scale)
+                view.show_text_preview(pix)
+                area = tuple(pdf.Rect(*(v / scale for v in pix.irect)) * view.to_raw)
+                self.font_hint.setText(f"Шрифт в PDF — {font}")
+                valid = True
+            except Exception as exc:
+                overflow = isinstance(exc, editor.TextOverflow)
+                message = human_error(exc)
+                if overflow and self.preview is not None:
+                    reason = message.partition(". ")[0].rstrip(".")
+                    message = (f"{reason}. В красной рамке виден исходный участок страницы. "
+                               "Нажмите «Уместить текст» или «Расширить рамку».")
+                self.font_hint.setText(message)
+                view.clear_text_preview()
         view.outline(edit.text_rect or edit.target.rect, overflow=overflow)
         self.page_editor.area = area
         self.page_editor.position_field()
-        self.fit_button.setEnabled(overflow)
-        self.expand_button.setEnabled(overflow)
+        self.fit_button.setEnabled(overflow and self.preview is not None)
+        self.expand_button.setEnabled(overflow and self.preview is not None)
         self.apply_button.setEnabled(valid)
 
     def fit_text(self):
@@ -634,16 +726,18 @@ class EditDialog(QDialog):
             edit = editor.Edit(tab.number, mode, self.target, value)
         else:
             edit = self.current_edit()
-            size = edit.size
-            if (mode == "line" and value == self.original_value and self.font.currentData() == "Как в документе"
-                    and size == self.target.size and self.color.rgb() & 0xffffff == self.target.color
-                    and self.align.currentIndex() == 0 and self.text_rect is None):
+            if self.keeps_original(edit):
                 self.accept()
+                return
+            if self.preview_timer.isActive():
+                self.refresh_preview()
+            if not self.apply_button.isEnabled():
                 return
         try:
             tab.change([edit])
         except Exception as exc:
-            self.message.setText(human_error(exc))
+            label = self.message if mode == "field" else self.font_hint
+            label.setText(human_error(exc))
             return
         self.accept()
 
@@ -659,6 +753,7 @@ class TextTab(QWidget, UndoMixin):
         self.edits = []
         self.turns: dict[int, int] = {}
         self.opened_layout = None
+        self.original_page_count = 0
         self.page_layout = None
         self.ink_rgb = None
         layout = QVBoxLayout(self)
@@ -794,7 +889,9 @@ class TextTab(QWidget, UndoMixin):
             items = [(i, self.turns.get(i, 0) % 360) for i in range(n)]
         else:
             items = [(orig, (rot + self.turns.get(pos, 0)) % 360) for pos, (orig, rot) in enumerate(base)]
-        identity = [i for i, _ in items] == list(range(len(items))) and all(rot % 360 == 0 for _, rot in items)
+        identity = (len(items) == self.original_page_count
+                    and all(i == original and rotation % 360 == 0
+                            for i, (original, rotation) in enumerate(items)))
         self.page_layout = None if identity else tuple(items)
 
     def set_state(self, state):
@@ -811,7 +908,7 @@ class TextTab(QWidget, UndoMixin):
                 page = doc[index]
                 page.set_rotation((page.rotation + deg) % 360)
             for edit in edits:
-                editor.apply(doc[edit.page], edit)
+                editor.replay_edit(doc[edit.page], edit)
             self.view.display(doc, self.number)
         except Exception:
             doc.close()
@@ -832,6 +929,7 @@ class TextTab(QWidget, UndoMixin):
     def change(self, additions):
         if self.source is None:
             self.source = self.doc.tobytes()
+        additions = [replace(edit, page_rotation=self.doc[edit.page].rotation) for edit in additions]
         self.set_state(self.edits + additions)
         self.commit("правка текста")
         self.refresh_steps()
@@ -873,6 +971,7 @@ class TextTab(QWidget, UndoMixin):
             doc.close()
             return False
         try:
+            original_page_count = len(doc)
             editor.arrange(doc, layout)
             number = max(0, min(page_number, len(doc) - 1))
             stamp = editor.file_stamp(path)
@@ -886,6 +985,7 @@ class TextTab(QWidget, UndoMixin):
         self.path, self.doc, self.stamp, self.source = path, doc, stamp, None
         self.turns = {}
         self.opened_layout = layout
+        self.original_page_count = original_page_count
         self.page_layout = layout
         self.number = number
         self.edits = []
@@ -1037,13 +1137,14 @@ class TextTab(QWidget, UndoMixin):
         box = view.mapFromScene(view.scene_rect(target.rect)).boundingRect()
         below = view.viewport().mapToGlobal(box.bottomLeft())
         above = view.viewport().mapToGlobal(box.topLeft())
-        screen = (self.screen() or dlg.screen()).availableGeometry()
-        size = dlg.sizeHint().expandedTo(dlg.geometry().size())   # dlg.size — поле «Размер» шрифта
+        screen = (self.screen() or dlg.screen()).availableGeometry().adjusted(8, 24, -8, -8)
+        size = dlg.minimumSizeHint().expandedTo(dlg.geometry().size()).boundedTo(screen.size())
+        dlg.resize(size)    # dlg.size — поле «Размер» шрифта
         x = min(max(screen.left(), below.x() - 16), screen.right() - size.width())
         y = below.y() + 8
         if y + size.height() > screen.bottom():
             y = above.y() - size.height() - 8
-        dlg.move(x, max(screen.top(), y))
+        dlg.move(x, max(screen.top(), min(y, screen.bottom() - size.height())))
 
     def edit(self, target):
         while target is not None:

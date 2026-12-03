@@ -262,18 +262,35 @@ def save_doc(doc: pymupdf.Document, out_path: str, inputs: list[str] | tuple[str
     return out_path
 
 
+def page_user_unit(page: pymupdf.Page) -> float:
+    """Сколько физических пунктов занимает одна единица содержимого страницы."""
+    doc = page.parent
+    kind, value = doc.xref_get_key(page.xref, "UserUnit")
+    if kind == "xref":
+        value = doc.xref_object(int(value.split()[0]))
+    try:
+        unit = float(value)
+    except ValueError:
+        return 1.0
+    return unit if unit > 0 else 1.0
+
+
+def page_derotation(page: pymupdf.Page) -> pymupdf.Matrix:
+    """Из видимой области в координаты листа без /Rotate; обе системы в физических пунктах."""
+    unrotate = pymupdf.Matrix(-page.rotation)
+    # page.derotation_matrix берёт сдвиг из CropBox до применения /UserUnit.
+    turned = page.rect * unrotate
+    unrotate.e, unrotate.f = -turned.x0, -turned.y0
+    return unrotate
+
+
 def insert_png(page: pymupdf.Page, display_rect: pymupdf.Rect, png: bytes, mask: bytes | None = None) -> None:
     """Вставляет картинку так, как её видно на экране, с учётом /Rotate страницы.
     display_rect — в координатах отображаемой (повёрнутой) страницы."""
     rot = page.rotation % 360
     target = display_rect
     if rot:
-        # У page.derotation_matrix смещение в единицах CropBox без /UserUnit.
-        # Сдвиг обратного поворота берём из фактической видимой области в пунктах.
-        unrotate = pymupdf.Matrix(-rot)
-        turned = page.rect * unrotate
-        unrotate.e, unrotate.f = -turned.x0, -turned.y0
-        target = display_rect * unrotate
+        target = display_rect * page_derotation(page)
         # MuPDF учитывает смещение CropBox при вставке на неповёрнутую страницу.
         page.set_rotation(0)
     try:
