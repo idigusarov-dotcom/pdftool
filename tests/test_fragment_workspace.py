@@ -52,15 +52,22 @@ def test_compact_transfer_keeps_placement_and_opens_written_file(tmp_path, monke
         window.resize(width, height)
         for _ in range(3):
             app.processEvents()
-        assert f.page_tabs.isVisible() == compact
+        screen = window.screen()
+        screen_info = (f"request={width}x{height}, window={window.size().toTuple()}, "
+                       f"viewport={viewport.size().toTuple()}, editor={f.size().toTuple()}, "
+                       f"screen={screen.availableGeometry().getRect()}, dpr={window.devicePixelRatioF()}, "
+                       f"maximized={window.isMaximized()}, minimized={window.isMinimized()}")
+        assert f.page_tabs.isVisible() == compact, screen_info
         if compact:
             f.page_tabs.setCurrentIndex(0)
-            assert f.card_src.isVisible() and not f.card_dst.isVisible()
+            assert f.card_src.isVisible() and not f.card_dst.isVisible(), screen_info
             f.page_tabs.setCurrentIndex(1)
-        assert f.card_dst.isVisible()
+        assert f.card_dst.isVisible(), screen_info
         assert f.current_placement() == placement
         for button in (f.btn_review, f.btn_save, f.btn_undo):
-            assert button.isVisible() and viewport.rect().contains(button.mapTo(viewport, button.rect().bottomRight()))
+            corner = button.mapTo(viewport, button.rect().bottomRight())
+            assert button.isVisible() and viewport.rect().contains(corner), (
+                f"{button.text() or button.toolTip()}: corner={corner.toTuple()}, {screen_info}")
 
     f.view_dst.zoom(1.3)
     scale = f.view_dst.transform()

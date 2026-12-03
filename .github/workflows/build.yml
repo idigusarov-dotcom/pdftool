@@ -42,6 +42,17 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt -c constraints.txt
+      - name: Компактное окно переноса при масштабе Windows 125% и 150%
+        id: windows_dpi
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: windows
+        run: |
+          foreach ($scale in "1.25", "1.5") {
+            $env:QT_SCALE_FACTOR = $scale
+            python -m pytest -q --junitxml=windows-dpi.xml tests/test_fragment_workspace.py::test_compact_transfer_keeps_placement_and_opens_written_file
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Tests (без реальных PDF часть тестов пропускается; сквозные — на выдуманных сканах)
         env:
           QT_QPA_PLATFORM: offscreen
@@ -49,20 +60,21 @@ jobs:
         id: windows_tests
         run: python -m pytest -q -rs --junitxml=windows-tests.xml tests
       - name: Причины ошибок тестов Windows
-        if: failure() && steps.windows_tests.outcome == 'failure'
+        if: failure() && (steps.windows_tests.outcome == 'failure' || steps.windows_dpi.outcome == 'failure')
         shell: python
         run: |
           import os
           import xml.etree.ElementTree as ET
           from pathlib import Path
-          result = Path("windows-tests.xml")
+          result = Path("windows-dpi.xml" if "${{ steps.windows_dpi.outcome }}" == "failure" else "windows-tests.xml")
           if result.exists():
               with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
                   for case in ET.parse(result).iter("testcase"):
                       for issue in list(case):
                           if issue.tag in ("error", "failure"):
                               test = f"{case.get('classname')}.{case.get('name')}"
-                              print(f"::error::{test}")
+                              detail = (issue.text or issue.get("message", ""))[-2200:].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                              print(f"::error::{test} {detail}")
                               print(f"**{test}**", file=out)
                               print("\n```text", issue.text, "```\n", sep="\n", file=out)
       - uses: actions/upload-artifact@v4
@@ -71,16 +83,6 @@ jobs:
           name: e2e-shots-windows
           path: e2e-shots/
           if-no-files-found: ignore
-      - name: Компактное окно переноса при масштабе Windows 125% и 150%
-        shell: pwsh
-        env:
-          QT_QPA_PLATFORM: windows
-        run: |
-          foreach ($scale in "1.25", "1.5") {
-            $env:QT_SCALE_FACTOR = $scale
-            python -m pytest -q tests/test_fragment_workspace.py::test_compact_transfer_keeps_placement_and_opens_written_file
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
       - name: Build exe
         run: pyinstaller --noconfirm --clean pdftool.spec
       - name: Smoke test exe (запуск собранного PdfTool.exe, самопроверка, снимки окна)
