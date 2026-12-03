@@ -52,9 +52,10 @@ def sorted_order(values: list[Optional[str]], descending=False) -> list[int]:
     return sorted(filled, key=lambda i: apt_key(values[i]), reverse=descending) + empty
 
 
-def export_sorted(src_path: str, values: list[Optional[str]], out_path: str, descending=False) -> list[int]:
+def export_sorted(src_path: str, values: list[Optional[str]], out_path: str, descending=False,
+                  rotations: dict | None = None) -> list[int]:
     order = sorted_order(values, descending)
-    rebuild(src_path, order, {}, out_path)
+    rebuild(src_path, order, rotations or {}, out_path)
     return order
 
 

@@ -4,15 +4,16 @@ from __future__ import annotations
 import os
 import time
 
-from PySide6.QtWidgets import QButtonGroup, QFrame, QHBoxLayout, QLabel, QRadioButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QButtonGroup, QFrame, QHBoxLayout, QLabel, QRadioButton, QSpinBox, QVBoxLayout, QWidget
 
 from ..core import compress as cz
 from ..core.logsetup import log
 from ..core.pdfutil import Cancelled, safe_output_path
 from .chrome import DropZone, ScreenHeader
 from .infra import UndoMixin, settings
-from .widgets import ask_open_pdf, ask_save, big_button, card, error, info, open_folder, progress_window, \
-    try_open_pdf
+from .preview import open_preview
+from .widgets import ask_open_pdf, ask_save, big_button, card, error, info, np_to_pixmap, open_folder, \
+    progress_window, try_open_pdf
 
 MAIL_LIMIT = 25 * 1024 * 1024     # почта обычно принимает вложения до 25 МБ
 
@@ -67,6 +68,19 @@ class CompressTab(QWidget, UndoMixin):
         self.level_group.buttonToggled.connect(self._level_changed)
         self.card_level = g
         outer.addWidget(g)
+
+        preview_row = QHBoxLayout()
+        preview_row.addWidget(QLabel("Страница:"))
+        self.page_spin = QSpinBox()
+        self.page_spin.setMinimum(1)
+        self.page_spin.setAccessibleName("Страница для предпросмотра")
+        self.page_spin.setToolTip("Какую страницу показать в выбранной степени сжатия")
+        preview_row.addWidget(self.page_spin)
+        self.btn_preview = big_button("Посмотреть страницу", self.preview, icon_name="eye",
+                                      tip="Показать одну страницу в выбранной степени, не сохраняя файл")
+        preview_row.addWidget(self.btn_preview)
+        preview_row.addStretch()
+        outer.addLayout(preview_row)
 
         self.btn_save = big_button("Сжать и сохранить…", self.save, primary=True, icon_name="file-down",
                                    tip="Сохранить уменьшенную копию PDF рядом с исходным")
@@ -135,6 +149,8 @@ class CompressTab(QWidget, UndoMixin):
             Step(self.dz, "Откройте PDF", "Перетащите сюда файл или нажмите и выберите."),
             Step(self.card_level, "Степень сжатия", "«Сильное» — самый маленький файл, мелкий текст может "
                  "стать мягче. «Среднее» подходит почти всегда. «Лёгкое» — почти без потери качества."),
+            Step(self.btn_preview, "Посмотреть страницу", "Одна страница в выбранной степени — до сохранения. "
+                 "Так видно, не стал ли мелкий текст нечётким."),
             Step(self.btn_save, "Сохраните", "Программа сохранит новый файл и покажет, сколько он весил и "
                  "сколько стал весить."),
         ]
@@ -155,10 +171,31 @@ class CompressTab(QWidget, UndoMixin):
         self.path = path
         self._saved = False
         self.result.hide()
+        self.page_spin.setMaximum(max(1, self.pages))
+        self.page_spin.setValue(1)
         self.dz.set_loaded(os.path.basename(path))
         size = cz.human_size(os.path.getsize(path))
         self.lbl_file.setText(f"Сейчас: {size} · страниц: {self.pages} · картинок (сканов): {n_img}"
                               + ("" if n_img else " — сжимать нечего, в файле только текст и линии."))
+
+    def preview(self):
+        if not self.path:
+            return error(self, "Сначала откройте PDF, который нужно сжать.")
+        index = self.page_spin.value() - 1
+        level = self.level()
+        try:
+            with progress_window(self, "Готовлю страницу…") as prog:
+                image = prog.run(cz.render_preview, self.path, index, level, 120)
+        except Cancelled:
+            return
+        except Exception as e:  # noqa: BLE001
+            log.exception("Предпросмотр сжатия")
+            return error(self, str(e))
+        pixmap = np_to_pixmap(image)
+        caption = (f"Страница {index + 1} · {cz.LEVELS[level].title}. "
+                   "Так страница будет выглядеть после сжатия. Файл ещё не сохранён.")
+        open_preview(self, "Страница после сжатия", "CompressPreview", "Страница", 1,
+                     lambda _i: (pixmap, caption))
 
     def save(self, out: str = ""):
         if not self.path:

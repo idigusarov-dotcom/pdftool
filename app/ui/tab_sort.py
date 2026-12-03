@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 
 from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTimer
-from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtGui import QIcon, QPixmap, QTransform
 from PySide6.QtWidgets import (QButtonGroup, QComboBox, QHBoxLayout, QLabel, QMessageBox, QProgressDialog, QRadioButton, QSplitter,
                                QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
@@ -38,6 +38,9 @@ class SortTab(QWidget, UndoMixin):
         self.issue_pages = set()
         self._reading = None
         self._saved = False
+        self.rotations: dict[int, int] = {}
+        self._base_rot: dict[int, int] = {}
+        self._raw_thumbs: dict[int, object] = {}
         self.zones = {"zone": load_rect("sort/zone1", DEFAULT_ZONE), "zone2": load_rect("sort/zone2", None)}
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 18, 24, 16)
@@ -67,6 +70,15 @@ class SortTab(QWidget, UndoMixin):
         self.direction.currentIndexChanged.connect(self.sort_table)
         controls.addWidget(self.direction)
         controls.addWidget(self.btn_order)
+        # Без подписи: на узком окне macOS строка с «Следующая для проверки» уже упирается в край.
+        self.btn_left = big_button("", lambda: self.rotate_current(-90), icon_name="rotate-ccw",
+                                   tip="Повернуть показанную страницу против часовой стрелки")
+        self.btn_left.setAccessibleName("Влево")
+        self.btn_rot = big_button("", lambda: self.rotate_current(90), icon_name="rotate-cw",
+                                  tip="Повернуть показанную страницу по часовой стрелке")
+        self.btn_rot.setAccessibleName("Вправо")
+        controls.addWidget(self.btn_left)
+        controls.addWidget(self.btn_rot)
         controls.addStretch()
         self.btn_next = big_button("Следующая для проверки", self.next_issue, icon_name="scan-search",
                                    tip="Перейти к пропущенному, повторному или неуверенно распознанному номеру")
@@ -137,16 +149,20 @@ class SortTab(QWidget, UndoMixin):
             return None
         order = [self.table.item(r, 0).data(Qt.UserRole) for r in range(self.table.rowCount())]
         return dict(order=order, values=self.values_by_page(), unsure=set(self.unsure), direction=self.direction.currentIndex(),
-                    templates=dict(self.tpl_names))
+                    templates=dict(self.tpl_names), rotations=dict(self.rotations))
 
     def set_state(self, st):
         if not st:
             return
         self.unsure = set(st["unsure"])
         self.tpl_names = dict(st.get("templates", {}))
+        self.rotations = {int(k): int(v) % 360 for k, v in st.get("rotations", {}).items() if int(v) % 360}
+        self._apply_rotations()
         with QSignalBlocker(self.direction):
             self.direction.setCurrentIndex(st.get("direction", 0))
         self._fill(st["order"], st["values"])
+        for page in list(self._raw_thumbs):
+            self._paint_thumb(page)
 
     # ---------- загрузка ----------
     def open(self, path: str = ""):
@@ -181,6 +197,9 @@ class SortTab(QWidget, UndoMixin):
         self._saved = False
         self.tpl_names = {}
         self._icons = {}
+        self._raw_thumbs = {}
+        self.rotations = {}
+        self._base_rot = {i: self.doc[i].rotation for i in range(len(self.doc))}
         if self.loader:
             self.loader.stop()
         self.loader = ThumbLoader(path, 30)
@@ -220,12 +239,47 @@ class SortTab(QWidget, UndoMixin):
     def thumb_ready(self, path, p, img):
         if path != self.path:
             return
-        self._icons[p] = QIcon(QPixmap.fromImage(img))
+        self._raw_thumbs[p] = img
+        self._paint_thumb(p)
+
+    def _paint_thumb(self, p):
+        img = self._raw_thumbs.get(p)
+        if img is None:
+            return
+        pm = QPixmap.fromImage(img)
+        rot = self.rotations.get(p, 0) % 360
+        if rot:
+            pm = pm.transformed(QTransform().rotate(rot))
+        self._icons[p] = QIcon(pm)
         for r in range(self.table.rowCount()):
             it = self.table.item(r, 0)
             if it and it.data(Qt.UserRole) == p:
                 it.setIcon(self._icons[p])
                 break
+
+    def _apply_rotations(self):
+        if not self.doc:
+            return
+        for i, base in self._base_rot.items():
+            self.doc[i].set_rotation((base + self.rotations.get(i, 0)) % 360)
+
+    def rotate_current(self, deg):
+        if not self.doc:
+            return
+        row = self.table.currentRow()
+        item = self.table.item(row, 0) if row >= 0 else None
+        if item is None:
+            return
+        page = int(item.data(Qt.UserRole))
+        turns = dict(self.rotations)
+        turns[page] = (turns.get(page, 0) + deg) % 360
+        if turns[page] % 360 == 0:
+            turns.pop(page, None)
+        self.rotations = turns
+        self._apply_rotations()
+        self._paint_thumb(page)
+        self.show_page(row)
+        self.commit("поворот")
 
     def values_by_page(self) -> list:
         vals = [None] * (len(self.doc) if self.doc else 0)
@@ -234,16 +288,21 @@ class SortTab(QWidget, UndoMixin):
             vals[p] = (self.table.item(r, 1).text().strip() or None)
         return vals
 
+    def _show_sorted(self, vals=None):
+        """Строки в том порядке, в каком их запишет «Сохранить отсортированный PDF»."""
+        if vals is None:
+            vals = self.values_by_page()
+        self._fill(sorting.sorted_order(vals, bool(self.direction.currentIndex())), vals)
+
     def set_values(self, vals):
-        order = [self.table.item(r, 0).data(Qt.UserRole) for r in range(self.table.rowCount())]
-        self._fill(order, vals)
+        self._show_sorted(vals)
         self.commit("номера")
 
     def item_edited(self, item):
         if item.column() != 1:
             return
         self.unsure.discard(self.table.item(item.row(), 0).data(Qt.UserRole))
-        self.refresh_marks()
+        self._show_sorted()
         self.commit("метка страницы")
 
     def guess(self, silent=False):
@@ -286,6 +345,8 @@ class SortTab(QWidget, UndoMixin):
                  "впишите значение. <b>Красные</b> — повтор, <b>оранжевые</b> — распознано неуверенно."),
             Step(self.view, "Зона номера", "Зелёная рамка — место на странице, где стоит номер. Нарисуйте её "
                  "мышью вокруг номера. Для страниц другого вида есть «зона 2»."),
+            Step(self.btn_rot, "Повернуть лист", "Если страница лежит боком, поверните её здесь — не уходя "
+                 "на экран «Страницы». Зону номера потом обводите уже по повёрнутому листу."),
             Step(self.btn_recognize, "Распознать номера", "Программа прочитает номера в зелёной зоне и заполнит "
                  "пустые ячейки. Для PDF, созданного на компьютере, есть «Из текста PDF»."),
             Step(self.btn_next, "Что проверить", "Переходит к пропуску, повтору или неуверенному номеру."),
@@ -339,7 +400,8 @@ class SortTab(QWidget, UndoMixin):
         settings().remove("sort/zone2")
 
     def sync_actions(self):
-        for control in (self.btn_recognize, self.btn_guess, self.direction, self.btn_order, self.btn_save, self.btn_csv):
+        for control in (self.btn_recognize, self.btn_guess, self.direction, self.btn_order, self.btn_left,
+                        self.btn_rot, self.btn_save, self.btn_csv):
             control.setEnabled(self.doc is not None)
         self.btn_recognize.setEnabled(self.doc is not None and self._reading is None)
         self.btn_next.setEnabled(bool(self.issue_pages))
@@ -417,9 +479,10 @@ class SortTab(QWidget, UndoMixin):
             self.sync_actions()
             error(self, "Не удалось распознать: " + msg)
 
+        turns = dict(self.rotations)
         t = run_task(lambda prog: numbers.read_document(path, zones, mode, progress=prog, pages=todo,
                                                            temps=temps, role="rec", detected=det,
-                                                           template_ink=True), done, fail,
+                                                           template_ink=True, rotations=turns), done, fail,
                      lambda i, n: dlg.setValue(int(100 * i / max(n, 1))))
         self._reading = t
         self.sync_actions()
@@ -462,8 +525,7 @@ class SortTab(QWidget, UndoMixin):
     def sort_table(self):
         if not self.doc:
             return
-        vals = self.values_by_page()
-        self._fill(sorting.sorted_order(vals, bool(self.direction.currentIndex())), vals)
+        self._show_sorted()
         self.commit("сортировка")
 
     def show_page(self, r):
@@ -479,7 +541,8 @@ class SortTab(QWidget, UndoMixin):
         out = out or ask_save(self, safe_output_path(self.path, "отсортирован"))
         if out:
             try:
-                sorting.export_sorted(self.path, self.values_by_page(), out, bool(self.direction.currentIndex()))
+                sorting.export_sorted(self.path, self.values_by_page(), out, bool(self.direction.currentIndex()),
+                                      self.rotations)
                 self.mark_saved()
                 self._saved = True
                 info(self, f"Готово! Страницы сохранены в выбранном порядке: {os.path.basename(out)}",

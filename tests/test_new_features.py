@@ -144,6 +144,36 @@ def win(monkeypatch):
     w.close()
 
 
+def test_preview_page_does_not_write_a_file(tmp_path):
+    from app.core import compress as cz
+    from app.core.pdfutil import render_page
+    src = _scan_pdf(str(tmp_path / "скан.pdf"), n=2, dpi=80)
+    before = open(src, "rb").read()
+    preview = cz.render_preview(src, 0, "strong", dpi=40)
+    assert open(src, "rb").read() == before
+    assert [p.name for p in tmp_path.glob("*.pdf")] == ["скан.pdf"]
+    with pymupdf.open(src) as doc:
+        original = render_page(doc, 0, 40)
+    assert preview.shape == original.shape
+    assert np.abs(preview.astype(int) - original.astype(int)).mean() > 1
+
+
+def test_compress_preview_opens_without_saving(win, tmp_path):
+    from PySide6.QtWidgets import QDialog
+    src = _scan_pdf(str(tmp_path / "скан.pdf"), n=1, dpi=72)
+    t = win.compress
+    win.show_screen(t)
+    t.open(src)
+    t.radios["strong"].setChecked(True)
+    t.page_spin.setValue(1)
+    t.preview()
+    app.processEvents()
+    dialogs = [d for d in app.topLevelWidgets() if isinstance(d, QDialog) and d.objectName() == "CompressPreview"]
+    assert dialogs and dialogs[0].isVisible()
+    assert [p.name for p in tmp_path.glob("*.pdf")] == ["скан.pdf"]
+    dialogs[0].close()
+
+
 def test_compress_screen(win, tmp_path):
     src = _scan_pdf(str(tmp_path / "скан.pdf"), n=2)
     t = win.compress
