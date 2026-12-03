@@ -5,7 +5,7 @@ import os
 from dataclasses import replace
 
 import numpy as np
-from PySide6.QtCore import QEvent, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                QRadioButton, QScrollArea, QSlider, QSpinBox, QSplitter, QTabBar, QVBoxLayout, QWidget)
 
@@ -16,9 +16,10 @@ from ..core.logsetup import log
 from ..core.intake import file_label
 from ..core.pdfutil import NRect, safe_output_path
 from .chrome import DropZone, ScreenHeader
+from .fragment_view import FragmentPageView
 from .fragment_review import fragment_page_pixmap, open_fragment_review, review_stamp
 from .infra import UndoMixin, confirm_discard, settings
-from .widgets import PageView, ask_open_pdf, ask_save, big_button, card, error, info, np_to_pixmap, open_document, zoom_bar
+from .widgets import ask_open_pdf, ask_save, big_button, card, error, info, np_to_pixmap, open_document, zoom_bar
 
 PREVIEW_DPI = 150
 VIEW_DPI = 90
@@ -48,6 +49,7 @@ class FragmentTab(QWidget, UndoMixin):
         self.init_undo()
         self.src = self.dst = None
         self.src_path = self.dst_path = ""
+        self._source_generation = 0
         self.placed: list[fr.Placement] = []
         self.cur_rgba: np.ndarray | None = None
         self.cur_frac = (0.0, 0.0, 1.0, 1.0)
@@ -60,10 +62,21 @@ class FragmentTab(QWidget, UndoMixin):
         self._before_overlay = None
         self._compact = None
         self._tools_tab = None
+        self._last_page_tab = 0
         self._short = None
+        self._split_sizes = [420, 255, 420]
         s = settings()
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(24, 18, 24, 16)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(24, 18, 24, 16)
+        root.setSpacing(12)
+        self.body_scroll = QScrollArea()
+        self.body_scroll.setFrameShape(QFrame.NoFrame)
+        self.body_scroll.setWidgetResizable(True)
+        self.body = QWidget()
+        self.body_scroll.setWidget(self.body)
+        root.addWidget(self.body_scroll, 1)
+        lay = QVBoxLayout(self.body)
+        lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(12)
         self.header = ScreenHeader(
             "Вырезать и перенести",
@@ -86,6 +99,7 @@ class FragmentTab(QWidget, UndoMixin):
         work_layout = QVBoxLayout(work)
         work_layout.setContentsMargins(0, 0, 0, 0)
         self.page_tabs = QTabBar()
+        self.page_tabs.setFocusPolicy(Qt.StrongFocus)
         self.page_tabs.addTab("Источник")
         self.page_tabs.addTab("Результат")
         self.page_tabs.addTab("Настройки")
@@ -94,13 +108,14 @@ class FragmentTab(QWidget, UndoMixin):
         split = self.split = _PageSplitter(Qt.Horizontal)
         split.setChildrenCollapsible(False)
         # --- откуда ---
-        g1, v1 = card("Откуда", "Обведите фрагмент мышью — красная рамка")
-        self.view_src = PageView(color="#e53935")
+        g1, v1 = card("Откуда", "Обведите фрагмент мышью или создайте рамку клавишей Enter")
+        self.view_src = FragmentPageView(source=True)
         self.view_src.rectChanged.connect(self.src_rect_changed)
         v1.addWidget(self.view_src, 1)
         zb = zoom_bar(self.view_src)
         zb.addWidget(QLabel("Страница:"))
         self.sp_src = QSpinBox()
+        self.sp_src.setAccessibleName("Страница источника")
         self.sp_src.setMinimum(1)
         self.sp_src.setToolTip("Страница, с которой вырезать")
         self.sp_src.valueChanged.connect(self.show_src)
@@ -116,6 +131,7 @@ class FragmentTab(QWidget, UndoMixin):
         mv.setSpacing(6)
         mv.addWidget(QLabel("Что вырезать:"))
         self.cb_mode = QComboBox()
+        self.cb_mode.setAccessibleName("Что вырезать")
         for k, v in FRAGMENT_MODES.items():
             self.cb_mode.addItem(v, k)
         self.cb_mode.setCurrentIndex(max(0, self.cb_mode.findData(s.value("frag/mode", "none"))))
@@ -130,6 +146,7 @@ class FragmentTab(QWidget, UndoMixin):
         mv.addWidget(self.cb_mode)
         mv.addWidget(QLabel("Чувствительность:"))
         self.sl_sens = QSlider(Qt.Horizontal)
+        self.sl_sens.setAccessibleName("Чувствительность выделения чернил")
         self.sl_sens.setRange(0, 100)
         self.sl_sens.setValue(int(s.value("frag/sens", 50)))
         self.sl_sens.setToolTip("Больше — берёт бледные штрихи; меньше — меньше лишних точек")
@@ -166,6 +183,7 @@ class FragmentTab(QWidget, UndoMixin):
         rowl.addStretch()
         mv.addLayout(rowl)
         self.lst = QListWidget()
+        self.lst.setAccessibleName("Закреплённые фрагменты")
         self.lst.setToolTip("Закреплённые фрагменты. Выделите и нажмите «Убрать», чтобы удалить")
         self.lst.setMaximumHeight(90)
         mv.addWidget(self.lst, 1)
@@ -181,13 +199,14 @@ class FragmentTab(QWidget, UndoMixin):
         tools_scroll.setMaximumWidth(300)
         split.addWidget(tools_scroll)
         # --- куда ---
-        g2, v2 = card("Куда", "Перетащите фрагмент мышью (или щёлкните место)")
-        self.view_dst = PageView(color="#1565c0")
+        g2, v2 = card("Куда", "Переместите фрагмент мышью или стрелками. Shift + стрелки меняют размер")
+        self.view_dst = FragmentPageView(source=False)
         self.view_dst.rectChanged.connect(self.dst_rect_changed)
         v2.addWidget(self.view_dst, 1)
         zb2 = zoom_bar(self.view_dst)
         zb2.addWidget(QLabel("Страница:"))
         self.sp_dst = QSpinBox()
+        self.sp_dst.setAccessibleName("Страница результата")
         self.sp_dst.setMinimum(1)
         self.sp_dst.setToolTip("Страница, на которую поставить фрагмент")
         self.sp_dst.valueChanged.connect(self.show_dst)
@@ -207,9 +226,6 @@ class FragmentTab(QWidget, UndoMixin):
         split.setStretchFactor(2, 1)
         work_layout.addWidget(split, 1)
         lay.addWidget(work, 1)
-        self.page_tabs.currentChanged.connect(self._layout_pages)
-        self._layout_pages()
-
         where = QHBoxLayout()
         where.addWidget(QLabel("Куда:"))
         self.r_cur = QRadioButton("только эта страница")
@@ -217,6 +233,7 @@ class FragmentTab(QWidget, UndoMixin):
         self.r_all = QRadioButton("все страницы")
         self.r_sel = QRadioButton("страницы:")
         self.ed_pages = QLineEdit()
+        self.ed_pages.setAccessibleName("Номера страниц результата")
         self.ed_pages.setPlaceholderText("например 1-3, 5")
         self.ed_pages.setMaximumWidth(160)
         for w in (self.r_cur, self.r_all, self.r_sel, self.ed_pages):
@@ -227,7 +244,9 @@ class FragmentTab(QWidget, UndoMixin):
         self.r_sel.setToolTip("Фрагмент встанет на перечисленные страницы")
         lay.addLayout(where)
 
-        bottom = QHBoxLayout()
+        self.footer = QWidget()
+        bottom = QHBoxLayout(self.footer)
+        bottom.setContentsMargins(0, 0, 0, 0)
         self.btn_undo = big_button("", self.undo_stack.undo, icon_name="undo-2", ghost=True,
                                    tip="Отменить последнее изменение (Ctrl + Z)")
         self.btn_redo = big_button("", self.undo_stack.redo, icon_name="redo-2", ghost=True,
@@ -245,7 +264,10 @@ class FragmentTab(QWidget, UndoMixin):
         self.btn_save = big_button("Сохранить новый PDF…", self.save, primary=True, icon_name="save",
                                    tip="Сохранить PDF «Куда» со всеми поставленными фрагментами. Исходники не меняются")
         bottom.addWidget(self.btn_save)
-        lay.addLayout(bottom)
+        root.addWidget(self.footer)
+        self.page_tabs.currentChanged.connect(self._layout_pages)
+        self.split.splitterMoved.connect(self._remember_split_sizes)
+        self._layout_pages()
         self._timer = QTimer(self, singleShot=True, interval=200, timeout=self.recut)
         self.reset_undo()
 
@@ -273,6 +295,7 @@ class FragmentTab(QWidget, UndoMixin):
         margins = (12, 8, 12, 8) if short else (24, 18, 24, 16)
         self.layout().setContentsMargins(*margins)
         self.layout().setSpacing(6 if short else 12)
+        self.body.layout().setSpacing(6 if short else 12)
         self.header.sub.setVisible(not short)
         self.header.steps.setVisible(not short)
         for zone in (self.dz_src, self.dz_dst):
@@ -284,18 +307,42 @@ class FragmentTab(QWidget, UndoMixin):
             card.findChild(QLabel, "Hint").setVisible(not short)
 
     def _layout_pages(self, *_):
+        was_side_by_side = self._compact is False
         self._compact = self.width() < SIDE_BY_SIDE_WIDTH
         self._tools_tab = self.width() < TOOLS_TAB_WIDTH
-        if not self._tools_tab and self.page_tabs.currentIndex() == 2:
-            self.page_tabs.setCurrentIndex(1)
-        self.page_tabs.setTabVisible(2, self._tools_tab)
+        with QSignalBlocker(self.page_tabs):
+            if was_side_by_side and self._compact:
+                focus = self.focusWidget()
+                if focus is not None:
+                    if self.card_src.isAncestorOf(focus):
+                        self.page_tabs.setCurrentIndex(0)
+                    elif self.card_dst.isAncestorOf(focus):
+                        self.page_tabs.setCurrentIndex(1)
+            if not self._tools_tab and self.page_tabs.currentIndex() == 2:
+                self.page_tabs.setCurrentIndex(self._last_page_tab)
+            self.page_tabs.setTabVisible(2, self._tools_tab)
         self.page_tabs.setVisible(self._compact)
         tab = self.page_tabs.currentIndex()
+        if tab in (0, 1):
+            self._last_page_tab = tab
         self.card_src.setVisible(not self._compact or tab == 0)
         self.card_dst.setVisible(not self._compact or tab == 1)
         self.tools_scroll.setVisible(not self._tools_tab or tab == 2)
         self.tools_scroll.setMaximumWidth(16777215 if self._tools_tab else 300)
-        self.split.setSizes([420, 255, 420])
+        self.split.setSizes(self._split_sizes)
+        self.btn_save.setText("Сохранить PDF…" if self._tools_tab else "Сохранить новый PDF…")
+        self.btn_review.setText("Результат" if self._tools_tab else "Открыть результат")
+        self.btn_review.setAccessibleName("Открыть результат")
+        self.r_cur.setText("Эта страница" if self._tools_tab else "только эта страница")
+        self.r_all.setText("Все" if self._tools_tab else "все страницы")
+        self.r_sel.setText("Список" if self._tools_tab else "страницы:")
+
+    def _remember_split_sizes(self, *_):
+        sizes = self.split.sizes()
+        if not self._compact:
+            self._split_sizes = sizes
+        elif not self._tools_tab:
+            self._split_sizes[1] = sizes[1]
 
     def _show_before(self):
         if self.dst is None or self._before_overlay is not None:
@@ -318,20 +365,24 @@ class FragmentTab(QWidget, UndoMixin):
     def get_state(self):
         return dict(placed=[self._pl_tuple(p) for p in self.placed], src=self.view_src.get_nrect(),
                     dst=self.view_dst.get_nrect(), mode=self.cb_mode.currentData(), sens=self.sl_sens.value(),
-                    keep=self.chk_keep.isChecked(), retouch=self.cur_retouch, retouch_page=self._retouch_page)
+                    keep=self.chk_keep.isChecked(), retouch=self.cur_retouch, retouch_page=self._retouch_page,
+                    selection_source=(self._source_generation, self.sp_src.value()))
 
     def set_state(self, st):
         self._loading = True
         self.placed = [fr.Placement(*t[:8], retouch=t[8] if len(t) > 8 else ()) for t in st["placed"]]
-        self.cur_retouch = st.get("retouch", ())
-        self._retouch_page = st.get("retouch_page")
+        # Закреплённые фрагменты помнят свои файлы. У активной рамки и мазков свой лист-источник.
+        source = (self._source_generation, self.sp_src.value())
+        same_source = st.get("selection_source", source) == source
+        self.cur_retouch = st.get("retouch", ()) if same_source else ()
+        self._retouch_page = st.get("retouch_page") if same_source else None
         self.cb_mode.setCurrentIndex(max(0, self.cb_mode.findData(st["mode"])))
         self.sl_sens.setValue(st["sens"])
         self.chk_keep.setChecked(st["keep"])
         self._loading = False
         self.refresh_list()
         self.show_dst()
-        if st["src"] is not None and self.src is not None:
+        if same_source and st["src"] is not None and self.src is not None:
             self.view_src.set_nrect(st["src"], emit=False)
             self.recut(keep_dst=st["dst"])
         else:
@@ -350,28 +401,45 @@ class FragmentTab(QWidget, UndoMixin):
         return 2 if (self.placed or self.cur_rgba is not None) else 1
 
     def accept_files(self, paths):
-        for p in paths[:2]:
-            if self.src is None or (len(paths) == 2 and p == paths[0]):
-                self.open_src(p)
+        if len(paths) >= 2:
+            opened_source = self.open_src(paths[0])
+            self.open_dst(paths[1])
+            if opened_source:
+                self.page_tabs.setCurrentIndex(0)
+        elif paths:
+            if self.src is None:
+                self.open_src(paths[0])
             else:
-                self.open_dst(p)
+                self.open_dst(paths[0])
 
     # ---------- файлы ----------
-    def open_src(self, path: str = ""):
+    def open_src(self, path: str = "") -> bool:
         path = path or ask_open_pdf(self, "Файл, из которого вырезать")
         if not path:
-            return
+            return False
         path, doc = open_document(self, path)
         if doc is None:
-            return
+            return False
         if self.src is not None:
             self.src.close()
         self.src_path, self.src = path, doc
+        self._source_generation += 1
         self.dz_src.set_loaded(f"{file_label(path)} · {len(self.src)} стр.")
-        self.sp_src.setMaximum(len(self.src))
+        with QSignalBlocker(self.sp_src):
+            self.sp_src.setRange(1, len(self.src))
+            self.sp_src.setValue(1)
+        self._timer.stop()
         self.view_src.clear_boxes()
+        self.view_dst.remove_box("main")
+        self.cur_rgba = None
+        self._ink = None
+        self.lbl_prev.clear()
         self._drop_retouch("открыт другой файл")
+        self._retouch_ui()
+        self.page_tabs.setCurrentIndex(0)
         self.show_src()
+        self.view_src.fit()
+        return True
 
     def open_dst(self, path: str = ""):
         path = path or ask_open_pdf(self, "Файл, в который вставить")
@@ -387,14 +455,18 @@ class FragmentTab(QWidget, UndoMixin):
             self.dst.close()
         self.dst_path, self.dst = path, doc
         self.dz_dst.set_loaded(f"{file_label(path)} · {len(self.dst)} стр.")
-        self.sp_dst.setMaximum(len(self.dst))
+        with QSignalBlocker(self.sp_dst):
+            self.sp_dst.setRange(1, len(self.dst))
+            self.sp_dst.setValue(1)
         self.placed = []
         self.refresh_list()
         self._last_export = None
         self.btn_review.setEnabled(False)
         self.view_dst.clear_boxes()
         self._saved = False
+        self.page_tabs.setCurrentIndex(1)
         self.show_dst()
+        self.view_dst.fit()
         if self.view_src.get_nrect() is not None:
             self.recut()
         self.reset_undo()
@@ -587,6 +659,8 @@ class FragmentTab(QWidget, UndoMixin):
         self.refresh_list()
         self.show_dst()
         self.commit("фрагмент поставлен")
+        self.page_tabs.setCurrentIndex(0)
+        self.view_src.setFocus()
         if len(copies) == 1:
             info(self, "Фрагмент закреплён. Обведите следующий или сохраните PDF.")
         else:
@@ -655,19 +729,27 @@ class FragmentTab(QWidget, UndoMixin):
     # ---------- подсказка ----------
     def tour_steps(self):
         from .tour import Step
+
+        def pane_step(pane, target, title, text):
+            def reveal():
+                if self._compact and self.page_tabs.isTabVisible(pane):
+                    self.page_tabs.setCurrentIndex(pane)
+            return Step(target, title, text, prepare=reveal, reveal_from=self.split)
+
         return [
             Step(None, "Вырезать и перенести", "Выделите участок страницы и поставьте его в другой PDF — целиком "
                  "или без белого фона."),
             Step(self.dz_src, "1. Откуда", "Откройте PDF, в котором есть нужный участок."),
             Step(self.dz_dst, "…и куда", "Откройте PDF, куда его поставить. Можно тот же самый файл."),
-            Step(self.card_src, "2. Обведите участок", "Выберите страницу и обведите участок мышью. Рамку можно "
-                 "двигать и тянуть за синий уголок."),
-            Step(self.cb_mode, "Что оставить", "Выберите, что вырезать: чернила определённого цвета, цветной "
-                 "штамп, всё кроме белого или участок как есть, вместе с бумагой."),
-            Step(self.lbl_prev, "Проверьте", "Здесь видно, что вырезалось; клетки — прозрачный фон. Лишнее "
-                 "убирается рамкой, ползунком чувствительности или кнопкой «Доработать»."),
-            Step(self.card_dst, "Поставьте на место", "Участок появился на странице «Куда». Перетащите его мышью "
-                 "или щёлкните нужное место. Размер — за синий уголок, «1:1» — исходный размер."),
+            pane_step(0, self.card_src, "2. Выделите участок", "Обведите участок мышью или перейдите к странице "
+                      "клавишей Tab и нажмите Enter. Стрелки двигают рамку, Shift со стрелками меняет размер."),
+            pane_step(2, self.cb_mode, "Что оставить", "Выберите, что вырезать: чернила определённого цвета, "
+                      "цветной штамп, всё кроме белого или участок как есть, вместе с бумагой."),
+            pane_step(2, self.lbl_prev, "Проверьте", "Здесь видно, что вырезалось; клетки — прозрачный фон. "
+                      "Лишнее убирается рамкой, ползунком чувствительности или кнопкой «Доработать»."),
+            pane_step(1, self.card_dst, "Поставьте на место", "Перетащите вставку мышью или подвиньте стрелками. "
+                      "Потяните за синий уголок или нажмите Shift со стрелкой, чтобы изменить размер. "
+                      "Кнопка «1:1» вернёт исходный размер."),
             Step(self.r_cur, "На несколько страниц", "Тот же фрагмент можно поставить на эту страницу, на все "
                  "или на список, например «1-3, 5» — как на экране «Картинка»."),
             Step(self.btn_save, "3. Сохраните", "Создаётся новый PDF, исходные не меняются. "

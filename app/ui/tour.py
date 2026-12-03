@@ -17,6 +17,7 @@ class Step:
     title: str
     text: str
     prepare: Optional[Callable[[], None]] = None   # например, раскрыть «Дополнительно»
+    reveal_from: Optional[QWidget] = None          # видимая панель, из которой prepare откроет цель
 
 
 def _parse_rgba(s: str) -> QColor:
@@ -96,6 +97,10 @@ class TourOverlay(QWidget):
         """Прокрутить экран так, чтобы подсвеченный элемент был виден (маленькое окно/крупный шрифт)."""
         st = self.steps[self.i] if self.steps else None
         t = st.target if st else None
+        if not self.isVisible():
+            return
+        if t is not None and not t.isVisible() and st.reveal_from is not None and st.reveal_from.isVisible():
+            st.prepare()
         if t is not None and t.isVisible():
             from PySide6.QtWidgets import QScrollArea
             p = t.parentWidget()
@@ -173,6 +178,9 @@ class TourOverlay(QWidget):
             # Ctrl+O, Ctrl+Z, Delete… во время подсказки не срабатывают: иначе поверх затемнения
             # открывается окно выбора файла или незаметно меняется работа под подсказкой
             return True
+        if e.type() == QEvent.Hide and obj is self.steps[self.i].target and self.steps[self.i].reveal_from is not None:
+            # Узкая компоновка может перенести текущую цель на соседнюю вкладку.
+            QTimer.singleShot(0, self, self._reveal)
         if obj is self.host and e.type() in (QEvent.Resize, QEvent.Move):
             QTimer.singleShot(0, self, self.relayout)
         return False

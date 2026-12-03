@@ -523,11 +523,14 @@ class Workspace:
 
     KEEP = ("ScreenHeader", "DropZone", "FileStartPanel", "EmptyHint")
 
-    def __init__(self, screen: QWidget, ready, title: str, text: str, icon_name: str = "file-plus"):
+    def __init__(self, screen: QWidget, ready, title: str, text: str, icon_name: str = "file-plus",
+                 *, body: QWidget | None = None, footer: QWidget | None = None):
         self.screen, self.ready = screen, ready
-        layout = screen.layout()
+        layout = (body if body is not None else screen).layout()
         self.items = [w for w in _layout_widgets(layout)
                       if type(w).__name__ not in self.KEEP and not w.property("always") and not w.isHidden()]
+        if footer is not None:
+            self.items.append(footer)
         self.hint = EmptyHint(title, text, icon_name)
         # подсказка — сразу под строкой с плашками «перетащите PDF»
         index = 0

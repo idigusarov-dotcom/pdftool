@@ -306,7 +306,8 @@ class MainWindow(QMainWindow):
                                  "list-ordered"),
             self.fragment: Workspace(self.fragment, lambda: self.fragment.src is not None or self.fragment.dst is not None,
                                      "Откройте два PDF", "Первый — откуда вырезать участок, "
-                                     "второй — куда вставить. Можно один и тот же файл.", "scissors"),
+                                     "второй — куда вставить. Можно один и тот же файл.", "scissors",
+                                     body=self.fragment.body, footer=self.fragment.footer),
             self.batch: Workspace(self.batch, lambda: bool(self.batch.items), "Добавьте пары файлов",
                                   "Для каждой пары — PDF-источник и PDF назначения. Чтобы просто уменьшить много PDF, нажмите "
                                   "«Сжать несколько PDF…».", "layers"),
@@ -497,7 +498,7 @@ class MainWindow(QMainWindow):
     def tour_steps_for(self, w):
         """Шаги подсказки только по тому, что сейчас есть на экране (или в свёрнутом «Дополнительно»)."""
         steps = [st for st in w.tour_steps() if st.target is None or st.target.window() is self]
-        return [st for st in steps if st.target is None or reachable(st.target, w)]
+        return [st for st in steps if st.target is None or reachable(st.reveal_from or st.target, w)]
 
     def start_tour(self):
         if self.tour is not None:
@@ -505,12 +506,15 @@ class MainWindow(QMainWindow):
         w = self.current()
         w.header.hide_offer()
         opened = {c: c.is_expanded() for c in w.findChildren(Collapsible)}
+        initial_tab = w.page_tabs.currentIndex() if w is self.fragment else None
         steps = self.tour_steps_for(w)
         self.tour = TourOverlay(self.centralWidget(), steps, SCREENS[self.tabs.currentIndex()][0])
         def done():
             self.tour = None
             for c, was in opened.items():   # вернуть «Дополнительно» как было
                 c.set_expanded(was)
+            if initial_tab is not None and w.page_tabs.isTabVisible(initial_tab):
+                w.page_tabs.setCurrentIndex(initial_tab)
             self.current().header.help.setFocus()
         self.tour.finished.connect(done)
         return self.tour

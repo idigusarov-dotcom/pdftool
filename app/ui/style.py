@@ -230,6 +230,7 @@ QHeaderView::section {{ background: {c['surface']}; color: {c['muted']}; border:
     border-bottom: 1px solid {c['border']}; padding: 6px; font-weight: 600; font-size: 12px; }}
 QTableCornerButton::section {{ background: {c['surface']}; border: none; }}
 QGraphicsView {{ background: {c['page']}; border: 1px solid {c['border']}; border-radius: 10px; }}
+FragmentPageView {{ border: 2px solid {c['border']}; }}
 QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
 QScrollBar::handle:vertical {{ background: {c['border_strong']}; border-radius: 3px; min-height: 30px; }}
 QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 2px; }}
@@ -297,7 +298,7 @@ QMenu::separator {{ height: 1px; background: {c['border']}; margin: 4px 8px; }}
     border-radius: 10px; padding: 10px 12px; font-weight: 600; }}
 #Hint {{ color: {c['muted']}; font-size: 13px; font-weight: 400; }}
 QPushButton:focus, QToolButton:focus, #Sidebar QPushButton:focus, #AdvancedHead:focus,
-#Toast QPushButton:focus, #DropZone:focus {{ border: 2px solid {c['accent']}; }}
+#Toast QPushButton:focus, #DropZone:focus, FragmentPageView:focus {{ border: 2px solid {c['accent']}; }}
 QPushButton[kind="primary"]:focus {{ border: 2px solid {c['text']}; }}
 QCheckBox::indicator:focus, QRadioButton::indicator:focus {{ border: 2px solid {c['accent']}; }}
 QPushButton[kind="primary"]:pressed {{ background: {c['primary_hover']}; }}

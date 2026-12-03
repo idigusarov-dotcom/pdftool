@@ -51,7 +51,12 @@ jobs:
         run: |
           foreach ($scale in "1.25", "1.5") {
             $env:QT_SCALE_FACTOR = $scale
-            $trace = & python -m pytest -q --tb=short --junitxml=windows-dpi.xml tests/test_fragment_workspace.py::test_compact_transfer_keeps_placement_and_opens_written_file 2>&1
+            $tests = @(
+              "tests/test_fragment_workspace.py::test_compact_transfer_keeps_placement_and_opens_written_file"
+              "tests/test_fragment_compact_actions.py::test_transfer_actions_stay_visible_with_first_run_tour"
+              "tests/test_fragment_keyboard.py::test_keyboard_cut_resize_position_and_export"
+            )
+            $trace = & python -m pytest -q --tb=short --junitxml=windows-dpi.xml @tests 2>&1
             $code = $LASTEXITCODE
             $trace | Out-Host
             if ($code -ne 0) {
@@ -204,6 +209,8 @@ jobs:
             tests/test_platform.py::test_preview_extract_and_save_current_pages \
             tests/test_retouch.py::test_pinch_in_retouch_dialog \
             tests/test_fragment_workspace.py::test_compact_transfer_keeps_placement_and_opens_written_file \
+            tests/test_fragment_compact_actions.py::test_transfer_actions_stay_visible_with_first_run_tour \
+            tests/test_fragment_keyboard.py::test_keyboard_cut_resize_position_and_export \
             tests/test_e2e_sign.py::test_preview_renders_requested_receipt
       - uses: actions/upload-artifact@v4
         if: always()

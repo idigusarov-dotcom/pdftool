@@ -5,6 +5,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pymupdf
 import pytest
+import shiboken6
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
@@ -13,7 +14,7 @@ from app.core.pdfutil import NRect
 from app.main import MainWindow, setup_app
 from app.ui.fragment_review import _FragmentReview
 from app.ui.infra import settings
-from app.ui.tab_fragment import SIDE_BY_SIDE_WIDTH
+from app.ui.tab_fragment import FragmentTab, SIDE_BY_SIDE_WIDTH
 
 
 def _wait_for_layout(editor, viewport):
@@ -101,6 +102,53 @@ def test_compact_transfer_keeps_placement_and_opens_written_file(tmp_path, monke
     assert len(review._outlines) == 1
     review.close()
     window.close()
+
+
+def test_compact_navigation_follows_files_and_next_fragment(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setenv("PDFTOOL_SETTINGS", "PdfToolTestFragmentNavigation")
+    monkeypatch.setattr("app.ui.tab_fragment.info", lambda *_: None)
+    target = str(tmp_path / "drawing.pdf")
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=200, height=200)
+        page.draw_rect((25, 25, 75, 75), fill=(1, 0, 0))
+        doc.save(target)
+
+    f = FragmentTab()
+    f.resize(670, 620)
+    f.show()
+    try:
+        app.processEvents()
+        f.open_dst(target)
+        assert f.page_tabs.currentIndex() == 1 and f.card_dst.isVisible()
+        # Можно вырезать и переносить между страницами двух копий одного PDF.
+        f.accept_files([target, target])
+        assert f.src is not None and f.dst is not None
+        assert f.page_tabs.currentIndex() == 0 and f.card_src.isVisible()
+        for last_page in (0, 1):
+            QTest.mouseClick(f.page_tabs, Qt.LeftButton, pos=f.page_tabs.tabRect(last_page).center())
+            QTest.mouseClick(f.page_tabs, Qt.LeftButton, pos=f.page_tabs.tabRect(2).center())
+            assert f.tools_scroll.isVisible() and f.page_tabs.currentIndex() == 2
+            f.resize(850, 620)
+            app.processEvents()
+            assert f.page_tabs.currentIndex() == last_page
+            f.resize(670, 620)
+            app.processEvents()
+
+        f.cb_mode.setCurrentIndex(f.cb_mode.findData("none"))
+        f.page_tabs.setCurrentIndex(0)
+        f.view_src.set_nrect(NRect(.12, .12, .38, .38))
+        f.page_tabs.setCurrentIndex(2)
+        f.place_current()
+        assert len(f.placed) == 1
+        assert f.page_tabs.currentIndex() == 0 and f.card_src.isVisible()
+        assert f.view_src.get_nrect() is None
+    finally:
+        f.close()
+        for document in (f.src, f.dst):
+            if document is not None:
+                document.close()
+        shiboken6.delete(f)
 
 
 @pytest.mark.parametrize("rotation", [0, 90, 180, 270])
