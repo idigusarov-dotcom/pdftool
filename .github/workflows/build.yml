@@ -71,6 +71,16 @@ jobs:
           name: e2e-shots-windows
           path: e2e-shots/
           if-no-files-found: ignore
+      - name: Компактное окно переноса при масштабе Windows 125% и 150%
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: windows
+        run: |
+          foreach ($scale in "1.25", "1.5") {
+            $env:QT_SCALE_FACTOR = $scale
+            python -m pytest -q tests/test_fragment_workspace.py::test_compact_transfer_keeps_placement_and_opens_written_file
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Build exe
         run: pyinstaller --noconfirm --clean pdftool.spec
       - name: Smoke test exe (запуск собранного PdfTool.exe, самопроверка, снимки окна)
@@ -182,6 +192,7 @@ jobs:
             tests/test_platform.py::test_theme_mode_and_old_setting \
             tests/test_platform.py::test_preview_extract_and_save_current_pages \
             tests/test_retouch.py::test_pinch_in_retouch_dialog \
+            tests/test_fragment_workspace.py::test_compact_transfer_keeps_placement_and_opens_written_file \
             tests/test_e2e_sign.py::test_preview_renders_requested_receipt
       - uses: actions/upload-artifact@v4
         if: always()
