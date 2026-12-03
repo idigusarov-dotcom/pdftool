@@ -165,6 +165,26 @@ jobs:
           python -m pip install -r requirements-dev.txt -c constraints-macos.txt
           pip install dmgbuild -c constraints-macos.txt
           python -c "import platform, PySide6, pymupdf, numpy; print(platform.machine(), platform.mac_ver()[0], PySide6.__version__, pymupdf.VersionBind, numpy.__version__)"
+      - name: Окна и кнопки в нативном интерфейсе macOS
+        id: macos_native
+        timeout-minutes: 5
+        env:
+          QT_QPA_PLATFORM: cocoa
+          PDFTOOL_E2E_SHOTS: e2e-shots/cocoa
+        run: |
+          python -m pytest -q --tb=short \
+            tests/test_platform.py::test_theme_mode_and_old_setting \
+            tests/test_platform.py::test_preview_extract_and_save_current_pages \
+            tests/test_retouch.py::test_pinch_in_retouch_dialog \
+            tests/test_fragment_workspace.py::test_compact_transfer_keeps_placement_and_opens_written_file \
+            tests/test_fragment_compact_actions.py::test_transfer_actions_stay_visible_with_first_run_tour \
+            tests/test_fragment_keyboard.py::test_keyboard_cut_resize_position_and_export \
+            tests/test_text_live_preview.py::test_preview_is_removed_on_cancel_and_fit_keeps_original \
+            tests/test_text_replacement_dialog.py::test_enter_validates_latest_input_before_applying \
+            'tests/test_text_dialog_layout.py::test_large_edge_edit_is_visible_and_field_does_not_cover_it[90]' \
+            tests/test_textedit.py::test_rotating_after_typing_keeps_accepted_layout_and_pixels \
+            tests/test_e2e_sign.py::test_preview_renders_requested_receipt > "$RUNNER_TEMP/pytest-mac.log" 2>&1
+          tail -20 "$RUNNER_TEMP/pytest-mac.log"
       - name: Build PdfTool.app
         run: |
           pyinstaller --noconfirm --clean pdftool.spec
@@ -192,39 +212,22 @@ jobs:
         id: macos_tests
         run: |
           python -m pip install 'pytest-timeout==2.4.0'
-          python -m pytest -v -rs --timeout=240 --timeout-method=thread tests > "$RUNNER_TEMP/pytest-mac.log" 2>&1 || {
-            tail -100 "$RUNNER_TEMP/pytest-mac.log"
-            detail=$(tail -100 "$RUNNER_TEMP/pytest-mac.log")
-            detail="${detail//'%'/'%25'}"
-            detail="${detail//$'\r'/'%0D'}"
-            detail="${detail//$'\n'/'%0A'}"
-            printf '::error title=pytest macOS %s::%s\n' "${{ matrix.arch }}" "$detail"
-            {
-              echo '```text'
-              tail -100 "$RUNNER_TEMP/pytest-mac.log"
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          }
+          python -m pytest -v -rs --timeout=240 --timeout-method=thread tests > "$RUNNER_TEMP/pytest-mac.log" 2>&1
           tail -20 "$RUNNER_TEMP/pytest-mac.log"
-      - name: Окна и кнопки в нативном интерфейсе macOS
-        timeout-minutes: 5
-        env:
-          QT_QPA_PLATFORM: cocoa
-          PDFTOOL_E2E_SHOTS: e2e-shots/cocoa
+      - name: Причина ошибки тестов macOS
+        if: failure() && (steps.macos_tests.outcome == 'failure' || steps.macos_native.outcome == 'failure')
         run: |
-          python -m pytest -q \
-            tests/test_platform.py::test_theme_mode_and_old_setting \
-            tests/test_platform.py::test_preview_extract_and_save_current_pages \
-            tests/test_retouch.py::test_pinch_in_retouch_dialog \
-            tests/test_fragment_workspace.py::test_compact_transfer_keeps_placement_and_opens_written_file \
-            tests/test_fragment_compact_actions.py::test_transfer_actions_stay_visible_with_first_run_tour \
-            tests/test_fragment_keyboard.py::test_keyboard_cut_resize_position_and_export \
-            tests/test_text_live_preview.py::test_preview_is_removed_on_cancel_and_fit_keeps_original \
-            tests/test_text_replacement_dialog.py::test_enter_validates_latest_input_before_applying \
-            'tests/test_text_dialog_layout.py::test_large_edge_edit_is_visible_and_field_does_not_cover_it[90]' \
-            tests/test_textedit.py::test_rotating_after_typing_keeps_accepted_layout_and_pixels \
-            tests/test_e2e_sign.py::test_preview_renders_requested_receipt
+          tail -100 "$RUNNER_TEMP/pytest-mac.log"
+          detail=$(tail -100 "$RUNNER_TEMP/pytest-mac.log")
+          detail="${detail//'%'/'%25'}"
+          detail="${detail//$'\r'/'%0D'}"
+          detail="${detail//$'\n'/'%0A'}"
+          printf '::error title=pytest macOS %s::%s\n' "$PDFTOOL_ARCH" "$detail"
+          {
+            echo '```text'
+            tail -100 "$RUNNER_TEMP/pytest-mac.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
