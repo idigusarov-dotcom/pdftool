@@ -14,14 +14,15 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QColorDialog, QComboBox,
 
 from ..core import ocr
 from ..core import textedit as editor
+from ..core.intake import file_label
 from ..core.pdfutil import Cancelled, PdfError, human_error, safe_output_path
 from . import style
 from .chrome import DropZone, FileStartPanel, ScreenHeader
 from .infra import UndoMixin
 from .thumbs import page_pixmap, visible_rows
 from .tour import Step
-from .widgets import (PageView, ask_open_pdf, ask_save, big_button, error, info, progress_window,
-                      try_open_pdf, zoom_bar)
+from .widgets import (PageView, ask_open_pdf, ask_save, big_button, error, info, open_document, progress_window,
+                      zoom_bar)
 
 MODES = {
     "line": ("Изменить строку", "Щёлкните по строке, которую хотите изменить. Tab — следующая строка, Enter — править."),
@@ -515,17 +516,17 @@ class TextTab(QWidget, UndoMixin):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 18, 24, 16)
         self.header = ScreenHeader("Текст", "Редактируйте текст на странице, исправляйте сканы и заполняйте формы.",
-                                   ["Откройте PDF", "Внесите правки", "Сохраните копию"])
+                                   ["Откройте файл", "Внесите правки", "Сохраните копию"])
         layout.addWidget(self.header)
-        self.start = FileStartPanel("Откройте PDF", "Перетащите документ для редактирования текста",
-                                   "Выбрать PDF…", lambda: self.open(ask_open_pdf(self)))
+        self.start = FileStartPanel("Откройте документ", "Перетащите PDF, Word или картинку для правки текста",
+                                   "Выбрать файл…", lambda: self.open(ask_open_pdf(self)))
         self.start.files.connect(self.accept_files)
         layout.addWidget(self.start, 1)
         self.editor = QWidget()
         layout.addWidget(self.editor, 1)
         layout = QVBoxLayout(self.editor)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.dz = DropZone("Открыть PDF")
+        self.dz = DropZone("Открыть документ")
         self.dz.files.connect(self.accept_files)
         self.dz.clicked.connect(lambda: self.open(ask_open_pdf(self)))
         layout.addWidget(self.dz)
@@ -710,13 +711,14 @@ class TextTab(QWidget, UndoMixin):
     def open(self, path, page_number=0, layout=None):
         if not path:
             return False
-        if (same_path(self.path, path) and self.page_layout == layout and os.path.isfile(path)
-                and editor.file_stamp(path) == self.stamp):
-            self.page_num.setValue(page_number + 1)
-            return True
-        doc = try_open_pdf(self, path)
+        path, doc = open_document(self, path)
         if doc is None:
             return False
+        if (same_path(self.path, path) and self.page_layout == layout and os.path.isfile(path)
+                and editor.file_stamp(path) == self.stamp):
+            doc.close()
+            self.page_num.setValue(page_number + 1)
+            return True
         if self.is_dirty() and QMessageBox.question(self, "Открыть другой PDF?",
                 "Закрыть документ с несохранёнными изменениями?", QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No) != QMessageBox.Yes:
@@ -745,7 +747,7 @@ class TextTab(QWidget, UndoMixin):
             self.btn_cover.setChecked(True)
         self.query.clear()
         self.reset_undo()
-        self.dz.set_loaded(os.path.basename(path))
+        self.dz.set_loaded(file_label(path))
         with QSignalBlocker(self.thumbs):
             self.thumbs.clear()
             self.thumbs.addItems([str(i + 1) for i in range(len(doc))])

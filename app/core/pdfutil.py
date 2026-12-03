@@ -170,7 +170,11 @@ def render_page(doc: pymupdf.Document, index: int, dpi: int = 150) -> np.ndarray
 
 
 def safe_output_path(input_path: str, suffix: str, ext: str = ".pdf") -> str:
-    """Новое имя файла рядом с исходным, никогда не перезаписывает существующий."""
+    """Новое имя файла рядом с исходным, никогда не перезаписывает существующий.
+    Если PDF собран из Word, Excel, презентации или картинки, имя предлагается рядом с тем файлом,
+    а не во временной папке."""
+    from .intake import opened_from
+    input_path = opened_from(input_path)
     base, _ = os.path.splitext(input_path)
     cand = f"{base}_{suffix}{ext}"
     n = 2

@@ -26,7 +26,7 @@ def load_image(path: str, remove_white: bool = False) -> Image.Image:
     except Image.DecompressionBombError as e:
         raise PdfError(f"Картинка «{name}» слишком большая. Уменьшите её и попробуйте снова.") from e
     except (OSError, ValueError, SyntaxError) as e:
-        raise PdfError(f"Не удалось открыть картинку «{name}»: файл повреждён или это не PNG/JPG.") from e
+        raise PdfError(f"Не удалось открыть картинку «{name}»: файл повреждён или это не изображение.") from e
     if max(img.size) > MAX_SIDE:
         img = img.copy()
         img.thumbnail((MAX_SIDE, MAX_SIDE), Image.LANCZOS)
