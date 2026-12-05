@@ -37,7 +37,7 @@ def test_stamp_tour_on_first_visit_selection_and_placed_stamp(win, tmp_path):
     QTest.mouseClick(win.nav["stamps"], Qt.LeftButton)
     tab = win.stamps
     assert wait_until(QApplication.instance(), tab.header.offer.isVisible, timeout=3)
-    basic = [None, tab.dz, None, tab.btn_library]
+    basic = [None, tab.dz, None, tab.btn_library, tab.btn_sets]
     assert tab.header.offer.isVisible() and saved.value("tour/stamps", False, type=bool)
     walk(win, tab.header.offer_show, basic)
 
@@ -57,6 +57,7 @@ def test_stamp_tour_on_first_visit_selection_and_placed_stamp(win, tmp_path):
     QTest.mouseClick(win.nav["help"], Qt.LeftButton)
     help_text = win.helppage.text.toPlainText().split("Штампы\n")[-1].split("Общее\n")[0]
     assert "Место и размер" in help_text and "Поставить" in help_text and "Запишите результат" in help_text
+    assert "Наборы штампов" in help_text
     assert "Сохраните штамп" in win.helppage.text.toPlainText()
     QTest.mouseClick(win.nav["fragment"], Qt.LeftButton)
     win.offer_tour("fragment")
