@@ -17,10 +17,11 @@ from .widgets import ask_save, big_button, progress_window
 
 
 class StampPlacementDialog(QDialog):
-    def __init__(self, parent, target, owner=None):
+    def __init__(self, parent, target, owner=None, *, protected_inputs=()):
         super().__init__(parent)
         self.owner = owner
         self.target = target
+        self.protected_inputs = tuple(protected_inputs) + (target.inputs if target else ())
         self.staging = None
         self._display_path = ""
         self.setWindowTitle("Расстановка штампов")
@@ -84,7 +85,7 @@ class StampPlacementDialog(QDialog):
             self.setWindowTitle(f"Расстановка штампов — {file_label(self.tab.path)}")
             self.status.setText("Расставьте штампы и сохраните PDF в отдельный файл.")
         ready = self.tab.doc is not None and not self.tab.has_pending
-        self.btn_export.setEnabled(ready and bool(self.tab.placements))
+        self.btn_export.setEnabled(self.tab.can_export)
         existing = self.owner is not None and stamp_output.count_for_screen(self.owner)
         self.btn_apply.setEnabled(ready and bool(existing or self.tab.placements))
 
@@ -107,7 +108,8 @@ class StampPlacementDialog(QDialog):
         if not self.btn_export.isEnabled():
             return False
         source = self.target.source if self.target else self.tab.path
-        out = out or ask_save(self, safe_output_path(source, "со_штампами"))
+        suffix = "со_штампами" if self.tab.placements else "без_штампов"
+        out = out or ask_save(self, safe_output_path(source, suffix))
         if not out:
             return False
         try:
@@ -115,7 +117,7 @@ class StampPlacementDialog(QDialog):
                 self.target.check_files()
             with progress_window(self, "Сохраняем PDF со штампами…") as job:
                 job.run(stamps.apply_stamps, self.tab.path, out, tuple(self.tab.placements),
-                        expected_stamp=self.tab.stamp, protected_inputs=self.target.inputs if self.target else (),
+                        expected_stamp=self.tab.stamp, protected_inputs=self.protected_inputs,
                         before_publish=self.target.check_files if self.target else None)
         except Cancelled:
             return False
@@ -123,12 +125,11 @@ class StampPlacementDialog(QDialog):
             self.status.setText(human_error(exc))
             return False
         self.status.setText(f"Копия сохранена · {os.path.basename(out)}")
-        if self.owner is None:
-            self.tab.mark_saved()
+        self.tab.record_export(mark_clean=self.owner is None)
         return True
 
     def reject(self):
-        if self.owner is None and self.tab.placements and self.tab.is_dirty():
+        if self.owner is None and (self.tab.placements or self.tab.last_export_count) and self.tab.is_dirty():
             answer = QMessageBox.question(self, "Закрыть без сохранения?",
                                           "Есть несохранённые штампы. Закрыть расстановку?",
                                           QMessageBox.Yes | QMessageBox.No, QMessageBox.No)

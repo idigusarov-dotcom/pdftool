@@ -349,9 +349,11 @@ class BoxItem(QGraphicsRectItem):
         if self.pixmap is not None and self.paint_image:
             painter.drawPixmap(self.rect(), self.pixmap, QRectF(self.pixmap.rect()))
         super().paint(painter, option, widget)
+        painter.fillRect(self.handle_rect(), QColor("#1565c0"))
+
+    def handle_rect(self):
         r = self.rect()
-        painter.fillRect(QRectF(r.right() - self.HANDLE, r.bottom() - self.HANDLE, self.HANDLE, self.HANDLE),
-                         QColor("#1565c0"))
+        return QRectF(r.right() - self.HANDLE, r.bottom() - self.HANDLE, self.HANDLE, self.HANDLE)
 
     def _in_handle(self, p: QPointF) -> bool:
         r = self.rect()
@@ -388,6 +390,8 @@ class PageView(QGraphicsView):
     """Показ страницы с несколькими рамками (по ключу). Новая рамка рисуется мышью (ключ active).
     Масштаб: Ctrl+колесо, кнопки zoom_in/zoom_out/fit."""
     rectChanged = Signal(str)
+    box_type = BoxItem
+    minimum_box_size = 4.0
     pageDisplayed = Signal()
 
     COLORS = {"main": "#e53935", "zone": "#2e7d32", "zone2": "#00897b"}
@@ -502,11 +506,12 @@ class PageView(QGraphicsView):
             return
         w, h = self._size()
         n = nr.normalized()
-        rect = QRectF(n.x0 * w, n.y0 * h, max(4.0, (n.x1 - n.x0) * w), max(4.0, (n.y1 - n.y0) * h))
+        rect = QRectF(n.x0 * w, n.y0 * h, max(self.minimum_box_size, (n.x1 - n.x0) * w),
+                      max(self.minimum_box_size, (n.y1 - n.y0) * h))
         old = self.boxes.get(key)
         if old is not None and old.scene():
             self.scene().removeItem(old)
-        b = BoxItem(rect, self.colors.get(key, "#e53935"), pixmap, on_change=lambda k=key: self.rectChanged.emit(k))
+        b = self.box_type(rect, self.colors.get(key, "#e53935"), pixmap, on_change=lambda k=key: self.rectChanged.emit(k))
         b.paint_image = not self.box_images_on_page
         self.boxes[key] = b
         self.scene().addItem(b)

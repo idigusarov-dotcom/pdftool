@@ -4,9 +4,9 @@ from __future__ import annotations
 import os
 from dataclasses import replace
 
-from PySide6.QtCore import QEvent, QSignalBlocker, Qt, Signal
-from PySide6.QtGui import QKeySequence, QPixmap, QShortcut, QTransform
-from PySide6.QtWidgets import (QBoxLayout, QCheckBox, QComboBox, QFrame, QGraphicsPixmapItem, QHBoxLayout,
+from PySide6.QtCore import QEvent, QRectF, QSignalBlocker, Qt, Signal
+from PySide6.QtGui import QKeySequence, QPainterPath, QPixmap, QShortcut, QTransform
+from PySide6.QtWidgets import (QBoxLayout, QCheckBox, QComboBox, QFrame, QGraphicsPixmapItem, QGraphicsRectItem, QHBoxLayout,
                                QLabel, QLineEdit, QScrollArea, QSizePolicy, QSpinBox, QVBoxLayout, QWidget)
 
 from ..core import pages, stamp_sets, stamps
@@ -18,7 +18,7 @@ from .stamp_library import StampPickerDialog
 from .stamp_sets_dialog import StampSetsDialog
 from .thumbs import page_pixmap
 from .tour import Step
-from .widgets import PageView, ask_open_pdf, ask_save, big_button, error, info, open_document, open_folder, progress_window, zoom_bar
+from .widgets import BoxItem, PageView, ask_open_pdf, ask_save, big_button, error, info, open_document, open_folder, progress_window, zoom_bar
 
 
 def _bounded(rect):
@@ -31,8 +31,98 @@ def _bounded(rect):
     return NRect(x, y, x + w, y + h)
 
 
+class StampBox(BoxItem):
+    """Рамка активного штампа над остальными слоями. Изображение остаётся на своём слое."""
+    artwork = None
+    grip_size = 11.
+
+    def handle_rect(self):
+        r = self.rect()
+        # У тонкого или маленького оттиска центр остаётся доступен для перетаскивания.
+        size = self.grip_size
+        return QRectF(r.right() - min(size * .7, r.width() * .28),
+                      r.bottom() - min(size * .7, r.height() * .28), size, size)
+
+    def fit_grip(self, scale):
+        if scale <= 0.:
+            return
+        size = 11. / scale
+        if self.grip_size != size:
+            self.prepareGeometryChange()
+            self.grip_size = size
+            self.update()
+
+    def boundingRect(self):
+        return super().boundingRect().united(self.handle_rect())
+
+    def shape(self):
+        handle = QPainterPath()
+        handle.addRect(self.handle_rect())
+        return super().shape().united(handle)
+
+    def _in_handle(self, point):
+        return self.handle_rect().contains(point)
+
+    def sync_artwork(self):
+        if self.artwork is not None:
+            self.artwork.setPos(self.pos())
+            self.artwork.setTransform(QTransform.fromScale(self.rect().width() / self.pixmap.width(),
+                                                         self.rect().height() / self.pixmap.height()))
+
+    def itemChange(self, change, value):
+        result = super().itemChange(change, value)
+        if change == self.GraphicsItemChange.ItemPositionHasChanged:
+            self.sync_artwork()
+        return result
+
+    def mousePressEvent(self, event):
+        self._before_drag = self.scene_rect()
+        self._press_point = event.scenePos()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if not self._resizing:
+            super().mouseMoveEvent(event)
+            return
+        r = self._before_drag
+        dx = event.scenePos() - self._press_point
+        w, h = r.width(), r.height()
+        # Проекция движения ручки на диагональ сохраняет пропорции и точку захвата.
+        scale = 1. + (dx.x() * w + dx.y() * h) / (w * w + h * h)
+        page = self.scene().sceneRect()
+        limit = min((page.right() - r.left()) / w, (page.bottom() - r.top()) / h)
+        scale = min(limit, max(min(1., 1. / max(w, h)), scale))
+        self.setRect(0., 0., w * scale, h * scale)
+        self.sync_artwork()
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        self._resizing = False
+        QGraphicsRectItem.mouseReleaseEvent(self, event)
+        if self.on_change and self.scene_rect() != self._before_drag:
+            self.on_change()
+
+
 class StampPageView(PageView):
+    box_type = StampBox
+    minimum_box_size = 0.
     placedClicked = Signal(int)
+
+    def set_nrect(self, nr, pixmap=None, key="main", emit=True):
+        super().set_nrect(nr, pixmap, key=key, emit=emit)
+        self._fit_grip()
+
+    def fit(self):
+        super().fit()
+        self._fit_grip()
+
+    def zoom(self, factor):
+        super().zoom(factor)
+        self._fit_grip()
+
+    def _fit_grip(self):
+        if self.box is not None:
+            self.box.fit_grip(self.transform().m11())
 
     def mousePressEvent(self, event):
         pos = event.position().toPoint()
@@ -76,10 +166,10 @@ class StampsTab(QWidget, UndoMixin):
         self._pixmaps = {}
         self._overlays = []
         self._pending = None             # (имя, PNG) до явного нажатия «Поставить»
-        self._repeat_anchor = None       # рамка и размер видимого листа для следующего оттиска
+        self._preview_anchor = None       # последняя заданная рамка и размер листа в пунктах
         self._repeat_stamped = False
         self._selected = -1
-        self._saved = False
+        self.last_export_count = None
         self._short = None
 
         outer = QVBoxLayout(self)
@@ -132,8 +222,9 @@ class StampsTab(QWidget, UndoMixin):
         self.view.draw_enabled = False
         self.view.setResizeAnchor(PageView.ViewportAnchor.AnchorViewCenter)
         self.view.setAccessibleName("Страница со штампами")
-        self.view.setToolTip("Перетащите штамп или передвиньте стрелками. Shift + стрелка — большой шаг. "
-                             "Потяните за угол, чтобы изменить размер. Enter — поставить, Esc — снять предпросмотр.")
+        self.view.setToolTip("При наложении выберите нужный штамп в списке. Двигайте мышью или стрелками. "
+                             "Shift + стрелка — большой шаг. "
+                             "Потяните за угол, чтобы изменить размер. Enter — поставить, Esc — снять предпросмотр или выделение.")
         self.view.show_message("Откройте документ, чтобы разместить штамп")
         self.view.rectChanged.connect(self._box_changed)
         self.view.placedClicked.connect(self._click_placed)
@@ -180,7 +271,7 @@ class StampsTab(QWidget, UndoMixin):
         self.place_keys = [QShortcut(QKeySequence(key), self.view, context=Qt.WidgetWithChildrenShortcut,
                                      activated=self.place) for key in (Qt.Key_Return, Qt.Key_Enter)]
         self.cancel_key = QShortcut(QKeySequence(Qt.Key_Escape), self, context=Qt.WindowShortcut,
-                                    activated=self.remove_selected)
+                                    activated=self._escape)
         footer = QHBoxLayout()
         self.btn_undo = big_button("", self.undo_stack.undo, icon_name="undo-2", tip="Отменить правку штампов")
         self.btn_redo = big_button("", self.undo_stack.redo, icon_name="redo-2", tip="Повторить правку штампов")
@@ -213,6 +304,16 @@ class StampsTab(QWidget, UndoMixin):
     def has_pending(self):
         # После первого оттиска следующая рамка — подсказка для повторения. Она не задерживает экспорт.
         return self.doc is not None and self._pending is not None and not self._repeat_stamped
+
+    @property
+    def can_export(self):
+        return self.doc is not None and not self.has_pending and bool(self.placements or self.last_export_count)
+
+    def record_export(self, mark_clean=True):
+        self.last_export_count = len(self.placements)
+        if mark_clean:
+            self.mark_saved()
+        self._sync()
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -282,22 +383,24 @@ class StampsTab(QWidget, UndoMixin):
                 self.repeat.setChecked(repeat)
         self._pending = (name, png)
         self._selected = -1
-        self._repeat_anchor = None
+        self._preview_anchor = None
         self._repeat_stamped = False
         self._sync_list()
         self._paint_stamps()
 
     def _repeat_toggled(self, checked):
-        candidate = self.view.get_nrect()
+        candidate = self.view.get_nrect() if checked and self._selected >= 0 else None
+        was_stamped = self._repeat_stamped
         self._repeat_stamped = checked and self._selected >= 0
         if checked and self._selected >= 0:
             self._pending = (self._names[self._selected], self.placements[self._selected].png)
             self._selected = -1
-        elif not checked:
+        elif not checked and was_stamped:
             self._pending = None
-        self._repeat_anchor = None
+        if self._pending is None:
+            self._preview_anchor = None
         self._sync_list(rebuild=False)
-        self._paint_stamps(candidate if checked else None)
+        self._paint_stamps(candidate)
 
     def eventFilter(self, watched, event):
         if event.type() in (QEvent.Resize, QEvent.LayoutRequest):
@@ -337,12 +440,12 @@ class StampsTab(QWidget, UndoMixin):
         self.repeat.setEnabled(self.doc is not None or self._pending is not None)
         for key in self.place_keys:
             key.setEnabled(self.doc is not None and self._pending is not None)
-        self.cancel_key.setEnabled(self._pending is not None)
+        self.cancel_key.setEnabled(self._pending is not None or active)
         self.where.setEnabled(self.doc is not None and self._pending is not None)
         self.range.setVisible(self.where.currentData() == "range")
         self.range.setEnabled(self.where.isEnabled())
         self._fit_toolbars()
-        self.btn_save.setEnabled(bool(self.placements) and not self.has_pending)
+        self.btn_save.setEnabled(self.can_export)
         save_hint = ("Нажмите «Поставить» или снимите предпросмотр кнопкой с корзиной." if self.has_pending
                      else "Сохранить документ со всеми поставленными штампами")
         self.btn_save.setToolTip(save_hint)
@@ -376,7 +479,7 @@ class StampsTab(QWidget, UndoMixin):
 
     def _select_placed(self, index, *, rebuild=False):
         self._pending = None
-        self._repeat_anchor = None
+        self._preview_anchor = None
         self._repeat_stamped = False
         with QSignalBlocker(self.repeat):
             self.repeat.setChecked(False)
@@ -416,10 +519,6 @@ class StampsTab(QWidget, UndoMixin):
             if pl.page != self.number:
                 continue
             pix = self._pixmap(pl.png)
-            if index == self._selected:
-                self.view.set_nrect(pl.rect, pix, emit=False)
-                self.view.box.setZValue(index + 1)
-                continue
             item = self.view.scene().addPixmap(pix)
             item.setTransformationMode(Qt.SmoothTransformation)
             item.setShapeMode(QGraphicsPixmapItem.BoundingRectShape)
@@ -430,20 +529,24 @@ class StampsTab(QWidget, UndoMixin):
                                                     (pl.rect.y1 - pl.rect.y0) * height / pix.height()))
             item.setZValue(index + 1)
             self._overlays.append(item)
+            if index == self._selected:
+                self.view.set_nrect(pl.rect, pix, emit=False)
+                self.view.box.artwork = item
+                self.view.box.paint_image = False
+                self.view.box.setZValue(len(self.placements) + 1)
         if self._pending is not None:
             pix = self._pixmap(self._pending[1])
             ratio = pix.height() * width / (pix.width() * height)
             w = min(.26, .32 / ratio)
             h = w * ratio
             default_rect = NRect(.5 - w / 2, .5 - h / 2, .5 + w / 2, .5 + h / 2)
-            if self.repeat.isChecked():
-                box = self.doc[self.number].rect
-                size = (box.width, box.height)
-                if candidate is None and self._repeat_anchor is not None:
-                    anchor, source_size = self._repeat_anchor
-                    candidate = stamp_sets.on_page(anchor, source_size, size)
-                self._repeat_anchor = (_bounded(candidate or default_rect), size)
-            self.view.set_nrect(candidate or default_rect, pix, emit=False)
+            box = self.doc[self.number].rect
+            size = (box.width, box.height)
+            if candidate is not None or self._preview_anchor is None:
+                self._preview_anchor = (_bounded(candidate or default_rect), size)
+            anchor, source_size = self._preview_anchor
+            projected = stamp_sets.on_page(anchor, source_size, size)
+            self.view.set_nrect(projected, pix, emit=False)
             if self.repeat.isChecked():
                 self.view.box.setOpacity(.65)
             self.view.box.setZValue(len(self.placements) + 1)
@@ -454,15 +557,20 @@ class StampsTab(QWidget, UndoMixin):
             return
         bounded = _bounded(rect)
         if bounded != rect:
-            self.view.set_nrect(bounded, self.view.box.pixmap, emit=False)
-        if self._repeat_anchor is not None:
-            self._repeat_anchor = (bounded, self._repeat_anchor[1])
-            self.view.box.setOpacity(.65)
-            self.view.box.setZValue(len(self.placements) + 1)
+            w, h = self.view._size()
+            self.view.box.setRect(0., 0., (bounded.x1 - bounded.x0) * w, (bounded.y1 - bounded.y0) * h)
+            self.view.box.setPos(bounded.x0 * w, bounded.y0 * h)
+            self.view.box.sync_artwork()
+        if self._pending is not None:
+            page = self.doc[self.number].rect
+            self._preview_anchor = (bounded, (page.width, page.height))
+            if self.repeat.isChecked():
+                self.view.box.setOpacity(.65)
         if self._selected >= 0:
             pl = self.placements[self._selected]
-            self.view.box.setZValue(self._selected + 1)
             self.placements[self._selected] = replace(pl, rect=bounded)
+            if self.view.box.artwork is None:
+                self._paint_stamps()
             self.commit("место штампа")
 
     def place(self):
@@ -501,20 +609,26 @@ class StampsTab(QWidget, UndoMixin):
         if self.repeat.isChecked():
             self._repeat_stamped = True
             self._sync_list()
-            self._paint_stamps(rect)
+            self._paint_stamps()
         else:
             idx = dest.index(self.number) if self.number in dest else 0
             self._select_placed(start + idx + 1, rebuild=True)
         self.commit("добавить штамп")
 
+    def _escape(self):
+        if self._pending is not None:
+            self.remove_selected()
+        elif self._selected >= 0:
+            self._select_placed(0)
+
     def remove_selected(self):
         if self._pending is not None:
-            if self.repeat.isChecked():
+            with QSignalBlocker(self.repeat):
                 self.repeat.setChecked(False)
-            else:
-                self._pending = None
-                self._sync_list()
-                self._paint_stamps()
+            self._pending = self._preview_anchor = None
+            self._repeat_stamped = False
+            self._sync_list()
+            self._paint_stamps()
         elif self._selected >= 0:
             self.placements.pop(self._selected)
             self._names.pop(self._selected)
@@ -527,11 +641,18 @@ class StampsTab(QWidget, UndoMixin):
         return tuple(self.placements), tuple(self._names)
 
     def set_state(self, state):
+        index = self._selected
+        if index >= 0:
+            items, names = state
+            old = self.placements[index]
+            if (index >= len(items) or old.png != items[index].png or old.page != items[index].page
+                    or self._names[index] != names[index] or items[index].page != self.number):
+                index = -1
         self.placements, self._names = map(list, state)
-        self._selected = -1
+        self._selected = index
         if not self._repeat_stamped:
             self._pending = None
-            self._repeat_anchor = None
+            self._preview_anchor = None
         self._sync_list()
         self._paint_stamps()
 
@@ -576,10 +697,10 @@ class StampsTab(QWidget, UndoMixin):
         self._overlays.clear()
         self._pixmaps.clear()
         self._pending = None
-        self._repeat_anchor = None
+        self._preview_anchor = None
         self._repeat_stamped = False
         self._selected = -1
-        self._saved = False
+        self.last_export_count = None
         self.view.show_message("Откройте документ для штампов")
         self.dz.set_loaded("")
         with QSignalBlocker(self.spin):
@@ -589,9 +710,10 @@ class StampsTab(QWidget, UndoMixin):
         self.reset_undo()
 
     def save(self, out=""):
-        if self.draft_mode or not self.placements or self.has_pending:
+        if self.draft_mode or not self.can_export:
             return False
-        out = out or ask_save(self, safe_output_path(self.path, "со_штампами"))
+        suffix = "со_штампами" if self.placements else "без_штампов"
+        out = out or ask_save(self, safe_output_path(self.path, suffix))
         if not out:
             return False
         try:
@@ -602,8 +724,7 @@ class StampsTab(QWidget, UndoMixin):
         except Exception as exc:
             error(self, str(exc))
             return False
-        self.mark_saved()
-        self._saved = True
+        self.record_export()
         info(self, f"Сохранён {os.path.basename(out)}. Штампов: {len(self.placements)}.",
              action=("Открыть папку", lambda: open_folder(out)))
         return True
@@ -625,7 +746,7 @@ class StampsTab(QWidget, UndoMixin):
     def step_index(self):
         if self.doc is None:
             return 0
-        if self._saved and not self.is_dirty():
+        if self.last_export_count is not None and not self.is_dirty():
             return 3
         return 2 if self.placements else 1
 

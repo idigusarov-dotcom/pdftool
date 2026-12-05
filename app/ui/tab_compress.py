@@ -215,7 +215,7 @@ class CompressTab(QWidget, UndoMixin):
             return
         level = self.level()
         t0 = time.monotonic()
-        has_stamps = bool(stamp_output.count_for_screen(self))
+        has_stamps = stamp_output.has_stamp_output(self)
         try:
             with progress_window(self, "Сжимаю картинки…") as prog:
                 if has_stamps and not self.has_images:

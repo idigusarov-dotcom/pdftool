@@ -69,11 +69,12 @@ def _render(placements, size, closed, progress):
 
 
 class StampOverlay(QObject):
-    def __init__(self, screen, view, layout=None, *, over_box_images=False):
+    def __init__(self, screen, view, layout=None, *, over_box_images=False, output_page=None):
         super().__init__(view)
         self.screen, self.view = screen, view
         self.layout = layout
         self.over_box_images = over_box_images
+        self.output_page = output_page
         self.source = ()
         self.page = None
         self.size = QSize()
@@ -100,7 +101,10 @@ class StampOverlay(QObject):
         page = self.view.displayed_page
         source = stamp_output.placements_for_screen(self.screen) if owner is not None and page is not None else ()
         if source and self.layout is not None:
-            source = stamp_output.preview_placements(self.screen, self.layout())
+            layout = self.layout()
+            source = stamp_output.preview_placements(self.screen, layout)
+            if source and self.output_page:
+                page = self.output_page(page, layout)
         size = owner.pixmap().size() if source else QSize()
         if self.source is not source or self.size != size or self.page != page:
             if self.item is not None:

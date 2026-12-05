@@ -241,7 +241,7 @@ class SignTab(QWidget, UndoMixin):
             path, doc = open_document(self, path)
             if doc is None:
                 return False
-            if (self.job or stamp_output.count_for_screen(self)) and not confirm_discard(self, "пары страниц, рамки и штампы"):
+            if (self.job or stamp_output.has_stamp_output(self)) and not confirm_discard(self, "пары страниц, рамки и штампы"):
                 doc.close()
                 return False
             self._cancel_recognize()
@@ -534,7 +534,7 @@ class SignTab(QWidget, UndoMixin):
         if rec_doc is None:
             acts_doc.close()
             return False
-        if (self.job or stamp_output.count_for_screen(self)) and not confirm_discard(self, "пары страниц, рамки и штампы"):
+        if (self.job or stamp_output.has_stamp_output(self)) and not confirm_discard(self, "пары страниц, рамки и штампы"):
             acts_doc.close()
             rec_doc.close()
             return False
@@ -716,7 +716,7 @@ class SignTab(QWidget, UndoMixin):
     # ---------- результат ----------
     def preview(self):
         job = self.job
-        if not job and not (self.rec is not None and stamp_output.count_for_screen(self)):
+        if not job and not (self.rec is not None and stamp_output.has_stamp_output(self)):
             return error(self, "Сначала откройте оба PDF: источник и назначение.")
         def render(index):
             if job is None:
@@ -732,10 +732,11 @@ class SignTab(QWidget, UndoMixin):
                      stamp_page_offset=0)
 
     def save(self, out: str = ""):
-        if not self.job and not stamp_output.count_for_screen(self):
+        if not self.job and not stamp_output.has_stamp_output(self):
             return error(self, "Сначала откройте оба PDF: источник и назначение.")
         base = self.rec_path
-        out = out or ask_save(self, safe_output_path(base, "с_переносом" if self.job else "со_штампами"))
+        suffix = "с_переносом" if self.job else stamp_output.stamp_suffix(self)
+        out = out or ask_save(self, safe_output_path(base, suffix))
         if not out:
             return
         try:
@@ -751,7 +752,7 @@ class SignTab(QWidget, UndoMixin):
         stamp_output.mark_saved(self)
         self._saved = True
         if rep is None:
-            return info(self, f"Штампы сохранены в {os.path.basename(out)}.",
+            return info(self, f"Сохранён файл {os.path.basename(out)}.",
                         action=("Открыть папку", lambda: open_folder(out)))
         msg = (f"Готово! Сохранён файл {os.path.basename(out)}.\nОбластей перенесено: {len(rep['placed'])}, "
                f"страниц без переноса: {len(rep['blank'])}.")

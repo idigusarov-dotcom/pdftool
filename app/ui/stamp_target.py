@@ -9,7 +9,7 @@ from typing import Callable
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QMessageBox
 
-from ..core import compress, fragment, imageinsert, pages, signatures, sorting, textedit
+from ..core import compress, fragment, imageinsert, pages, signatures, textedit
 from ..core.drafts import copy_pdf
 from ..core.intake import file_label, opened_from
 from ..core.pdfutil import Cancelled, PdfError, check_output_path, file_stamp
@@ -134,10 +134,9 @@ def _describe(tab, mode):
             files.append((tab.acts_path, tab.acts.source_stamp))
         return make_target("sign", files, tab.table.currentRow())
     elif isinstance(tab, SortTab) and tab.doc is not None:
-        order = sorting.sorted_order(tab.values_for_export(), bool(tab.direction.currentIndex()))
-        layout = tuple((i, tab.rotations.get(i, 0)) for i in order)
+        layout = tab.export_layout()
         item = tab.table.item(tab.table.currentRow(), 0)
-        page = order.index(item.data(Qt.UserRole)) if item is not None else 0
+        page = tab.output_page(item.data(Qt.UserRole), layout) if item is not None else 0
         return make_target("sort", [(tab.path, tab.stamp)], page, layout)
     elif isinstance(tab, CompressTab) and tab.path:
         return make_target("compress", [(tab.path, tab.source_stamp)], tab.page_spin.value() - 1)
@@ -155,19 +154,21 @@ def open_pages_in_text(pages_tab, text_tab, path, page, layout):
     """Перенести принятую расстановку вместе со страницами, сохранив собственные правки редактора."""
     from . import stamp_output
 
-    if not stamp_output.count_for_screen(pages_tab, mode="pages"):
-        return text_tab.open(path, page, layout)
     source = _describe(pages_tab, "pages")
+    previous_transfer = source and getattr(text_tab, "_pages_stamp_source", None) == source.context
+    if not previous_transfer and not stamp_output.count_for_screen(pages_tab, mode="pages"):
+        return text_tab.open(path, page, layout)
     source.check_files()
     if stamp_output.changed_target(pages_tab, source):
         raise PdfError("Порядок страниц изменился. Проверьте расстановку штампов на экране «Страницы».")
     placements, names = stamp_output.current(pages_tab, source)
     current = _describe(text_tab, None)
-    if (current and current.context[1:] == source.context[1:] and stamp_output.count_for_screen(text_tab)
+    if (current and current.context[1:] == source.context[1:] and (previous_transfer or stamp_output.count_for_screen(text_tab))
             and (current.layout != source.layout or stamp_output.current(text_tab, current) != (placements, names))):
+        question = ("Перенести штампы с экрана «Страницы» в редактор текста?" if placements else
+                    "На экране «Страницы» все штампы сняты. Убрать их и в редакторе текста?")
         answer = QMessageBox.question(pages_tab, "Перенести штампы в редактор текста?",
-            "В редакторе текста у этого документа своя расстановка. Заменить её штампами с экрана «Страницы»? "
-            "Выберите «Нет», чтобы продолжить со своей расстановкой.",
+            question + " Выберите «Нет», чтобы оставить текущую расстановку редактора.",
             QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel, QMessageBox.No)
         if answer == QMessageBox.Cancel:
             return False
@@ -182,6 +183,7 @@ def open_pages_in_text(pages_tab, text_tab, path, page, layout):
     if destination.context[1:] != source.context[1:] or destination.layout != source.layout:
         raise PdfError("Файл изменился во время перехода. Откройте его заново.")
     stamp_output.accept(text_tab, destination, placements, names)
+    text_tab._pages_stamp_source = source.context
     return True
 
 

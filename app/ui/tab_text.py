@@ -1254,6 +1254,7 @@ class TextTab(QWidget, UndoMixin):
                     stamp_output.write(self, path, lambda target: progress.run(
                         editor.save, self.path, target, self.edits, self.stamp, self.page_layout),
                         inputs=(self.path,), run=progress.run)
+                stamp_output.mark_saved(self)
                 self.mark_saved()
                 info(self, f"Сохранено в {path}")
             except Cancelled:

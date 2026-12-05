@@ -168,19 +168,30 @@ class DraftEditor(QDialog):
             raise PdfError("Не удалось сохранить текущие правки. Штамп можно выбрать повторно.")
 
     def open_stamp_sets(self):
-        def select(tab):
-            dialog = StampSetsDialog(tab, start_page=tab.number + 1)
-            dialog.setParent(self, dialog.windowFlags())
-            try:
-                dialog.refresh()
-                return dialog.exec() == QDialog.Accepted
-            finally:
-                dialog.deleteLater()
-
+        if self.key == "stamps":
+            dialog = StampSetsDialog(self.tab, parent=self, start_page=self.tab.number + 1)
+        else:
+            if self.key == "pages":
+                count, page = self.tab.grid.count(), self.tab.grid.currentRow()
+            elif self.key == "fragment":
+                count, page = len(self.tab.dst), self.tab.sp_dst.value() - 1
+            else:
+                count, page = len(self.tab.doc), self.tab.number
+            dialog = StampSetsDialog(parent=self, page_count=count, start_page=page + 1)
         try:
-            self._use_stamp_tool(select)
+            dialog.refresh()
+            if dialog.exec() == QDialog.Accepted and dialog.selection is not None:
+                contents, first_page = dialog.selection
+
+                def place(tab):
+                    tab.apply_stamp_set(contents, first_page)
+                    return True
+
+                self._use_stamp_tool(place)
         except (OSError, PdfError) as exc:
             error(self, str(exc))
+        finally:
+            dialog.deleteLater()
 
     def _use_stamp_tool(self, select):
         if self.key == "stamps":

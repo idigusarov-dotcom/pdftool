@@ -38,6 +38,26 @@ def count_for_screen(screen, mode=None):
     return len(placements_for_screen(screen, mode))
 
 
+def stamp_suffix(screen, mode=None):
+    return "со_штампами" if count_for_screen(screen, mode) else "без_штампов"
+
+
+def _saved_layer(screen, mode=None):
+    return getattr(screen, "_saved_stamp_layers", {}).get(_slot(screen, mode))
+
+
+def has_stamp_output(screen, mode=None):
+    """Есть оттиски или удалены последние оттиски, ранее сохранённые для этого документа."""
+    if _layer(screen, mode) is not None:
+        return True
+    saved = _saved_layer(screen, mode)
+    if saved is None:
+        return False
+    from .stamp_target import key_for_screen
+    key = key_for_screen(screen, mode=mode)
+    return key is not None and key[0] == saved.context
+
+
 def placements_for_screen(screen, mode=None):
     layer = _layer(screen, mode)
     return layer.placements if layer else ()
@@ -106,6 +126,8 @@ def reset(screen, mode=None):
     slot = _slot(screen, mode)
     getattr(screen, "_stamp_layers", {}).pop(slot, None)
     getattr(screen, "_saved_stamp_layers", {}).pop(slot, None)
+    if hasattr(screen, "_pages_stamp_source"):
+        del screen._pages_stamp_source
 
 
 def mark_saved(screen, mode=None):
@@ -115,8 +137,7 @@ def mark_saved(screen, mode=None):
 
 
 def is_dirty(screen, mode=None):
-    saved = getattr(screen, "_saved_stamp_layers", {}).get(_slot(screen, mode))
-    return saved != _layer(screen, mode)
+    return _saved_layer(screen, mode) != _layer(screen, mode)
 
 
 def restore_undo(screen):
@@ -128,11 +149,12 @@ def restore_undo(screen):
         screen.undo_stack.push(_Change(screen, slot, saved, layer))
 
 
-def _check_layout(screen, mode, layer):
+def _check_layout(screen, mode, expected):
     from .stamp_target import key_for_screen
-    if key_for_screen(screen, mode=mode, verify=True) != (layer.context, layer.layout):
-        raise PdfError("После расстановки штампов изменился документ или порядок страниц. "
-                       "Откройте «Штампы», проверьте новую расстановку и примените её.")
+    current = key_for_screen(screen, mode=mode, verify=True)
+    if expected is not None and current != expected:
+        raise PdfError("Изменился документ или порядок страниц. Проверьте расстановку и повторите сохранение.")
+    return current
 
 
 def write(screen, out, writer=None, *, source=None, inputs=(), mode=None, selected_pages=None, run=None):
@@ -141,18 +163,22 @@ def write(screen, out, writer=None, *, source=None, inputs=(), mode=None, select
     selected_pages задаёт соответствие при извлечении части страниц из полного результата.
     """
     layer = _layer(screen, mode)
-    if layer is None:
+    has_output = has_stamp_output(screen, mode)
+    if not has_output:
         if writer is None:
             raise PdfError("Нечего сохранять. Сначала поставьте штамп.")
-        return writer(out)
-    _check_layout(screen, mode, layer)
+        if mode not in ("pages", "merge"):
+            return writer(out)
+    expected = _check_layout(screen, mode, (layer.context, layer.layout) if layer else None)
     out = os.fspath(out)
-    paths = tuple(dict.fromkeys(os.fspath(p) for p in (*inputs, *layer.inputs, source) if p))
+    protected_layer = (layer or _saved_layer(screen, mode)) if has_output else None
+    layer_inputs = protected_layer.inputs if protected_layer else ()
+    paths = tuple(dict.fromkeys(os.fspath(p) for p in (*inputs, *layer_inputs, source) if p))
     protected = tuple(dict.fromkeys((*paths, *(opened_from(p) for p in paths))))
     check_output_path(out, protected)
     originals = {p: file_stamp(p) for p in protected if os.path.isfile(p)}
-    placements = layer.placements
-    if selected_pages is not None:
+    placements = layer.placements if layer else ()
+    if layer and selected_pages is not None:
         positions = {page: index for index, page in enumerate(selected_pages)}
         placements = tuple(stamps.StampPlacement(positions[item.page], item.rect, item.png)
                            for item in placements if item.page in positions)
@@ -162,13 +188,17 @@ def write(screen, out, writer=None, *, source=None, inputs=(), mode=None, select
         if writer is not None:
             base = os.path.join(folder, "document.pdf")
             result = writer(base)
-        final = os.path.join(folder, "stamped.pdf")
-        if run is None:
-            with progress_window(screen, "Сохраняю PDF со штампами…") as job:
-                job.run(stamps.apply_stamps, base, final, placements)
-        else:
-            run(stamps.apply_stamps, base, final, placements)
-        _check_layout(screen, mode, layer)
+        final = base
+        if placements or writer is None:
+            final = os.path.join(folder, "stamped.pdf")
+            if run is None:
+                with progress_window(screen, "Сохраняю PDF со штампами…") as job:
+                    job.run(stamps.apply_stamps, base, final, placements)
+            else:
+                run(stamps.apply_stamps, base, final, placements)
+        _check_layout(screen, mode, expected)
+        if _layer(screen, mode) != layer:
+            raise PdfError("Расстановка штампов изменилась во время сохранения. Повторите сохранение.")
         for path, original in originals.items():
             if not os.path.isfile(path) or file_stamp(path) != original:
                 raise PdfError(f"Файл «{Path(path).name}» изменился во время сохранения. Проверьте документ.")

@@ -1,5 +1,6 @@
 """Выбор, создание и организация локальных штампов."""
 from pathlib import Path
+import unicodedata
 
 from PySide6.QtCore import QBuffer, QIODevice, QPoint, QPointF, QRect, QRectF, QSize, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QIcon, QImage, QImageReader, QKeySequence,
@@ -14,6 +15,10 @@ from ..core.intake import IMAGE_FILTER
 from ..core.pdfutil import NRect, PdfError, human_error
 from . import style
 from .infra import last_dir, remember_dir
+
+
+def _search_key(text):
+    return unicodedata.normalize("NFC", text.strip()).casefold()
 
 
 def text_image(text, font, color):
@@ -241,24 +246,32 @@ class StampLibrary(QWidget):
         item = self.list.currentItem()
         return self._stamps.get(item.data(Qt.UserRole)) if item else None
 
-    def refresh(self, preferred=None):
+    def refresh(self, preferred=None, *, choose_neighbor=False):
         current = self.current_stamp()
+        was_empty = self.list.count() == 0
         selected = preferred or (current.id if current else None)
         try:
             items = stamps.list_stamps()
         except (PdfError, OSError) as exc:
+            with QSignalBlocker(self.list):
+                self.list.clear()
+            self._stamps.clear()
+            self._select()
             self.message.setText(human_error(exc))
             return
         self._stamps = {item.id: item for item in items}
-        if preferred in self._stamps and self.search.text().casefold() not in self._stamps[preferred].name.casefold():
+        changed = (current is not None and preferred is None and not choose_neighbor
+                   and self._stamps.get(current.id) != current)
+        if preferred in self._stamps and _search_key(self.search.text()) not in _search_key(self._stamps[preferred].name):
             with QSignalBlocker(self.search):
                 self.search.clear()
         self.search.setVisible(len(items) >= 8 or bool(self.search.text()))
         self._icons = {uid: icon for uid, icon in self._icons.items() if uid in self._stamps}
-        row = min(max(self.list.currentRow(), 0), len(items) - 1)
+        row = min(max(self.list.currentRow(), 0), len(items) - 1) if was_empty or choose_neighbor else -1
         with QSignalBlocker(self.list):
             self.list.clear()
-            for i, stamp in enumerate(items):
+            preferred_item = None
+            for stamp in items:
                 if stamp.id not in self._icons:
                     reader = QImageReader(str(stamp.path))
                     size = self.list.iconSize()
@@ -277,24 +290,30 @@ class StampLibrary(QWidget):
                 item.setData(Qt.UserRole, stamp.id)
                 item.setToolTip(stamp.name)
                 self.list.addItem(item)
-                if stamp.id == selected:
-                    row = i
-            self.list.setCurrentRow(row)
+                if stamp.id == selected and not changed:
+                    preferred_item = item
+            if preferred_item is None:
+                self.list.setCurrentRow(row)
+            else:
+                self.list.setCurrentItem(preferred_item)
         self._chosen_stamp = None
-        self._filter()
+        self._filter(pick_first=self.list.currentRow() >= 0)
+        if changed:
+            self.message.setText("Штамп переименован. Выберите его заново." if current.id in self._stamps
+                                 else "Штамп удалён. Выберите другой штамп.")
 
-    def _filter(self):
-        text = self.search.text().strip().casefold()
+    def _filter(self, *, pick_first=True):
+        text = _search_key(self.search.text())
         first = None
         with QSignalBlocker(self.list):
             for row in range(self.list.count()):
                 item = self.list.item(row)
-                item.setHidden(text not in item.text().casefold())
+                item.setHidden(text not in _search_key(item.text()))
                 if first is None and not item.isHidden():
                     first = item
             current = self.list.currentItem()
             if current is None or current.isHidden():
-                if first is None:
+                if first is None or not pick_first:
                     self.list.setCurrentRow(-1)
                 else:
                     self.list.setCurrentItem(first)
@@ -316,10 +335,29 @@ class StampLibrary(QWidget):
                 self.chosen.emit(data, stamp.name)
                 return
         else:
-            self.message.setText("Штампов с таким названием не найдено." if self.list.count()
-                                 else "Добавьте изображение или создайте текстовый штамп.")
+            if not self.list.count():
+                self.message.setText("Добавьте изображение или создайте текстовый штамп.")
+            else:
+                self.message.setText("Штампов с таким названием не найдено." if self.search.text().strip()
+                                     else "Выберите штамп из списка.")
         self._chosen_stamp = None
         self.chosen.emit(b"", "")
+
+    def selected_png(self):
+        selected = self.current_stamp()
+        if selected is None:
+            return None
+        try:
+            current, png = stamps.load_stamp(selected.id)
+        except (PdfError, OSError) as exc:
+            self.refresh()
+            if selected.id in self._stamps:
+                self.message.setText(human_error(exc))
+            return None
+        if selected != current:
+            self.refresh()
+            return None
+        return png, current.name
 
     def choose_image(self):
         path, _ = QFileDialog.getOpenFileName(self, "Изображение для штампа", last_dir(), IMAGE_FILTER)
@@ -371,7 +409,7 @@ class StampLibrary(QWidget):
             except (PdfError, OSError) as exc:
                 self.message.setText(human_error(exc))
                 return
-            self.refresh()
+            self.refresh(choose_neighbor=True)
 
 
 class StampPickerDialog(QDialog):
@@ -427,16 +465,10 @@ class StampPickerDialog(QDialog):
     def _choose(self):
         source = self.sources.currentWidget()
         try:
-            if source is self.set_items:
-                choice = source.selected_png()
-                if choice is None:
-                    return
-                self.on_choose(*choice)
-            else:
-                stamp = self.library.current_stamp()
-                if stamp is None:
-                    return
-                self.on_choose(stamp.path.read_bytes(), stamp.name)
+            choice = source.selected_png()
+            if choice is None:
+                return
+            self.on_choose(*choice)
         except (OSError, PdfError) as exc:
             source.message.setText(human_error(exc))
             return

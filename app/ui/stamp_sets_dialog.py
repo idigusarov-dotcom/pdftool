@@ -23,9 +23,11 @@ def _ranges(numbers):
 
 
 class StampSetsDialog(QDialog):
-    def __init__(self, tab, *, start_page=None):
-        super().__init__(tab)
+    def __init__(self, tab=None, *, parent=None, start_page=None, page_count=0):
+        super().__init__(parent if parent is not None else tab)
         self.tab = tab
+        self._selection_page_count = page_count
+        self.selection = None          # без вкладки вызывающий применяет выбор после подтверждения
         self.preferred_start = start_page
         self.setWindowTitle("Наборы штампов")
         outer = QVBoxLayout(self)
@@ -107,7 +109,17 @@ class StampSetsDialog(QDialog):
         outer.addLayout(actions)
         self.list.itemDoubleClicked.connect(lambda _: self.btn_apply.click())
         self.list.currentRowChanged.connect(lambda _: self._notice())
-        self.resize(QSize(500, 400).boundedTo(tab.screen().availableSize() - QSize(20, 54)))
+        self.resize(QSize(500, 400).boundedTo(self.screen().availableSize() - QSize(20, 54)))
+
+    @property
+    def page_count(self):
+        if self.tab is None:
+            return self._selection_page_count
+        return len(self.tab.doc) if self.tab.doc is not None else 0
+
+    @property
+    def has_pending(self):
+        return self.tab is not None and self.tab.has_pending
 
     def current_set(self):
         item = self.list.currentItem()
@@ -146,27 +158,29 @@ class StampSetsDialog(QDialog):
         self._selected_rows = None
         self._source_pages = saved.pages if saved else ()
         self._set_start_range()
-        self.btn_subset.setEnabled(saved is not None and self.tab.doc is not None and not self.tab.has_pending)
+        self.btn_subset.setEnabled(saved is not None and self.page_count > 0 and not self.has_pending)
         self.btn_edit.setEnabled(saved is not None)
         self.action_delete.setEnabled(saved is not None)
-        self.action_update.setEnabled(saved is not None and bool(self.tab.placements) and not self.tab.has_pending)
-        self.btn_save.setEnabled(bool(self.tab.placements) and not self.tab.has_pending)
+        placed = self.tab is not None and bool(self.tab.placements)
+        self.action_update.setEnabled(saved is not None and placed and not self.has_pending)
+        self.btn_save.setEnabled(placed and not self.has_pending)
         self.btn_save.setToolTip("Сначала поставьте в документе хотя бы один штамп."
-                                 if not self.tab.placements else "Сохранить все поставленные штампы и их расположение")
+                                 if not placed else "Сохранить все поставленные штампы и их расположение")
         self._details()
 
     def _set_start_range(self, preferred=None):
-        pages = len(self.tab.doc) if self.tab.doc is not None else 0
+        pages = self.page_count
         source = self._source_pages
         last_start = pages - (source[-1] - source[0]) if source else 0
         if preferred is None:
             preferred = self.preferred_start
         if preferred is None:
-            preferred = source[0] + 1 if source and source[0] < last_start else self.tab.number + 1
+            current = self.tab.number + 1 if self.tab is not None else 1
+            preferred = source[0] + 1 if source and source[0] < last_start else current
         with QSignalBlocker(self.start_page):
             self.start_page.setRange(1, max(1, last_start))
             self.start_page.setValue(preferred)
-        self.start_page.setEnabled(last_start > 0 and not self.tab.has_pending)
+        self.start_page.setEnabled(last_start > 0 and not self.has_pending)
         self.btn_apply.setEnabled(self.start_page.isEnabled())
 
     def _refresh_changed_set(self, saved):
@@ -207,9 +221,9 @@ class StampSetsDialog(QDialog):
 
     def _details(self, *_):
         saved = self.current_set()
-        pages = len(self.tab.doc) if self.tab.doc is not None else 0
+        pages = self.page_count
         detail = tip = ""
-        if self.tab.has_pending:
+        if self.has_pending:
             detail = "Чтобы работать с набором, нажмите «Поставить» или снимите предпросмотр штампа."
         elif not pages:
             detail = "Чтобы применить набор, откройте PDF на экране «Штампы»."
@@ -284,15 +298,19 @@ class StampSetsDialog(QDialog):
         saved = self.current_set()
         if saved is None or not self.btn_apply.isEnabled():
             return
-        document = self.tab.doc
+        document = self.tab.doc if self.tab is not None else None
         try:
             with progress_window(self, "Открываем набор штампов…") as job:
                 contents = job.run(stamp_sets.load_set, saved.id, expected_revision=saved.revision,
                                    indices=self._selected_rows)
-            if self.tab.doc is not document:
+            first = self.start_page.value() - 1
+            if self.tab is None:
+                self.selection = contents, first
+            elif self.tab.doc is not document:
                 self.refresh()
                 raise PdfError("Документ изменился. Проверьте стартовую страницу и примените набор ещё раз.")
-            self.tab.apply_stamp_set(contents, self.start_page.value() - 1)
+            else:
+                self.tab.apply_stamp_set(contents, first)
         except Cancelled:
             return
         except stamp_sets.StampSetConflict:
@@ -305,7 +323,7 @@ class StampSetsDialog(QDialog):
 
     def update_from_document(self):
         saved = self.current_set()
-        if saved is None or self.tab.doc is None or self.tab.has_pending or not self.tab.placements:
+        if saved is None or self.tab is None or self.tab.doc is None or self.has_pending or not self.tab.placements:
             return
         placements, names = self.tab.get_state()
         confirm = QMessageBox(QMessageBox.Question, "Обновление набора", "", parent=self)

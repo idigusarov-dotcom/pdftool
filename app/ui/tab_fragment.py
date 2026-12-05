@@ -478,7 +478,7 @@ class FragmentTab(QWidget, UndoMixin):
         path, doc = open_document(self, path)
         if doc is None:
             return
-        if (self.placed or stamp_output.count_for_screen(self)) and not confirm_discard(self, "вставленные фрагменты и штампы"):
+        if (self.placed or stamp_output.has_stamp_output(self)) and not confirm_discard(self, "вставленные фрагменты и штампы"):
             doc.close()
             return
         if self.dst is not None:
@@ -774,9 +774,10 @@ class FragmentTab(QWidget, UndoMixin):
             # иначе сохранялся файл без видимой вставки, а сообщение говорило «Поставлено фрагментов: 1»
             return error(self, "В рамке ничего не найдено. Обведите фрагмент на странице «Откуда» "
                                "или выберите другой цвет в «Что вырезать».")
-        if self.dst is None or not (pls or stamp_output.count_for_screen(self)):
+        if self.dst is None or not (pls or stamp_output.has_stamp_output(self)):
             return error(self, "Нечего сохранять: откройте оба PDF и обведите фрагмент.")
-        out = out or ask_save(self, safe_output_path(self.dst_path, "с_фрагментами" if pls else "со_штампами"))
+        suffix = "с_фрагментами" if pls else stamp_output.stamp_suffix(self)
+        out = out or ask_save(self, safe_output_path(self.dst_path, suffix))
         if not out:
             return
         original_stamp = review_stamp(self.dst_path)
@@ -788,6 +789,7 @@ class FragmentTab(QWidget, UndoMixin):
         except Exception as e:  # noqa: BLE001
             log.exception("Вырезать и перенести")
             return error(self, str(e))
+        stamp_output.mark_saved(self)
         self.mark_saved()
         self._saved = True
         changes = {}
@@ -795,6 +797,10 @@ class FragmentTab(QWidget, UndoMixin):
             changes.setdefault(placement.dst_page, []).append(placement.dst_rect)
         for item in stamp_output.placements_for_screen(self):
             changes.setdefault(item.page, []).append(item.rect)
+        if not changes:
+            self._last_export = None
+            self.btn_review.setEnabled(False)
+            return info(self, f"Сохранён файл {os.path.basename(out)} без штампов.")
         self._last_export = (out, self.dst_path, changes, min(changes), (review_stamp(out), original_stamp))
         self.btn_review.setEnabled(True)
         self.btn_review.setToolTip(f"Открыть сохранённый файл {os.path.basename(out)}")
