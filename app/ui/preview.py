@@ -6,11 +6,13 @@ from PySide6.QtGui import QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QPushButton, QSpinBox, QVBoxLayout, QWidget
 
 from ..core.logsetup import log
+from .stamp_overlay import StampOverlay
 from .widgets import PageView, zoom_bar
 
 
 def open_preview(parent: QWidget, title: str, object_name: str, page_label: str, count: int,
-                 render_page: Callable[[int], tuple[QPixmap, str]], start: int = 0):
+                 render_page: Callable[[int], tuple[QPixmap, str]], start: int = 0, *,
+                 stamp_page_offset=None, stamp_layout=None):
     dlg = QDialog(parent)
     dlg.setWindowTitle(title)
     dlg.setObjectName(object_name)
@@ -39,6 +41,8 @@ def open_preview(parent: QWidget, title: str, object_name: str, page_label: str,
     source.setWordWrap(True)
     layout.addWidget(source)
     view = PageView()
+    if stamp_page_offset is not None:
+        view.stamp_overlay = StampOverlay(parent, view, layout=lambda: stamp_layout)
     view.draw_enabled = False
     view.setDragMode(PageView.ScrollHandDrag)
     layout.addWidget(view, 1)
@@ -68,7 +72,8 @@ def open_preview(parent: QWidget, title: str, object_name: str, page_label: str,
             return
         source.setText(caption)
         view.show()
-        view.set_page(pixmap)
+        destination = stamp_page_offset + number - 1 if stamp_page_offset is not None else None
+        view.set_page(pixmap, page_number=destination)
 
     page.valueChanged.connect(render)
     dlg.open()

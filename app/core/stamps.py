@@ -206,7 +206,7 @@ def _source_stamp(source, expected):
     return current
 
 
-def _copy_original(source, out, progress, original, inputs):
+def _copy_original(source, out, progress, original, inputs, before_publish):
     """Отмена всех размещений в черновике восстанавливает в точности исходную ревизию."""
     size = original[2]
     with tempfile.TemporaryDirectory(dir=Path(out).parent) as staging:
@@ -224,18 +224,21 @@ def _copy_original(source, out, progress, original, inputs):
             raise Cancelled()
         _source_stamp(source, original)
         check_output_path(out, inputs)
+        if before_publish is not None:
+            before_publish()
         os.replace(tmp, out)
 
 
-def apply_stamps(source, out, placements, progress=None, *, expected_stamp=None) -> int:
+def apply_stamps(source, out, placements, progress=None, *, expected_stamp=None, protected_inputs=(),
+                 before_publish=None) -> int:
     """Накладывает штампы в заданном порядке, в координатах видимого листа."""
     source, out = os.fspath(source), os.fspath(out)
-    inputs = (source, opened_from(source))
+    inputs = (source, opened_from(source), *protected_inputs)
     check_output_path(out, inputs)
     original = _source_stamp(source, expected_stamp)
     placements = list(placements)
     if not placements:
-        _copy_original(source, out, progress, original, inputs)
+        _copy_original(source, out, progress, original, inputs, before_publish)
         return 0
 
     def report(i):
@@ -267,5 +270,7 @@ def apply_stamps(source, out, placements, progress=None, *, expected_stamp=None)
             report(len(placements))  # отмена во время записи оставляет прежний результат
             _source_stamp(source, original)
             check_output_path(out, inputs)
+            if before_publish is not None:
+                before_publish()
             os.replace(tmp, out)
     return len(placements)

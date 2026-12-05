@@ -60,7 +60,7 @@ def _verify_pdf(path):
         os.fsync(stream.fileno())
 
 
-def _copy(source, destination, progress):
+def copy_pdf(source, destination, progress=None):
     stamp = file_stamp(source)
     if progress is None:
         shutil.copyfile(source, destination)
@@ -138,7 +138,7 @@ class Draft:
         folder = Path(tempfile.mkdtemp(dir=root))
         draft = cls(folder, original, uuid4().hex + ".pdf", sources=tuple(sorted(protected)))
         try:
-            _copy(source, draft.pdf, progress)
+            copy_pdf(source, draft.pdf, progress)
             _verify_pdf(draft.pdf)
             _sync_dir(root)
             draft._write()
@@ -269,7 +269,7 @@ class Draft:
         with tempfile.NamedTemporaryFile(dir=Path(out).parent, delete=False) as f:
             tmp = Path(f.name)
         try:
-            _copy(self.pdf, tmp, progress)
+            copy_pdf(self.pdf, tmp, progress)
             _verify_pdf(tmp)
             self._current_data()
             self._check_export(out)

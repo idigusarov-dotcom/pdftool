@@ -8,7 +8,7 @@ from bisect import bisect_right
 import pymupdf
 
 from .logsetup import log
-from .intake import file_label
+from .intake import file_label, opened_from
 from .pdfutil import PdfError, save_doc, open_pdf
 
 META_KEYS = ("title", "author", "subject", "keywords", "creator")
@@ -147,9 +147,10 @@ def parse_ranges(text: str, n_pages: int) -> list[list[int]]:
 
 
 def split(path: str, groups: list[list[int]], out_dir: str, progress=None,
-          rotations: dict[int, int] | None = None) -> list[str]:
+          rotations: dict[int, int] | None = None, *, original=None, page_labels=None) -> list[str]:
     src = open_pdf(path)
-    base = os.path.splitext(file_label(path))[0]
+    original = original or path
+    base = os.path.splitext(file_label(original))[0]
     outs = []
     try:
         for k, g in enumerate(groups):
@@ -165,13 +166,14 @@ def split(path: str, groups: list[list[int]], out_dir: str, progress=None,
                         if rot:
                             p = out[n]
                             p.set_rotation((p.rotation + rot) % 360)
-                name = f"{base}_стр{g[0] + 1}" + (f"-{g[-1] + 1}" if len(g) > 1 else "") + ".pdf"
+                first, last = (g[0], g[-1]) if page_labels is None else (page_labels[g[0]], page_labels[g[-1]])
+                name = f"{base}_стр{first + 1}" + (f"-{last + 1}" if len(g) > 1 else "") + ".pdf"
                 op = os.path.join(out_dir, name)
                 k2 = 2
                 while os.path.exists(op):
                     op = os.path.join(out_dir, name[:-4] + f"_{k2}.pdf")
                     k2 += 1
-                save_doc(out, op, inputs=(path,))
+                save_doc(out, op, inputs=(path, original, opened_from(original)))
             finally:
                 out.close()
             outs.append(op)

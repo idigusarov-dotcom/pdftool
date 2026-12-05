@@ -200,6 +200,11 @@ QToolButton {{ background: transparent; min-height: 22px; min-width: 22px; borde
 QToolButton:hover {{ background: {c['fill']}; }}
 QToolButton:pressed {{ background: {c['fill_hover']}; }}
 QToolButton::menu-indicator {{ image: none; width: 0; }}
+QToolButton#StampAccess {{ padding: 5px 24px 5px 7px; }}
+QToolButton#StampAccess::menu-button {{ subcontrol-origin: border; subcontrol-position: right;
+    width: 21px; background: transparent; border: 0; border-left: 1px solid {c['border']}; }}
+QToolButton#StampAccess::menu-button:hover {{ background: {c['fill_hover']}; }}
+QToolButton#StampAccess::menu-arrow {{ image: url("{down}"); width: 12px; height: 12px; }}
 QToolButton#HelpButton {{ color: {c['accent']}; font-weight: 600; padding: 5px 10px; }}
 QToolButton#HelpButton:hover {{ background: {c['accent_soft']}; }}
 QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {{ background: {c['surface']}; border: 1px solid {c['border_strong']};

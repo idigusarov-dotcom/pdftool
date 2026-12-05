@@ -17,7 +17,8 @@ from ..core.ink import INK_MODES
 from ..core.logsetup import log
 from ..core.intake import file_label
 from ..core.pdfutil import Cancelled, NRect, safe_output_path
-from . import style
+from . import stamp_output, style
+from .stamp_overlay import StampOverlay
 from .infra import UndoMixin, confirm_discard, load_rect, run_task, save_rect, settings
 from .chrome import Collapsible, DropZone, ScreenHeader
 from .preview import open_preview
@@ -104,6 +105,7 @@ class SignTab(QWidget, UndoMixin):
 
         g2, v2 = card("Назначение", "Куда поставить область — синяя рамка")
         self.view_rec = PageView(color="#1565c0")
+        self.stamp_overlay = StampOverlay(self, self.view_rec)
         self.view_rec.rectChanged.connect(self.rec_rect_changed)
         v2.addWidget(self.view_rec, 1)
         v2.addLayout(zoom_bar(self.view_rec))
@@ -239,16 +241,19 @@ class SignTab(QWidget, UndoMixin):
             path, doc = open_document(self, path)
             if doc is None:
                 return False
-            if self.job and not confirm_discard(self, "пары страниц и рамки"):
+            if (self.job or stamp_output.count_for_screen(self)) and not confirm_discard(self, "пары страниц, рамки и штампы"):
                 doc.close()
                 return False
             self._cancel_recognize()
+            stamp_output.reset(self)
             old, self.rec_path, self.rec = self.rec, path, doc
             self._close_doc(old)
             self.dz_rec.set_loaded(f"{file_label(path)} · {len(self.rec)} стр.")
             self.nums_rec = []
             self.page_tpl = {"act": {}, "rec": {}}
             self.rebuild()
+            if self.acts is None:
+                self.reset_undo()
             return True
         return False
 
@@ -309,6 +314,7 @@ class SignTab(QWidget, UndoMixin):
         self.show_row(0)
         QTimer.singleShot(0, self.request_thumbs)
         self.reset_undo()
+        stamp_output.restore_undo(self)
 
     def request_thumbs(self, *_):
         if self.loader:
@@ -528,11 +534,12 @@ class SignTab(QWidget, UndoMixin):
         if rec_doc is None:
             acts_doc.close()
             return False
-        if self.job and not confirm_discard(self, "пары страниц и рамки"):
+        if (self.job or stamp_output.count_for_screen(self)) and not confirm_discard(self, "пары страниц, рамки и штампы"):
             acts_doc.close()
             rec_doc.close()
             return False
         self._cancel_recognize()
+        stamp_output.reset(self)
         old_acts, self.acts_path, self.acts = self.acts, acts, acts_doc
         old_rec, self.rec_path, self.rec = self.rec, receipts, rec_doc
         self._close_doc(old_acts)
@@ -586,7 +593,7 @@ class SignTab(QWidget, UndoMixin):
         self._loading = True
         a = self.job.mapping[r]
         self.view_rec.clear_boxes()
-        self.view_rec.set_page(page_pixmap(self.rec, r, 90))
+        self.view_rec.set_page(page_pixmap(self.rec, r, 90), page_number=r)
         self.chk_dst_own.setChecked(r in self.job.dst_overrides)
         self.view_rec.set_nrect(self.job.dst_overrides.get(r, self.job.dst_rect))
         self.view_rec.set_nrect(self.zone_rec, key="zone")
@@ -709,9 +716,11 @@ class SignTab(QWidget, UndoMixin):
     # ---------- результат ----------
     def preview(self):
         job = self.job
-        if not job:
+        if not job and not (self.rec is not None and stamp_output.count_for_screen(self)):
             return error(self, "Сначала откройте оба PDF: источник и назначение.")
         def render(index):
+            if job is None:
+                return page_pixmap(self.rec, index, 110), "Документ назначения со штампами"
             pixmap = np_to_pixmap(sig.preview_page(job, index, dpi=110))
             act = job.mapping[index]
             if job is self.job:
@@ -719,24 +728,31 @@ class SignTab(QWidget, UndoMixin):
                 self.header.state_changed.emit()
             return pixmap, "Без переноса" if act is None else f"Область из источника, стр. {act + 1}"
 
-        open_preview(self, "Предпросмотр результата", "ReceiptPreview", "Страница", len(self.rec), render)
+        open_preview(self, "Предпросмотр результата", "ReceiptPreview", "Страница", len(self.rec), render,
+                     stamp_page_offset=0)
 
     def save(self, out: str = ""):
-        if not self.job:
+        if not self.job and not stamp_output.count_for_screen(self):
             return error(self, "Сначала откройте оба PDF: источник и назначение.")
-        out = out or ask_save(self, safe_output_path(self.rec_path, "с_переносом"))
+        base = self.rec_path
+        out = out or ask_save(self, safe_output_path(base, "с_переносом" if self.job else "со_штампами"))
         if not out:
             return
         try:
             with progress_window(self, "Переношу области…") as prog:
-                rep = prog.run(sig.apply_transfer, self.job, out)
+                writer = (lambda path: prog.run(sig.apply_transfer, self.job, path)) if self.job else None
+                rep = stamp_output.write(self, out, writer, source=base, inputs=(self.acts_path,), run=prog.run)
         except Cancelled:
             return info(self, "Отменено — новый файл не создан.")
         except Exception as e:  # noqa: BLE001
             log.exception("Сохранение переноса областей")
             return error(self, str(e))
         self.mark_saved()
+        stamp_output.mark_saved(self)
         self._saved = True
+        if rep is None:
+            return info(self, f"Штампы сохранены в {os.path.basename(out)}.",
+                        action=("Открыть папку", lambda: open_folder(out)))
         msg = (f"Готово! Сохранён файл {os.path.basename(out)}.\nОбластей перенесено: {len(rep['placed'])}, "
                f"страниц без переноса: {len(rep['blank'])}.")
         if rep["empty_ink"]:
