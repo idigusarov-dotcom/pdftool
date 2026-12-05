@@ -3,7 +3,7 @@ import pymupdf
 import pytest
 from PIL import Image
 from PySide6.QtCore import QPoint, QRect
-from PySide6.QtWidgets import QInputDialog, QMessageBox
+from PySide6.QtWidgets import QInputDialog, QMessageBox, QStyle, QStyleOptionComboBox
 
 from app.core.ink import to_png_bytes
 from app.core.pdfutil import NRect
@@ -159,6 +159,10 @@ def test_stamp_set_controls_fit_small_window(win, layout_set, theme):
     assert inside(tab.header.offer, tab.header.offer_show) and inside(tab.header.offer, tab.header.offer_skip)
     text = tab.header.offer_text
     assert text.height() >= text.heightForWidth(text.width())
+    selector = QStyleOptionComboBox()
+    tab.list.initStyleOption(selector)
+    field = tab.list.style().subControlRect(QStyle.CC_ComboBox, selector, QStyle.SC_ComboBoxEditField, tab.list)
+    assert tab.list.fontMetrics().horizontalAdvance(tab.list.currentText()) <= field.width()
     dialog = open_sets(tab)
     dialog.resize(440, 350)
     controls = (dialog.list, dialog.start_page, dialog.btn_apply, dialog.btn_save, dialog.btn_delete, dialog.btn_close)
