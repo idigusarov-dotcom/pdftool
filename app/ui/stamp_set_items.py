@@ -1,4 +1,6 @@
 """Выбор отдельного оттиска из сохранённой расстановки."""
+from collections import Counter
+
 from PySide6.QtCore import QBuffer, QIODevice, QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import QImage, QImageReader
 from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
@@ -6,7 +8,7 @@ from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QLineEdit, QListW
 
 from ..core import stamp_sets
 from ..core.pdfutil import Cancelled, PdfError, human_error
-from .stamp_library import _Preview
+from .stamp_library import _Preview, _search_key
 from .widgets import progress_window
 
 
@@ -53,7 +55,10 @@ class StampSetItems(QWidget):
 
     def refresh(self):
         previous = self.sets.currentData()
-        row = self.list.currentRow()
+        item = self.list.currentItem()
+        position = item.data(Qt.UserRole) if item else None
+        query = self.search.text()
+        choose_first = self.sets.count() == 0
         try:
             records = stamp_sets.list_sets()
         except (OSError, PdfError) as exc:
@@ -64,58 +69,85 @@ class StampSetItems(QWidget):
             return
         with QSignalBlocker(self.sets):
             self.sets.clear()
+            preferred = 0 if choose_first and records else -1
             for index, record in enumerate(records):
                 self.sets.addItem(record.name, record)
                 if previous and record.id == previous.id:
-                    self.sets.setCurrentIndex(index)
+                    preferred = index
+            self.sets.setCurrentIndex(preferred)
         current = self.sets.currentData()
-        self._set_changed(preferred_row=row if current and current == previous else 0)
+        if previous is not None and current is not None:
+            self._set_changed(position=position if previous.revision == current.revision else None, query=query)
+            if previous.revision != current.revision:
+                self.message.setText("Набор изменён. Выберите нужный штамп заново.")
+        else:
+            self._set_changed()
+            if previous is not None:
+                self.message.setText("Набор удалён. Выберите другой набор.")
 
-    def _set_changed(self, *_, preferred_row=0):
+    def _set_changed(self, index_in_combo=None, *, position=0, query=""):
         record = self.sets.currentData()
-        self.sets.setEnabled(record is not None)
+        self.sets.setEnabled(self.sets.count() > 0)
         self.sets.setToolTip(record.name if record else "")
         with QSignalBlocker(self.search):
-            self.search.clear()
+            self.search.setText(query)
         error = ""
+        conflict = False
         with QSignalBlocker(self.list):
             self.list.clear()
             if record:
                 try:
                     items = stamp_sets.list_set_items(record.id, expected_revision=record.revision)
-                    for name, page in items:
+                    repeats = Counter(items)
+                    selected = None
+                    for index, (name, page) in enumerate(items):
                         title = f"{name} · стр. {page + 1}"
+                        if repeats[name, page] > 1:
+                            title += f" · слой {index + 1}"
                         item = QListWidgetItem(title, self.list)
+                        item.setData(Qt.UserRole, index)
                         item.setSizeHint(QSize(1, max(32, self.list.fontMetrics().height() + 12)))
                         item.setToolTip(title)
-                    self.list.setCurrentRow(max(0, min(preferred_row, len(items) - 1)))
+                        if index == position:
+                            selected = item
+                    self.list.setCurrentItem(selected)
+                except stamp_sets.StampSetConflict as exc:
+                    conflict = True
+                    error = human_error(exc)
                 except (OSError, PdfError) as exc:
                     error = human_error(exc)
-        self.search.setVisible(self.list.count() >= 8)
-        self._selected()
+        if conflict and index_in_combo is not None:
+            self.refresh()
+            return
+        self.search.setVisible(self.list.count() >= 8 or bool(query))
+        self._filter(query, pick_first=position is not None)
         if error:
             self.message.setText(error)
 
-    def _filter(self, value):
-        query = value.strip().casefold()
+    def _filter(self, value, *, pick_first=True):
+        query = _search_key(value)
         first = -1
         with QSignalBlocker(self.list):
             for row in range(self.list.count()):
                 item = self.list.item(row)
-                item.setHidden(query not in item.text().casefold())
+                item.setHidden(query not in _search_key(item.text()))
                 if first < 0 and not item.isHidden():
                     first = row
             current = self.list.currentItem()
             if current is None or current.isHidden():
-                self.list.setCurrentRow(first)
+                self.list.setCurrentRow(first if pick_first else -1)
         self._selected()
 
     def _selected(self, *_):
         self.preview.image = QImage()
         self.preview.hide()
         self.btn_preview.setEnabled(self.list.currentRow() >= 0)
-        if self.sets.currentData() is None:
+        if self.sets.count() == 0:
             hint = "Пока нет сохранённых наборов. Их можно создать на экране «Штампы» через «Наборы…»."
+        elif self.sets.currentData() is None:
+            hint = "Выберите набор штампов."
+        elif self.list.currentRow() < 0 and not self.search.text().strip():
+            hint = "Выберите штамп из списка."
         elif self.list.currentRow() < 0:
             hint = "Штампов с таким названием не найдено."
         else:
@@ -125,17 +157,17 @@ class StampSetItems(QWidget):
 
     def selected_png(self):
         record = self.sets.currentData()
-        row = self.list.currentRow()
-        if record is None or row < 0:
+        item = self.list.currentItem()
+        if record is None or item is None or item.isHidden():
             return None
+        index = item.data(Qt.UserRole)
         try:
             with progress_window(self, "Открываем штамп…") as job:
-                result = job.run(stamp_sets.load_set, record.id, expected_revision=record.revision, indices=(row,))
+                result = job.run(stamp_sets.load_set, record.id, expected_revision=record.revision, indices=(index,))
         except Cancelled:
             return None
         except stamp_sets.StampSetConflict:
             self.refresh()
-            self.message.setText("Набор изменён или удалён. Список обновлён.")
             return None
         except (OSError, PdfError) as exc:
             self.message.setText(human_error(exc))

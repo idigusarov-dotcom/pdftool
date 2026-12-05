@@ -59,6 +59,9 @@ jobs:
               "tests/test_stamp_sets_ui.py::test_stamp_set_controls_fit_small_window"
               "tests/test_stamp_access.py::test_toolbar_on_every_screen_at_small_size"
               "tests/test_global_stamp_workflow.py"
+              "tests/test_stamp_placement_precision.py"
+              "tests/test_stamp_overlay.py::test_sorted_preview_matches_export_with_different_source_and_table_positions"
+              "tests/test_stamp_draft_batch_precision.py::test_cancel_stamp_sets_leaves_unsaved_draft_and_revision_intact"
               "tests/test_stamp_set_editor.py::test_compact_keyboard_navigation_and_escape_discard"
               "tests/test_stamp_library_ui.py::test_multiline_text_stamp_matches_its_preview_and_can_be_reused"
               "tests/test_draft_layout.py::test_editor_exposes_local_save_and_pdf_export_on_small_screen"
@@ -199,6 +202,9 @@ jobs:
             tests/test_stamp_sets_ui.py::test_stamp_set_controls_fit_small_window \
             tests/test_stamp_access.py::test_toolbar_on_every_screen_at_small_size \
             tests/test_global_stamp_workflow.py \
+            tests/test_stamp_placement_precision.py \
+            tests/test_stamp_overlay.py::test_sorted_preview_matches_export_with_different_source_and_table_positions \
+            tests/test_stamp_draft_batch_precision.py::test_cancel_stamp_sets_leaves_unsaved_draft_and_revision_intact \
             tests/test_stamp_set_editor.py::test_compact_keyboard_navigation_and_escape_discard \
             tests/test_stamp_library_ui.py::test_multiline_text_stamp_matches_its_preview_and_can_be_reused \
             tests/test_draft_layout.py::test_editor_exposes_local_save_and_pdf_export_on_small_screen \

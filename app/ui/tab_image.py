@@ -228,20 +228,22 @@ class ImageTab(QWidget, UndoMixin):
     def save(self, out: str = ""):
         rect = self.view.get_nrect()
         has_image = self.img is not None and rect is not None
-        if self.doc is None or not (has_image or stamp_output.count_for_screen(self)):
+        if self.doc is None or not (has_image or stamp_output.has_stamp_output(self)):
             return error(self, "Откройте документ и выберите картинку.")
         try:
             tp = self.target_pages() if has_image else []
-            out = out or ask_save(self, safe_output_path(self.path, "с_картинкой" if has_image else "со_штампами"))
+            suffix = "с_картинкой" if has_image else stamp_output.stamp_suffix(self)
+            out = out or ask_save(self, safe_output_path(self.path, suffix))
             if out:
                 with progress_window(self, "Сохраняю PDF…") as prog:
                     writer = None
                     if has_image:
                         writer = partial(prog.run, imageinsert.insert_image, self.path, self.img, rect, tp)
                     stamp_output.write(self, out, writer, source=self.path, inputs=(self.img_path,), run=prog.run)
+                stamp_output.mark_saved(self)
                 self.mark_saved()
                 self._saved = True
-                msg = f"Картинка поставлена на {len(tp)} стр." if has_image else "Штампы сохранены."
+                msg = f"Картинка поставлена на {len(tp)} стр." if has_image else "Документ сохранён."
                 info(self, f"{msg} Файл: {os.path.basename(out)}",
                      action=("Открыть папку", lambda: open_folder(out)))
         except Cancelled:

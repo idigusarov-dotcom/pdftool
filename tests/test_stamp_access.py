@@ -3,6 +3,7 @@ import pytest
 from PIL import Image
 from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QMessageBox
 
 from app.core import stamps
 from app.core.ink import to_png_bytes
@@ -84,3 +85,46 @@ def test_sets_can_be_managed_before_opening_a_document(win):
     dialog.tab.sets_dialog.reject()
     dialog.reject()
     assert win.current() is win.helppage
+
+
+@pytest.mark.parametrize("from_home", [False, True])
+def test_removing_last_saved_stamp_can_update_existing_copy(win, tmp_path, monkeypatch, from_home):
+    source, out = tmp_path / "Исходник.pdf", tmp_path / "Результат.pdf"
+    with pymupdf.open() as pdf:
+        pdf.new_page(width=200, height=200)
+        pdf.save(source)
+    original = source.read_bytes()
+    if from_home:
+        win.show_screen(win.home)
+        win.edit_stamp_placement()
+        dialog = win.stamp_placement
+        tab, save = dialog.tab, dialog.btn_export
+        monkeypatch.setattr("app.ui.stamp_placement.ask_save", lambda *_: str(out))
+    else:
+        tab = win.stamps
+        win.show_screen(tab)
+        save = tab.btn_save
+        monkeypatch.setattr("app.ui.tab_stamps.ask_save", lambda *_: str(out))
+    assert tab.open(str(source)) and not save.isEnabled()
+    tab.choose_stamp(to_png_bytes(Image.new("RGB", (20, 20), "red")), "Отметка")
+    tab.view.set_nrect(NRect(.1, .1, .3, .3), tab.view.box.pixmap)
+    tab.btn_place.click()
+    save.click()
+    with pymupdf.open(out) as pdf:
+        assert pdf[0].get_pixmap().pixel(40, 40) == (255, 0, 0)
+    tab.btn_undo.click()
+    assert not tab.placements and save.isEnabled()
+    if from_home:
+        monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.No)
+        dialog.btn_cancel.click()
+        assert dialog.isVisible()
+    save.click()
+    assert source.read_bytes() == out.read_bytes() == original
+    assert not save.isEnabled()
+    tab.btn_redo.click()
+    assert tab.placements and save.isEnabled()
+    save.click()
+    with pymupdf.open(out) as pdf:
+        assert pdf[0].get_pixmap().pixel(40, 40) == (255, 0, 0)
+    if from_home:
+        dialog.reject()

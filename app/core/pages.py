@@ -1,15 +1,17 @@
 """Операции со страницами: объединение, разделение, поворот, удаление, порядок."""
 from __future__ import annotations
 
+import errno
 import os
 import re
+import sys
 from bisect import bisect_right
 
 import pymupdf
 
 from .logsetup import log
 from .intake import file_label, opened_from
-from .pdfutil import PdfError, save_doc, open_pdf
+from .pdfutil import Cancelled, PdfError, open_pdf, save_doc, staged_pdf
 
 META_KEYS = ("title", "author", "subject", "keywords", "creator")
 
@@ -146,16 +148,44 @@ def parse_ranges(text: str, n_pages: int) -> list[list[int]]:
     return groups
 
 
+def _publish_part(tmp, destination):
+    """Опубликовать целый временный PDF, только если имя свободно."""
+    if os.name == "nt":
+        os.rename(tmp, destination)  # в Windows rename отказывает, если имя занято
+        return
+    try:
+        os.link(tmp, destination)  # staged_pdf удалит временное имя
+        return
+    except OSError as exc:
+        if exc.errno not in (errno.EPERM, errno.EACCES, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS,
+                             errno.EINVAL, errno.EMLINK):
+            raise
+        # FAT и часть сетевых томов поддерживают эксклюзивный rename, но не жёсткие ссылки.
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        src, dst = os.fsencode(tmp), os.fsencode(destination)
+        if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+            result = libc.renamex_np(src, dst, 4)  # RENAME_EXCL
+        elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+            result = libc.renameat2(-100, src, -100, dst, 1)  # AT_FDCWD, RENAME_NOREPLACE
+        else:
+            raise
+        if result != 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), destination) from exc
+
+
 def split(path: str, groups: list[list[int]], out_dir: str, progress=None,
-          rotations: dict[int, int] | None = None, *, original=None, page_labels=None) -> list[str]:
+          rotations: dict[int, int] | None = None, *, original=None, page_labels=None, before_publish=None) -> list[str]:
     src = open_pdf(path)
     original = original or path
     base = os.path.splitext(file_label(original))[0]
     outs = []
     try:
         for k, g in enumerate(groups):
-            if progress:
-                progress(k, len(groups))
+            if progress and progress(k, len(groups)) is False:
+                raise Cancelled()
             out = pymupdf.open()
             try:
                 _copy_pages(out, src, file_label(path), g)
@@ -170,10 +200,21 @@ def split(path: str, groups: list[list[int]], out_dir: str, progress=None,
                 name = f"{base}_стр{first + 1}" + (f"-{last + 1}" if len(g) > 1 else "") + ".pdf"
                 op = os.path.join(out_dir, name)
                 k2 = 2
-                while os.path.exists(op):
+                while os.path.lexists(op):
                     op = os.path.join(out_dir, name[:-4] + f"_{k2}.pdf")
                     k2 += 1
-                save_doc(out, op, inputs=(path, original, opened_from(original)))
+                with staged_pdf(out, op, inputs=(path, original, opened_from(original))) as tmp:
+                    while True:
+                        if progress and progress(k + 1, len(groups)) is False:
+                            raise Cancelled()
+                        if before_publish is not None:
+                            before_publish()
+                        try:
+                            _publish_part(tmp, op)
+                            break
+                        except FileExistsError:
+                            op = os.path.join(out_dir, name[:-4] + f"_{k2}.pdf")
+                            k2 += 1
             finally:
                 out.close()
             outs.append(op)

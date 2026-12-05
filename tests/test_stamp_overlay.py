@@ -219,3 +219,39 @@ def test_result_preview_renders_stamps_on_the_output_page(win, tmp_path, tool, d
         view.stamp_overlay.refresh()
         assert not view.stamp_overlay.visible
         dialog.reject()
+
+
+def test_sorted_preview_matches_export_with_different_source_and_table_positions(win, tmp_path, monkeypatch):
+    tab = win.sort
+    win.show_screen(tab)
+    path = tmp_path / "Разные метки.pdf"
+    with pymupdf.open() as pdf:
+        for label in ("Third", "First", "Second"):
+            pdf.new_page(width=280, height=200).insert_text((20, 20), label)
+        pdf.save(path)
+    # При открытии строки идут в исходном порядке, а экспорт уже учитывает найденные метки.
+    monkeypatch.setattr("app.core.sorting.guess_all", lambda doc: ["3", "1", "2"])
+    tab.open(str(path))
+    tab.table.setCurrentCell(2, 1)
+    assert tab.table.item(2, 0).data(Qt.UserRole) == 2
+    apply_layers(tab)  # вторая страница отсортированного PDF — третий лист оригинала
+    expect(tab.view, ORANGE)
+    assert pixel(tab.view, .58, .42) == GREEN
+    tab.table.setCurrentCell(1, 1)
+    expect(tab.view, WHITE)
+    tab.table.setCurrentCell(2, 1)
+    expect(tab.view, ORANGE)
+    tab.btn_order.click()
+    assert tab.table.currentRow() == 1
+    expect(tab.view, ORANGE)
+    out = str(tmp_path / "Отсортированные листы.pdf")
+    tab.save(out)
+    with pymupdf.open(out) as pdf:
+        assert [p.get_text().strip() for p in pdf] == ["First", "Second", "Third"]
+        colors = [p.get_pixmap().pixel(198, 84) for p in pdf]
+        assert colors == [WHITE, ORANGE, WHITE]
+    # Те же исходный лист и рамки, но другая схема экспорта делает старую расстановку неактуальной.
+    tab.direction.setCurrentIndex(1)
+    expect(tab.view, WHITE)
+    tab.undo_stack.undo()
+    expect(tab.view, ORANGE)

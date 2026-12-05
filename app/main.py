@@ -834,9 +834,12 @@ class MainWindow(QMainWindow):
         screen = self.current()
         dialog = None
         try:
+            protected = ()
             if screen is self.batch:
-                from .ui.batch_stamp_target import for_batch
+                from .ui.batch_stamp_target import for_batch, protected_paths
                 target = for_batch(screen)
+                if target is None:
+                    protected = protected_paths(screen)
             else:
                 target = for_screen(screen)
             owner = screen if target is not None and screen is not self.batch else None
@@ -845,7 +848,7 @@ class MainWindow(QMainWindow):
                 if not path:
                     return
                 target = from_pdf(prepare_document(self, path))
-            dialog = StampPlacementDialog(self, target, owner)
+            dialog = StampPlacementDialog(self, target, owner, protected_inputs=protected)
             dialog.prepare()
             if chosen:
                 dialog.tab.choose_stamp(*chosen, repeat=True)

@@ -295,9 +295,11 @@ def page_derotation(page: pymupdf.Page) -> pymupdf.Matrix:
     return unrotate
 
 
-def insert_png(page: pymupdf.Page, display_rect: pymupdf.Rect, png: bytes, mask: bytes | None = None) -> None:
+def insert_png(page: pymupdf.Page, display_rect: pymupdf.Rect, png: bytes, mask: bytes | None = None,
+               *, image_xref: int = 0) -> int:
     """Вставляет картинку так, как её видно на экране, с учётом /Rotate страницы.
-    display_rect — в координатах отображаемой (повёрнутой) страницы."""
+    display_rect — в координатах отображаемой страницы. Возвращённый xref позволяет
+    повторно использовать ту же картинку и маску внутри открытого PDF."""
     rot = page.rotation % 360
     target = display_rect
     if rot:
@@ -306,12 +308,14 @@ def insert_png(page: pymupdf.Page, display_rect: pymupdf.Rect, png: bytes, mask:
         page.set_rotation(0)
     try:
         uncover(page, target)
-        xref = page.insert_image(target, stream=png, mask=mask, keep_proportion=False, overlay=True, rotate=rot)
+        image = {"xref": image_xref} if image_xref else {"stream": png, "mask": mask}
+        xref = page.insert_image(target, keep_proportion=False, overlay=True, rotate=rot, **image)
     finally:
         if rot:
             page.set_rotation(rot)
     if mask is not None:
         _smask_device_gray(page.parent, xref)
+    return xref
 
 
 def _repair_smasks(doc: pymupdf.Document) -> None:

@@ -1,4 +1,5 @@
 """Отдельная копия результата выбранной пары для общей расстановки штампов."""
+import os
 from copy import deepcopy
 from dataclasses import replace
 
@@ -9,6 +10,12 @@ from . import batch_queue
 from .stamp_target import StampTarget, make_target
 
 
+def protected_paths(tab):
+    paths = (path for item in tab.items for path in (item.acts_path, item.receipts_path, item.out_path) if path)
+    names = (name for path in paths for name in (path, opened_from(path)))
+    return tuple(dict.fromkeys(alias for name in names for alias in (os.path.abspath(name), os.path.realpath(name))))
+
+
 def for_batch(tab) -> StampTarget | None:
     if tab.running:
         raise PdfError("Дождитесь окончания пакетной обработки или отмените её, затем откройте штампы.")
@@ -17,7 +24,7 @@ def for_batch(tab) -> StampTarget | None:
         return None
 
     item = deepcopy(tab.items[row])
-    protected = [path for it in tab.items for path in (it.acts_path, it.receipts_path, it.out_path)]
+    protected = protected_paths(tab)
     previous = next((r for r in tab.last_results if r["pair"] == row), None)
     if previous:
         record, = batch_queue.pack_items([item])

@@ -103,6 +103,14 @@ def _write_lock(folder):
         lock.unlock()
 
 
+def _record(item):
+    try:
+        name = (item / "name.txt").read_text(encoding="utf-8")
+    except UnicodeError:
+        name = f"Штамп без названия ({item.name[:8]})"
+    return Stamp(item.name, name, item / "image.png")
+
+
 def list_stamps(*, root=None) -> list[Stamp]:
     folder = _folder(root)
     if not folder.exists():
@@ -112,12 +120,9 @@ def list_stamps(*, root=None) -> list[Stamp]:
         if not _ID.fullmatch(item.name) or not item.is_dir() or item.is_symlink():
             continue
         try:
-            name = (item / "name.txt").read_text(encoding="utf-8")
+            result.append(_record(item))
         except FileNotFoundError:  # штамп удалён в другом окне
             continue
-        except UnicodeError:
-            name = f"Штамп без названия ({item.name[:8]})"
-        result.append(Stamp(item.name, name, item / "image.png"))
     return sorted(result, key=lambda stamp: (stamp.name.casefold(), stamp.id))
 
 
@@ -133,6 +138,12 @@ def _find(folder, stamp_id):
         if item.is_dir() and not item.is_symlink():
             return item
     raise PdfError("Штамп не найден. Обновите библиотеку.")
+
+
+def load_stamp(stamp_id, *, root=None) -> tuple[Stamp, bytes]:
+    """Прочитать имя и неизменяемое изображение именно подтверждаемого штампа."""
+    stamp = _record(_find(_folder(root), stamp_id))
+    return stamp, stamp.path.read_bytes()
 
 
 def _write(path, data):
@@ -245,8 +256,8 @@ def apply_stamps(source, out, placements, progress=None, *, expected_stamp=None,
         if progress and progress(i, len(placements)) is False:
             raise Cancelled()
 
-    checked = set()
     with open_pdf(source) as doc:
+        image_xrefs = {}
         for i, stamp in enumerate(placements):
             report(i)
             if not isinstance(stamp.page, int) or isinstance(stamp.page, bool):
@@ -261,10 +272,10 @@ def apply_stamps(source, out, placements, progress=None, *, expected_stamp=None,
                 raise PdfError(f"Штамп находится вне страницы {stamp.page + 1}. Переместите его на лист.")
             if not isinstance(stamp.png, bytes):
                 raise PdfError("Для штампа требуется изображение PNG.")
-            if stamp.png not in checked:
+            xref = image_xrefs.get(stamp.png, 0)
+            if not xref:
                 _check_png(stamp.png)
-                checked.add(stamp.png)
-            insert_png(page, target, stamp.png)
+            image_xrefs[stamp.png] = insert_png(page, target, stamp.png, image_xref=xref)
         report(len(placements))
         with staged_pdf(doc, out, inputs=inputs) as tmp:
             report(len(placements))  # отмена во время записи оставляет прежний результат

@@ -13,6 +13,7 @@ from ..core import numbers, sorting
 from ..core.logsetup import log
 from ..core.pdfutil import Cancelled, NRect, PdfError, file_stamp, human_error, safe_output_path
 from . import stamp_output, style
+from .stamp_overlay import StampOverlay
 from .infra import UndoMixin, load_rect, run_task, save_rect, settings
 from .chrome import Collapsible, DropZone, ScreenHeader
 from .templbar import TemplateBar
@@ -202,6 +203,8 @@ class SortTab(QWidget, UndoMixin):
         rv = QVBoxLayout(right)
         rv.setContentsMargins(0, 0, 0, 0)
         self.view = PageView()
+        self._stamp_layout = None
+        self.stamp_overlay = StampOverlay(self, self.view, layout=self.export_layout, output_page=self.output_page)
         self.empty_hint = QLabel("Нет страниц для проверки по этому фильтру.")
         self.empty_hint.setAlignment(Qt.AlignCenter)
         self.empty_hint.setWordWrap(True)
@@ -437,6 +440,7 @@ class SortTab(QWidget, UndoMixin):
         return [self.table.item(row, 0).data(Qt.UserRole) for row in rows if not self.table.isRowHidden(row)]
 
     def _fill(self, order, values, preserve=True, selected=None):
+        self._stamp_layout = None
         current = self.table.item(self.table.currentRow(), 0)
         if selected is None:
             selected = current.data(Qt.UserRole) if preserve and current is not None else order[0]
@@ -487,6 +491,7 @@ class SortTab(QWidget, UndoMixin):
                 break
 
     def _apply_rotations(self, pages):
+        self._stamp_layout = None
         for i in pages:
             page = self.doc[i]
             if i not in self._base_rot:
@@ -526,6 +531,19 @@ class SortTab(QWidget, UndoMixin):
             if isinstance(editor, QLineEdit) and item is not None:
                 labels[item.data(Qt.UserRole)] = editor.text().strip() or None
         return labels
+
+    def export_layout(self):
+        editing = self.table.state() == QAbstractItemView.EditingState
+        if self._stamp_layout is not None and not editing:
+            return self._stamp_layout
+        order = sorting.sorted_order(self.values_for_export(), bool(self.direction.currentIndex()))
+        layout = tuple((page, self.rotations.get(page, 0)) for page in order)
+        if not editing:
+            self._stamp_layout = layout
+        return layout
+
+    def output_page(self, source_page, layout):
+        return layout.index((source_page, self.rotations.get(source_page, 0)))
 
     def _show_sorted(self, vals=None):
         """Строки в том порядке, в каком их запишет «Сохранить отсортированный PDF»."""
@@ -829,8 +847,11 @@ class SortTab(QWidget, UndoMixin):
             page = self.table.item(r, 0).data(Qt.UserRole)
             key = page, self.rotations.get(page, 0)
             if key != self._displayed_page:
-                self.view.set_page(page_pixmap(self.doc, page, 80))
+                self.view.set_page(page_pixmap(self.doc, page, 80), page_number=page)
                 self._displayed_page = key
+            else:
+                # Метка или направление могли изменить порядок экспорта при том же листе на экране.
+                self.stamp_overlay.timer.start()
             for k, z in self.zones.items():
                 if z is not None and k not in self.view.boxes:
                     self.view.set_nrect(z, key=k, emit=False)
@@ -845,6 +866,7 @@ class SortTab(QWidget, UndoMixin):
                     self.path, self.values_for_export(), path, bool(self.direction.currentIndex()),
                     self.rotations, expected_stamp=self.stamp), inputs=(self.path,))
                 self._saved = True
+                stamp_output.mark_saved(self)
                 self.mark_saved()
                 info(self, f"Готово! Страницы сохранены в выбранном порядке: {os.path.basename(out)}",
                      action=("Открыть папку", lambda: open_folder(out)))
