@@ -70,7 +70,7 @@ class ImageTab(QWidget, UndoMixin):
         lay.addLayout(opts)
 
         self.view = PageView(color="#1565c0")
-        self.stamp_overlay = StampOverlay(self, self.view)
+        self.stamp_overlay = StampOverlay(self, self.view, over_box_images=True)
         self.view.rectChanged.connect(lambda *_: self.commit("положение картинки"))
         lay.addWidget(self.view, 1)
         lay.addLayout(zoom_bar(self.view))

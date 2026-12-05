@@ -335,6 +335,7 @@ class BoxItem(QGraphicsRectItem):
         self.setPen(QPen(QColor(color), 2, Qt.DashLine))
         self.setBrush(QBrush(QColor(255, 235, 59, 40)) if pixmap is None else Qt.NoBrush)
         self.pixmap = pixmap
+        self.paint_image = True
         self.keep_aspect = pixmap is not None
         self._resizing = False
         self.on_change = on_change
@@ -345,7 +346,7 @@ class BoxItem(QGraphicsRectItem):
         return QRectF(self.pos(), self.rect().size())
 
     def paint(self, painter: QPainter, option, widget=None):
-        if self.pixmap is not None:
+        if self.pixmap is not None and self.paint_image:
             painter.drawPixmap(self.rect(), self.pixmap, QRectF(self.pixmap.rect()))
         super().paint(painter, option, widget)
         r = self.rect()
@@ -401,6 +402,7 @@ class PageView(QGraphicsView):
         self.page_item: QGraphicsPixmapItem | None = None
         self.displayed_page = None
         self.boxes: dict[str, BoxItem] = {}
+        self.box_images_on_page = False
         self.colors = dict(self.COLORS, main=color)
         self.active = "main"
         self.draw_enabled = True
@@ -423,6 +425,13 @@ class PageView(QGraphicsView):
             if b.scene():
                 self.scene().removeItem(b)
         self.boxes.clear()
+
+    def set_box_images_on_page(self, on):
+        if self.box_images_on_page != on:
+            self.box_images_on_page = on
+            for box in self.boxes.values():
+                box.paint_image = not on
+                box.update()
 
     def set_page(self, pix: QPixmap, *, page_number=None):
         saved = {k: (self.get_nrect(k), b.pixmap) for k, b in self.boxes.items()}
@@ -498,6 +507,7 @@ class PageView(QGraphicsView):
         if old is not None and old.scene():
             self.scene().removeItem(old)
         b = BoxItem(rect, self.colors.get(key, "#e53935"), pixmap, on_change=lambda k=key: self.rectChanged.emit(k))
+        b.paint_image = not self.box_images_on_page
         self.boxes[key] = b
         self.scene().addItem(b)
         if emit:

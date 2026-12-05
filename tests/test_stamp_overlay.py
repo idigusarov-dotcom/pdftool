@@ -92,6 +92,38 @@ def test_image_overlay_matches_pdf_and_keeps_page_clickable(win, tmp_path):
     assert (drawn.x0, drawn.y0, drawn.x1, drawn.y1) == pytest.approx((.71, .42, .82, .50), abs=.012)
 
 
+def test_stamp_over_active_image_preserves_handle_and_matches_export(win, tmp_path):
+    tab = win.image
+    win.show_screen(tab)
+    tab.open_pdf(source(tmp_path / "Листы.pdf"))
+    tab.spin.setValue(2)
+    blue = (15, 70, 190)
+    picture = tmp_path / "Синий фон.png"
+    Image.new("RGB", (84, 50), blue).save(picture)
+    tab.open_image(str(picture))
+    view = tab.view
+    view.set_nrect(NRect(.33, .14, .82, .62), view.box.pixmap)
+    expect(view, blue)
+    png = to_png_bytes(Image.new("RGB", (24, 16), ORANGE))
+    foreground = StampPlacement(1, NRect(.55, .28, .88, .68), png)
+    stamp_output.accept(tab, stamp_target.for_screen(tab), [foreground], ["Отметка"])
+    expect(view, ORANGE)
+    assert pixel(view, .48, .42) == blue
+    box = view.box
+    handle = box.mapToScene(box.rect().bottomRight() - QPointF(box.HANDLE / 2, box.HANDLE / 2))
+    assert view.itemAt(view.mapFromScene(handle)) is box
+    tab.undo_stack.undo()
+    expect(view, blue)
+    tab.undo_stack.redo()
+    expect(view, ORANGE)
+    out = str(tmp_path / "Картинка со штампом.pdf")
+    tab.save(out)
+    with pymupdf.open(out) as pdf:
+        image = pdf[1].get_pixmap()
+        for x, color in ((.48, blue), (.71, ORANGE), (.94, WHITE)):
+            assert pixel(view, x, .42) == image.pixel(int(image.width * x), int(image.height * .42)) == color
+
+
 @pytest.mark.parametrize("tool", ["fragment", "sign"])
 def test_stamp_visible_only_on_destination_and_before_restores_original(win, tmp_path, tool):
     tab = getattr(win, tool)

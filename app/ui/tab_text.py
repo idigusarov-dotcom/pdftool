@@ -127,7 +127,8 @@ class TextView(PageView):
     def show_text_preview(self, image):
         if self.preview_item is None:
             self.preview_item = self.scene().addPixmap(QPixmap())
-            self.preview_item.setZValue(1.5)
+            self.preview_item.setParentItem(self.page_item)
+            self.preview_item.setZValue(.5)
             self.preview_item.setTransformationMode(Qt.SmoothTransformation)
         rgb = QImage(image.samples, image.width, image.height, image.stride, QImage.Format_RGB888).copy()
         self.preview_item.setPixmap(QPixmap.fromImage(rgb))

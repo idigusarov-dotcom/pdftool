@@ -215,7 +215,7 @@ class FragmentTab(QWidget, UndoMixin):
         # --- куда ---
         g2, v2 = card("Куда", "Переместите фрагмент мышью или стрелками. Shift + стрелки меняют размер")
         self.view_dst = FragmentPageView(source=False)
-        self.stamp_overlay = StampOverlay(self, self.view_dst)
+        self.stamp_overlay = StampOverlay(self, self.view_dst, over_box_images=True)
         self.view_dst.rectChanged.connect(self.dst_rect_changed)
         v2.addWidget(self.view_dst, 1)
         zb2 = zoom_bar(self.view_dst)

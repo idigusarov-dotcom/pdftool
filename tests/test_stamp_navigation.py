@@ -3,9 +3,10 @@ import pymupdf as pdf
 from PIL import Image
 from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtWidgets import QBoxLayout, QMessageBox
 
 from app.core import stamps
+from e2e_lib import app, wait_until
 
 
 def test_stamps_sidebar_fits_short_window(win):
@@ -30,6 +31,28 @@ def test_stamps_sidebar_fits_short_window(win):
     win.nav_scroll.ensureWidgetVisible(button)
     QTest.mouseClick(button, Qt.LeftButton)
     assert win.current() is win.stamps
+
+
+def test_stamp_controls_reflow_for_larger_font_in_short_viewport(win):
+    tab = win.stamps
+    win.show_screen(tab)
+    win.resize(460, 320)
+    tab.header.show_offer(len(win.tour_steps_for(tab)))
+    tab.repeat.setText("Повторять выбранный штамп")
+    for widget in (tab.where, tab.btn_library, tab.btn_sets, tab.repeat, tab.btn_place):
+        font = widget.font()
+        font.setPointSize(16)
+        widget.setFont(font)
+    scroll = tab.work_scroll
+    assert wait_until(app, lambda: scroll.verticalScrollBar().maximum() > 0
+                      and tab.placement_bar.direction() == QBoxLayout.TopToBottom
+                      and scroll.horizontalScrollBar().maximum() == 0, timeout=3)
+    for widget in (tab.btn_library, tab.btn_sets, tab.where, tab.repeat, tab.btn_place):
+        scroll.ensureWidgetVisible(widget)
+        assert scroll.viewport().rect().contains(QRect(widget.mapTo(scroll.viewport(), QPoint()), widget.size()))
+    win.resize(1000, 620)
+    assert wait_until(app, lambda: tab.placement_bar.direction() == QBoxLayout.LeftToRight
+                      and scroll.horizontalScrollBar().maximum() == 0, timeout=3)
 
 
 def test_system_open_images_first_and_replace_documents_in_stamps(win, tmp_path, monkeypatch):

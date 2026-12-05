@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 from dataclasses import replace
 
-from PySide6.QtCore import QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QEvent, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QKeySequence, QPixmap, QShortcut, QTransform
 from PySide6.QtWidgets import (QBoxLayout, QCheckBox, QComboBox, QFrame, QGraphicsPixmapItem, QHBoxLayout,
                                QLabel, QLineEdit, QScrollArea, QSizePolicy, QSpinBox, QVBoxLayout, QWidget)
@@ -174,6 +174,9 @@ class StampsTab(QWidget, UndoMixin):
         actions.addWidget(self.btn_place)
         self.placement_bar.addLayout(actions, 1)
         layout.addLayout(self.placement_bar)
+        self._flow_rows = (library_actions, target, actions, self.stamp_bar, self.placement_bar)
+        self.work_scroll.viewport().installEventFilter(self)
+        body.installEventFilter(self)
         self.place_keys = [QShortcut(QKeySequence(key), self.view, context=Qt.WidgetWithChildrenShortcut,
                                      activated=self.place) for key in (Qt.Key_Return, Qt.Key_Enter)]
         self.cancel_key = QShortcut(QKeySequence(Qt.Key_Escape), self, context=Qt.WindowShortcut,
@@ -217,8 +220,6 @@ class StampsTab(QWidget, UndoMixin):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.stamp_bar.setDirection(QBoxLayout.TopToBottom if event.size().width() < 510 else QBoxLayout.LeftToRight)
-        self._fit_placement_bar()
         short = self.window().height() < 660 or event.size().width() < 600
         if short != self._short:
             self._short = short
@@ -298,9 +299,24 @@ class StampsTab(QWidget, UndoMixin):
         self._sync_list(rebuild=False)
         self._paint_stamps(candidate if checked else None)
 
-    def _fit_placement_bar(self):
-        narrow = self.width() < 400 or (self.width() < 540 and self.where.currentData() == "range")
-        self.placement_bar.setDirection(QBoxLayout.TopToBottom if narrow else QBoxLayout.LeftToRight)
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.Resize, QEvent.LayoutRequest):
+            self._fit_toolbars()
+        return super().eventFilter(watched, event)
+
+    def _fit_toolbars(self):
+        # Ширина viewport уже учитывает поля и появление вертикальной полосы прокрутки.
+        available = self.work_scroll.viewport().contentsRect().width()
+        for row in self._flow_rows:
+            items = [row.itemAt(i) for i in range(row.count()) if not row.itemAt(i).isEmpty()]
+            needed = sum(max(item.minimumSize().width(), item.sizeHint().width()) for item in items)
+            needed += max(0, len(items) - 1) * row.spacing()
+            if row is self.stamp_bar:
+                # Селектор допускает сжатие: оставляем место для читаемого имени выбранного оттиска.
+                needed += self.list.fontMetrics().horizontalAdvance("Поставленные штампы")
+            direction = QBoxLayout.TopToBottom if needed > available else QBoxLayout.LeftToRight
+            if row.direction() != direction:
+                row.setDirection(direction)
 
     def _pixmap(self, png):
         if png not in self._pixmaps:
@@ -325,7 +341,7 @@ class StampsTab(QWidget, UndoMixin):
         self.where.setEnabled(self.doc is not None and self._pending is not None)
         self.range.setVisible(self.where.currentData() == "range")
         self.range.setEnabled(self.where.isEnabled())
-        self._fit_placement_bar()
+        self._fit_toolbars()
         self.btn_save.setEnabled(bool(self.placements) and not self.has_pending)
         save_hint = ("Нажмите «Поставить» или снимите предпросмотр кнопкой с корзиной." if self.has_pending
                      else "Сохранить документ со всеми поставленными штампами")

@@ -6,7 +6,7 @@ from PySide6.QtTest import QTest
 
 from app.core import stamps
 from app.core.ink import to_png_bytes
-from app.core.pdfutil import NRect
+from app.core.pdfutil import NRect, PdfError
 from e2e_lib import app, shot, wait_until
 
 
@@ -56,6 +56,18 @@ def test_pick_destination_and_export_independent_copy(win, tmp_path, monkeypatch
         QRect(dialog.btn_export.mapTo(dialog, QPoint()), dialog.btn_export.size())), timeout=3)
     shot(dialog, "global-stamp-placement-compact")
     assert not dialog.export_copy(str(original)) and original.read_bytes() == before
+    out.write_bytes(before)
+    with monkeypatch.context() as patch:
+        calls = []
+
+        def recheck(target):
+            calls.append(target)
+            if len(calls) == 2:
+                raise PdfError("Документ изменился во время записи.")
+
+        patch.setattr(type(dialog.target), "check_files", recheck)
+        assert not dialog.export_copy(str(out)) and calls == [dialog.target, dialog.target]
+        assert out.read_bytes() == before
     assert dialog.export_copy(str(out))
     dialog.reject()
     assert win.current() is win.home and win.stamp_placement is None
