@@ -170,7 +170,7 @@ def run(out_dir: str) -> int:
 
         import pymupdf
         from PIL import Image
-        from .core import stamps
+        from .core import stamp_sets, stamps
         from .core.pdfutil import NRect
 
         ink = (197, 39, 73)
@@ -198,8 +198,38 @@ def run(out_dir: str) -> int:
         with pymupdf.open(result) as doc:
             pix = doc[0].get_pixmap()
             assert pix.pixel(100, 100) == ink and pix.pixel(57, 57) == (255, 255, 255)
+        tab.choose_stamp(template.path.read_bytes(), template.name)
+        tab.view.set_nrect(NRect(.05, .05, .25, .25), tab.view.box.pixmap)
+        tab.btn_place.click()
+        stamp_sets.save_set("Две отметки", *tab.get_state(), {0: (200, 200)})
         tab.close_document()
-        return os.path.basename(result)
+        target = os.path.join(work, "Две страницы.pdf")
+        with pymupdf.open() as doc:
+            for _ in range(2):
+                doc.new_page(width=200, height=200)
+            doc.save(target)
+        assert tab.open(target)
+        tab.btn_sets.click()
+        dialog = tab.sets_dialog
+        dialog.btn_edit.click()
+        editor = dialog.editor
+        editor.list.setCurrentRow(1)
+        editor.left.setValue(15)
+        editor.name.setText("Две отметки для проверки")
+        editor.btn_save.click()
+        assert dialog.current_set().name == "Две отметки для проверки"
+        dialog.start_page.setValue(2)
+        dialog.btn_apply.click()
+        assert [p.page for p in tab.placements] == [1, 1]
+        set_result = os.path.join(work, "Документ с набором.pdf")
+        assert tab.save(set_result)
+        with pymupdf.open(set_result) as doc:
+            assert doc[0].get_pixmap().pixel(100, 100) == (255, 255, 255)
+            pix = doc[1].get_pixmap()
+            assert pix.pixel(100, 100) == ink and pix.pixel(50, 30) == ink
+            assert pix.pixel(30, 30) == (255, 255, 255)
+        tab.close_document()
+        return os.path.basename(set_result)
 
     def window():
         from .ui.infra import settings

@@ -5,8 +5,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pymupdf
 import pytest
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtTest import QTest
+
+from e2e_lib import app, wait_until
 
 
 def test_transfer_actions_stay_visible_with_first_run_tour(win, tmp_path):
@@ -21,20 +23,31 @@ def test_transfer_actions_stay_visible_with_first_run_tour(win, tmp_path):
     tab.open_dst(path)
     tab.header.show_offer(9)
     viewport = win.tabs.widget(win.tabs.currentIndex()).viewport()
+    buttons = (tab.btn_undo, tab.btn_redo, tab.btn_review, tab.btn_save)
+    horizontal = tab.body_scroll.horizontalScrollBar()
+
+    def button_bounds(button):
+        return QRect(button.mapTo(viewport, QPoint()), button.size())
+
+    def controls_fit():
+        return horizontal.maximum() == 0 and all(
+            button.isVisible() and viewport.rect().contains(button_bounds(button)) for button in buttons)
+
     for width in (685, 560, 500):
         win.resize(width, 504)
-        QTest.qWait(80)
-        assert tab.page_tabs.isTabVisible(2) and tab.header.offer.isVisible()
+        assert wait_until(app, lambda: tab.page_tabs.isTabVisible(2) and tab.header.offer.isVisible(),
+                          timeout=5), (width, tab.page_tabs.isTabVisible(2), tab.header.offer.isVisible())
         for index in (0, 1, 2):
             tab.page_tabs.setCurrentIndex(index)
-            QTest.qWait(40)
-            assert tab.body_scroll.horizontalScrollBar().maximum() == 0
+            assert wait_until(app, controls_fit, timeout=5), (
+                width, index, horizontal.maximum(), viewport.rect(),
+                [(button.text(), button.isVisible(), button_bounds(button)) for button in buttons])
             scroll = tab.body_scroll.verticalScrollBar()
             scroll.setValue(0)
             top = tab.footer.mapTo(viewport, QPoint())
             scroll.setValue(scroll.maximum())
             assert tab.footer.mapTo(viewport, QPoint()) == top
-            for button in (tab.btn_undo, tab.btn_redo, tab.btn_review, tab.btn_save):
+            for button in buttons:
                 assert button.isVisible() and viewport.rect().contains(button.mapTo(viewport, QPoint()))
                 assert viewport.rect().contains(button.mapTo(viewport, button.rect().bottomRight()))
 
