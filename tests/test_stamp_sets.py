@@ -160,3 +160,129 @@ def test_damaged_and_invalid_sets_return_explanatory_errors(library):
         db.execute("PRAGMA user_version=999")
     with pytest.raises(PdfError, match="не поддерживается"):
         stamp_sets.list_sets()
+
+
+def test_update_replaces_layers_keeps_id_and_collects_only_unused_images(library, monkeypatch):
+    rect = NRect(.1, .2, .5, .4)
+    red = stamps.StampPlacement(0, rect, png("red"))
+    blue = stamps.StampPlacement(1, rect, png("blue"))
+    green = stamps.StampPlacement(1, rect, png("green"))
+    sizes = {0: (300, 180), 1: (400, 200)}
+    original = stamp_sets.save_set("Бланк", [red, blue], ["Красный", "Синий"], sizes)
+    other = stamp_sets.save_set("Архив", [red], ["Печать"], sizes)
+    changed = stamp_sets.update_set(original.id, "БЛАНК", [green, green], ["Фон", "Копия"], sizes,
+                                    expected_revision=original.revision)
+    assert changed.id == original.id and changed.revision == original.revision + 1
+    assert (changed.name, changed.pages, changed.count) == ("БЛАНК", (1,), 2)
+    contents = stamp_sets.load_set(changed.id)
+    assert (contents.name, contents.revision) == (changed.name, changed.revision)
+    assert contents.placements == (green, green) and contents.names == ("Фон", "Копия")
+    assert stamp_sets.load_set(other.id).placements == (red,)
+    with closing(sqlite3.connect(library / "sets" / "library.sqlite3")) as db:
+        assert {row[0] for row in db.execute("SELECT png FROM images")} == {red.png, green.png}
+    with monkeypatch.context() as patch:
+        patch.setattr(stamps, "_check_png", lambda _: pytest.fail("названия не требуют чтения PNG"))
+        with pytest.raises(PdfError, match="уже есть"):
+            stamp_sets.rename_set(changed.id, "АРХИВ", expected_revision=changed.revision)
+        assert stamp_sets.list_set_items(changed.id, expected_revision=changed.revision) == (("Фон", 1), ("Копия", 1))
+        renamed = stamp_sets.rename_set(changed.id, "Заказ", expected_revision=changed.revision)
+    assert stamp_sets.list_sets() == [other, renamed]
+    with pytest.raises(stamp_sets.StampSetConflict):
+        stamp_sets.list_set_items(renamed.id, expected_revision=changed.revision)
+    with pytest.raises(stamp_sets.StampSetConflict):
+        stamp_sets.load_set(renamed.id, expected_revision=changed.revision)
+    assert stamp_sets.load_set(renamed.id, expected_revision=renamed.revision).placements == (green, green)
+
+
+def test_competing_edits_cannot_overwrite_a_newer_revision_or_recreate_deleted_set(library):
+    rect = NRect(.2, .3, .4, .45)
+    sizes = {0: (400, 200)}
+    original = stamp_sets.save_set("Шаблон", [stamps.StampPlacement(0, rect, png("red"))], ["Печать"], sizes)
+
+    def update(color):
+        try:
+            return stamp_sets.update_set(original.id, color, [stamps.StampPlacement(0, rect, png(color))],
+                                         [color], sizes, expected_revision=original.revision)
+        except stamp_sets.StampSetConflict:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        saved = list(pool.map(update, ("blue", "green")))
+    winner, = (entry for entry in saved if entry is not None)
+    assert stamp_sets.list_sets() == [winner]
+    image = stamp_sets.load_set(winner.id).placements[0].png
+    assert image == png(winner.name)
+    with pytest.raises(stamp_sets.StampSetConflict):
+        stamp_sets.remove_set(winner.id, expected_revision=original.revision)
+    with pytest.raises(stamp_sets.StampSetConflict):
+        stamp_sets.rename_set(winner.id, "Старая копия", expected_revision=original.revision)
+    stamp_sets.remove_set(winner.id, expected_revision=winner.revision)
+    assert update("blue") is None
+    assert stamp_sets.list_sets() == []
+
+
+def test_failed_updates_restore_header_layers_images_and_revision(library):
+    rect = NRect(0, .1, .4, .5)
+    sizes = {0: (500, 300)}
+    first = stamps.StampPlacement(0, rect, png("red"))
+    second = stamps.StampPlacement(0, rect, png("blue"))
+    entry = stamp_sets.save_set("Первый", [first], ["Старый"], sizes)
+    reserved = stamp_sets.save_set("Второй", [first], ["Копия"], sizes)
+    initial = stamp_sets.load_set(entry.id)
+    args = ([second], ["Новый"], sizes)
+    with pytest.raises(PdfError, match="уже есть"):
+        stamp_sets.update_set(entry.id, " второй ", *args, expected_revision=entry.revision)
+    with pytest.raises(Cancelled):
+        stamp_sets.update_set(entry.id, "Замена", *args, expected_revision=entry.revision,
+                              progress=lambda done, total: done != total)
+    database = library / "sets" / "library.sqlite3"
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("""CREATE TRIGGER reject_update BEFORE INSERT ON items
+                      BEGIN SELECT RAISE(ABORT, 'test write failure'); END""")
+    with pytest.raises(PdfError, match="библиотеку"):
+        stamp_sets.update_set(entry.id, "Замена", *args, expected_revision=entry.revision)
+    assert stamp_sets.load_set(entry.id) == initial
+    assert stamp_sets.list_sets() == [reserved, entry]
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("SELECT png FROM images").fetchall() == [(first.png,)]
+
+
+def test_v1_layouts_open_without_migration_and_upgrade_on_successful_write(library):
+    item = stamps.StampPlacement(3, NRect(.1, .2, .3, .4), png("red"))
+    sizes = {3: (300, 180)}
+    old = stamp_sets.save_set("Старое расположение", [item], ["Подпись"], sizes)
+    database = library / "sets" / "library.sqlite3"
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("ALTER TABLE layouts DROP COLUMN revision")
+        db.execute("PRAGMA user_version=1")
+    assert stamp_sets.list_sets() == [old]
+    assert stamp_sets.list_set_items(old.id, expected_revision=1) == (("Подпись", 3),)
+    assert stamp_sets.load_set(old.id, expected_revision=1).placements == (item,)
+    with pytest.raises(Cancelled):
+        stamp_sets.update_set(old.id, "Доработка", [item], ["Копия"], sizes, expected_revision=1,
+                              progress=lambda done, total: done != total)
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (1,)
+        assert "revision" not in {row[1] for row in db.execute("PRAGMA table_info(layouts)")}
+    new = stamp_sets.rename_set(old.id, "Новое расположение", expected_revision=1)
+    assert new.id == old.id and new.revision == 2
+    reopened = stamp_sets.load_set(old.id)
+    assert (reopened.name, reopened.revision, reopened.placements) == (new.name, 2, (item,))
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (2,)
+
+
+def test_load_selected_items_reads_only_selected_images_in_z_order(library, monkeypatch):
+    a = stamps.StampPlacement(1, NRect(0, .1, .3, .4), png("red"))
+    b = stamps.StampPlacement(0, NRect(0, .1, .3, .4), png("blue"))
+    sizes = {0: (300, 180), 1: (400, 200)}
+    stored = stamp_sets.save_set("Набор", [a, b, a], ["Снизу", "Синий", "Сверху"], sizes)
+    checked = []
+    monkeypatch.setattr(stamps, "_check_png", checked.append)
+    subset = stamp_sets.load_set(stored.id, expected_revision=stored.revision, indices=(2, 0))
+    assert checked == [a.png]
+    assert subset.names == ("Снизу", "Сверху") and subset.placements == (a, a)
+    assert subset.page_sizes == {1: sizes[1]}
+    for bad_indices in ((), (-1,), (1, 1), (False,), (3,)):
+        with pytest.raises(PdfError, match="штамп"):
+            stamp_sets.load_set(stored.id, indices=bad_indices)

@@ -57,6 +57,7 @@ jobs:
               "tests/test_fragment_keyboard.py::test_keyboard_cut_resize_position_and_export"
               "tests/test_stamp_workspace.py::test_stamp_controls_fit_compact_and_draft_state"
               "tests/test_stamp_sets_ui.py::test_stamp_set_controls_fit_small_window"
+              "tests/test_stamp_set_editor.py::test_compact_keyboard_navigation_and_escape_discard"
               "tests/test_stamp_library_ui.py::test_multiline_text_stamp_matches_its_preview_and_can_be_reused"
               "tests/test_draft_layout.py::test_editor_exposes_local_save_and_pdf_export_on_small_screen"
               "tests/test_text_live_preview.py::test_preview_is_removed_on_cancel_and_fit_keeps_original"
@@ -194,6 +195,7 @@ jobs:
             tests/test_fragment_keyboard.py::test_keyboard_cut_resize_position_and_export \
             tests/test_stamp_workspace.py::test_stamp_controls_fit_compact_and_draft_state \
             tests/test_stamp_sets_ui.py::test_stamp_set_controls_fit_small_window \
+            tests/test_stamp_set_editor.py::test_compact_keyboard_navigation_and_escape_discard \
             tests/test_stamp_library_ui.py::test_multiline_text_stamp_matches_its_preview_and_can_be_reused \
             tests/test_draft_layout.py::test_editor_exposes_local_save_and_pdf_export_on_small_screen \
             tests/test_text_live_preview.py::test_preview_is_removed_on_cancel_and_fit_keeps_original \

@@ -2,7 +2,8 @@
 from pathlib import Path
 
 from PySide6.QtCore import QBuffer, QIODevice, QPoint, QPointF, QRect, QRectF, QSize, QSignalBlocker, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QFontMetricsF, QIcon, QImage, QImageReader, QPainter, QPixmap
+from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QIcon, QImage, QImageReader, QKeySequence,
+                           QPainter, QPixmap, QShortcut)
 from PySide6.QtWidgets import (QColorDialog, QDialog, QDialogButtonBox, QFileDialog, QFontComboBox, QFormLayout, QFrame,
                                QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
                                QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
@@ -10,7 +11,7 @@ from PySide6.QtWidgets import (QColorDialog, QDialog, QDialogButtonBox, QFileDia
 
 from ..core import stamps
 from ..core.intake import IMAGE_FILTER
-from ..core.pdfutil import PdfError, human_error
+from ..core.pdfutil import NRect, PdfError, human_error
 from . import style
 from .infra import last_dir, remember_dir
 
@@ -371,3 +372,60 @@ class StampLibrary(QWidget):
                 self.message.setText(human_error(exc))
                 return
             self.refresh()
+
+
+class StampPickerDialog(QDialog):
+    """Библиотека с явным подтверждением выбора для документа или редактора набора."""
+    def __init__(self, parent, on_choose, *, action="Выбрать штамп"):
+        super().__init__(parent)
+        self.setWindowTitle("Библиотека штампов")
+        self.on_choose = on_choose
+        layout = QVBoxLayout(self)
+        self.library = StampLibrary(self)
+        layout.addWidget(self.library, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.choose_button = buttons.button(QDialogButtonBox.Ok)
+        self.choose_button.setText(action)
+        self.choose_button.setEnabled(self.library.current_stamp() is not None)
+        buttons.button(QDialogButtonBox.Cancel).setText("Отмена")
+        buttons.rejected.connect(self.reject)
+        buttons.accepted.connect(self._choose)
+        self.library.chosen.connect(lambda data, _: self.choose_button.setEnabled(bool(data)))
+        self.library.list.itemDoubleClicked.connect(lambda _: self.choose_button.click())
+        for key in (Qt.Key_Return, Qt.Key_Enter):
+            QShortcut(QKeySequence(key), self.library.list, context=Qt.WidgetShortcut,
+                      activated=self.choose_button.click)
+        layout.addWidget(buttons)
+        self.resize(QSize(600, 500).boundedTo(parent.screen().availableSize() - QSize(20, 60)))
+
+    def open(self):
+        self.library.refresh()
+        super().open()
+
+    def _choose(self):
+        stamp = self.library.current_stamp()
+        if stamp is None:
+            return
+        try:
+            self.on_choose(stamp.path.read_bytes(), stamp.name)
+        except (OSError, PdfError) as exc:
+            self.library.message.setText(human_error(exc))
+            return
+        self.accept()
+
+
+def fitted_stamp_rect(png, page_size, bounds=None):
+    """Вписать штамп в рамку на листе без изменения пропорций и левого верхнего угла."""
+    if bounds is None:
+        bounds = NRect(.1, .1, .4, .4)
+    data = QBuffer()
+    data.setData(png)
+    data.open(QIODevice.ReadOnly)
+    size = QImageReader(data, b"PNG").size()
+    if size.isEmpty():
+        raise PdfError("Не удалось определить размер изображения штампа.")
+    width, height = page_size
+    scale = min((bounds.x1 - bounds.x0) * width / size.width(),
+                (bounds.y1 - bounds.y0) * height / size.height())
+    return NRect(bounds.x0, bounds.y0, min(bounds.x1, bounds.x0 + size.width() * scale / width),
+                 min(bounds.y1, bounds.y0 + size.height() * scale / height))

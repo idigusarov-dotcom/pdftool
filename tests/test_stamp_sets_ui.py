@@ -108,10 +108,10 @@ def test_short_document_and_pending_preview_preserve_work(layout_set, tmp_path, 
     dialog = open_sets(tab)
     assert dialog.btn_apply.isEnabled() and dialog.btn_save.isEnabled()
     monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.No)
-    dialog.btn_delete.click()
+    dialog.action_delete.trigger()
     assert dialog.list.count() == 1 and dialog.btn_apply.isEnabled()
     monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.Yes)
-    dialog.btn_delete.click()
+    dialog.action_delete.trigger()
     assert dialog.list.count() == 0 and not dialog.btn_apply.isEnabled()
     assert tab.get_state() == before
     dialog.btn_close.click()
@@ -133,7 +133,7 @@ def test_save_error_can_be_corrected_and_library_browsed_without_document(layout
     tab.close_document()
     dialog = open_sets(tab)
     assert dialog.list.count() == 2 and "PDF" in dialog.detail.text()
-    assert dialog.btn_delete.isEnabled()
+    assert dialog.btn_more.isEnabled() and dialog.action_delete.isEnabled()
     assert not dialog.btn_save.isEnabled() and not dialog.btn_apply.isEnabled()
     dialog.btn_close.click()
 
@@ -165,7 +165,7 @@ def test_stamp_set_controls_fit_small_window(win, layout_set, theme):
     assert tab.list.fontMetrics().horizontalAdvance(tab.list.currentText()) <= field.width()
     dialog = open_sets(tab)
     dialog.resize(440, 350)
-    controls = (dialog.list, dialog.start_page, dialog.btn_apply, dialog.btn_save, dialog.btn_delete, dialog.btn_close)
+    controls = (dialog.list, dialog.start_page, dialog.btn_apply, dialog.btn_save, dialog.btn_more, dialog.btn_close)
     assert wait_until(app, lambda: all(inside(dialog, widget) for widget in controls), timeout=3)
     assert dialog.width() <= 460 and dialog.height() <= 430
     assert dialog.btn_apply.isEnabled()

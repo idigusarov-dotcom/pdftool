@@ -211,6 +211,13 @@ def run(out_dir: str) -> int:
         assert tab.open(target)
         tab.btn_sets.click()
         dialog = tab.sets_dialog
+        dialog.btn_edit.click()
+        editor = dialog.editor
+        editor.list.setCurrentRow(1)
+        editor.left.setValue(15)
+        editor.name.setText("Две отметки для проверки")
+        editor.btn_save.click()
+        assert dialog.current_set().name == "Две отметки для проверки"
         dialog.start_page.setValue(2)
         dialog.btn_apply.click()
         assert [p.page for p in tab.placements] == [1, 1]
@@ -219,7 +226,8 @@ def run(out_dir: str) -> int:
         with pymupdf.open(set_result) as doc:
             assert doc[0].get_pixmap().pixel(100, 100) == (255, 255, 255)
             pix = doc[1].get_pixmap()
-            assert pix.pixel(100, 100) == ink and pix.pixel(30, 30) == ink
+            assert pix.pixel(100, 100) == ink and pix.pixel(50, 30) == ink
+            assert pix.pixel(30, 30) == (255, 255, 255)
         tab.close_document()
         return os.path.basename(set_result)
 

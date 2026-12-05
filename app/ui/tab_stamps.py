@@ -4,9 +4,9 @@ from __future__ import annotations
 import os
 from dataclasses import replace
 
-from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
-from PySide6.QtGui import QKeySequence, QPixmap, QShortcut, QTransform
-from PySide6.QtWidgets import (QBoxLayout, QComboBox, QDialog, QDialogButtonBox, QFrame, QGraphicsPixmapItem, QHBoxLayout,
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
+from PySide6.QtGui import QPixmap, QTransform
+from PySide6.QtWidgets import (QBoxLayout, QComboBox, QFrame, QGraphicsPixmapItem, QHBoxLayout,
                                QLabel, QLineEdit, QScrollArea, QSizePolicy, QSpinBox, QVBoxLayout, QWidget)
 
 from ..core import pages, stamp_sets, stamps
@@ -14,7 +14,7 @@ from ..core.intake import file_label, is_image
 from ..core.pdfutil import Cancelled, NRect, PdfError, file_stamp, safe_output_path
 from .chrome import DropZone, ScreenHeader
 from .infra import UndoMixin, confirm_discard
-from .stamp_library import StampLibrary
+from .stamp_library import StampPickerDialog
 from .stamp_sets_dialog import StampSetsDialog
 from .thumbs import page_pixmap
 from .tour import Step
@@ -178,23 +178,9 @@ class StampsTab(QWidget, UndoMixin):
             self.dz.hide()
             self.btn_save.hide()
 
-        self.library_dialog = QDialog(self)
-        self.library_dialog.setWindowTitle("Библиотека штампов")
-        lib_layout = QVBoxLayout(self.library_dialog)
-        self.library = StampLibrary()
-        lib_layout.addWidget(self.library, 1)
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        self.choose_button = buttons.button(QDialogButtonBox.Ok)
-        self.choose_button.setText("Выбрать штамп")
-        buttons.button(QDialogButtonBox.Cancel).setText("Отмена")
-        self.library.chosen.connect(lambda data, _: self.choose_button.setEnabled(bool(data)))
-        self.library.list.itemDoubleClicked.connect(lambda _: self.choose_button.click())
-        for key in (Qt.Key_Return, Qt.Key_Enter):
-            QShortcut(QKeySequence(key), self.library.list, context=Qt.WidgetShortcut,
-                      activated=self.choose_button.click)
-        buttons.accepted.connect(self._choose_library_stamp)
-        buttons.rejected.connect(self.library_dialog.reject)
-        lib_layout.addWidget(buttons)
+        self.library_dialog = StampPickerDialog(self, self.choose_stamp)
+        self.library = self.library_dialog.library
+        self.choose_button = self.library_dialog.choose_button
         self._sync_list()
         self.reset_undo()
 
@@ -224,9 +210,6 @@ class StampsTab(QWidget, UndoMixin):
             self.view.setMinimumHeight(106 if short else 140)
 
     def open_library(self):
-        self.library.refresh()
-        self.choose_button.setEnabled(self.library.current_stamp() is not None)
-        self.library_dialog.resize(QSize(600, 500).boundedTo(self.screen().availableSize() - QSize(20, 60)))
         self.library_dialog.open()
 
     def open_sets(self):
@@ -270,16 +253,6 @@ class StampsTab(QWidget, UndoMixin):
             self._page_changed(rebuild=True)
             raise PdfError(f"Не удалось показать набор на странице: {exc}") from exc
         self.commit("добавить набор штампов")
-
-    def _choose_library_stamp(self):
-        stamp = self.library.current_stamp()
-        if stamp:
-            try:
-                self.choose_stamp(stamp.path.read_bytes(), stamp.name)
-            except (OSError, PdfError) as exc:
-                error(self.library_dialog, str(exc))
-                return
-            self.library_dialog.accept()
 
     def choose_stamp(self, png, name):
         self._pixmap(png)
@@ -583,8 +556,8 @@ class StampsTab(QWidget, UndoMixin):
                  "и нажмите «Сохранить как штамп…». Вырезка появится в этой библиотеке."),
             Step(self.btn_library, "Библиотека", "Выберите готовый штамп или создайте свой из изображения или текста. "
                  "Нажмите «Выбрать штамп», чтобы увидеть его на открытой странице."),
-            Step(self.btn_sets, "Наборы штампов", "Здесь можно сохранить расставленные штампы под одним именем. "
-                 "В другом PDF выберите набор и укажите, с какой страницы его поставить."),
+            Step(self.btn_sets, "Наборы штампов", "Сохраните расстановку для других PDF. Кнопка «Изменить…» "
+                 "откроет редактор набора. При вставке можно выбрать отдельные штампы и стартовую страницу."),
             Step(self.view, "Место и размер", "Двигайте штамп мышью или стрелками. Потяните за синий угол рамки, чтобы изменить размер."),
             Step(self.where, "Страницы", "Поставьте штамп на текущую страницу, диапазон или весь документ."),
             Step(self.btn_place, "Поставить", "Добавьте штамп на выбранные страницы. Затем нажмите «Сохранить PDF» "

@@ -14,12 +14,17 @@ from .pdfutil import Cancelled, NRect, PdfError
 from .stamps import StampPlacement
 
 
+class StampSetConflict(PdfError):
+    """Другая запись успела изменить или удалить открытый набор."""
+
+
 @dataclass(frozen=True)
 class StampSet:
     id: str
     name: str
     count: int
     pages: tuple[int, ...]
+    revision: int = 1
 
     @property
     def first_page(self):
@@ -35,6 +40,8 @@ class StampSetContents:
     placements: tuple[StampPlacement, ...]
     names: tuple[str, ...]
     page_sizes: dict[int, tuple[float, float]]
+    name: str = ""
+    revision: int = 1
 
     def for_document(self, page_sizes, first_page: int) -> tuple[StampPlacement, ...]:
         """Первая занятая страница набора попадает на first_page, промежутки сохраняются."""
@@ -88,7 +95,8 @@ def on_page(rect: NRect, source_size, destination_size) -> NRect:
 
 
 _SCHEMA = (
-    "CREATE TABLE layouts (id TEXT PRIMARY KEY, name TEXT NOT NULL, folded TEXT NOT NULL UNIQUE)",
+    """CREATE TABLE layouts (id TEXT PRIMARY KEY, name TEXT NOT NULL, folded TEXT NOT NULL UNIQUE,
+       revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0))""",
     "CREATE TABLE images (digest TEXT PRIMARY KEY, png BLOB NOT NULL)",
     """CREATE TABLE items (
         layout TEXT NOT NULL REFERENCES layouts(id) ON DELETE CASCADE,
@@ -97,7 +105,6 @@ _SCHEMA = (
         x0 REAL NOT NULL, y0 REAL NOT NULL, x1 REAL NOT NULL, y1 REAL NOT NULL,
         image TEXT NOT NULL REFERENCES images(digest), PRIMARY KEY(layout, position))""",
     "CREATE INDEX used_images ON items(image)",
-    "PRAGMA user_version=1",
 )
 
 
@@ -105,7 +112,7 @@ _SCHEMA = (
 def _library(root, *, write=False):
     path = stamps._folder(root) / "sets" / "library.sqlite3"
     if not write and not path.exists():
-        yield None
+        yield None, 0
         return
     try:
         if write:
@@ -117,13 +124,19 @@ def _library(root, *, write=False):
             version, = db.execute("PRAGMA user_version").fetchone()
             if version == 0:
                 if not write:  # Первое сохранение в другом окне ещё не опубликовано.
-                    yield None
+                    yield None, 0
                     return
                 for sql in _SCHEMA:
                     db.execute(sql)
-            elif version != 1:
+                db.execute("PRAGMA user_version=2")
+                version = 2
+            elif version == 1 and write:
+                db.execute("ALTER TABLE layouts ADD COLUMN revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0)")
+                db.execute("PRAGMA user_version=2")
+                version = 2
+            elif version not in (1, 2):
                 raise PdfError("Эта версия библиотеки наборов штампов не поддерживается.")
-            yield db
+            yield db, version
     except sqlite3.Error as exc:
         if getattr(exc, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
             raise PdfError("Библиотека наборов штампов занята. Повторите попытку.") from exc
@@ -136,38 +149,96 @@ def _progress(callback, done, total):
 
 
 def list_sets(*, root=None) -> list[StampSet]:
-    with _library(root) as db:
+    with _library(root) as (db, version):
         if db is None:
             return []
-        rows = db.execute("""SELECT layouts.id, layouts.name, items.page, count(*)
-            FROM layouts JOIN items ON items.layout = layouts.id
-            GROUP BY layouts.id, items.page ORDER BY layouts.folded, items.page""")
-        result = []
-        for (uid, name), group in groupby(rows, key=lambda row: row[:2]):
-            if not isinstance(uid, str) or not isinstance(name, str) or not name.strip():
-                raise PdfError("Повреждена запись в библиотеке наборов штампов.")
-            pages = []
-            count = 0
-            for _, _, page, copies in group:
-                if type(page) is not int or page < 0:
-                    raise PdfError(f"В наборе «{name}» повреждён номер страницы.")
-                pages.append(page)
-                count += copies
-            result.append(StampSet(uid, name, count, tuple(pages)))
-        return result
+        return _summaries(db, version)
+
+
+def _revision_field(version):
+    # У всех наборов, сохранённых до появления редактора, начальная ревизия 1.
+    return "1" if version == 1 else "layouts.revision"
+
+
+def _check_revision(revision):
+    if type(revision) is not int or revision < 1:
+        raise PdfError("Некорректная версия набора штампов.")
+
+
+def _summaries(db, version, uid=None):
+    condition = "WHERE layouts.id=?" if uid is not None else ""
+    rows = db.execute(f"""SELECT layouts.id, layouts.name, {_revision_field(version)}, items.page, count(*)
+        FROM layouts JOIN items ON items.layout = layouts.id {condition}
+        GROUP BY layouts.id, items.page ORDER BY layouts.folded, items.page""", (uid,) if uid is not None else ())
+    result = []
+    for (uid, name, revision), group in groupby(rows, key=lambda row: row[:3]):
+        if not isinstance(uid, str) or not isinstance(name, str) or not name.strip():
+            raise PdfError("Повреждена запись в библиотеке наборов штампов.")
+        _check_revision(revision)
+        pages = []
+        count = 0
+        for _, _, _, page, copies in group:
+            if type(page) is not int or page < 0:
+                raise PdfError(f"В наборе «{name}» повреждён номер страницы.")
+            pages.append(page)
+            count += copies
+        result.append(StampSet(uid, name, count, tuple(pages), revision))
+    return result
+
+
+def _set_name(name):
+    try:
+        return stamps._name(name)
+    except PdfError as exc:
+        raise PdfError("Введите название набора в одну строку длиной до 120 символов.") from exc
+
+
+def _check_name(db, uid, name):
+    if db.execute("SELECT 1 FROM layouts WHERE folded=? AND id!=?", (name.casefold(), uid)).fetchone():
+        raise PdfError(f"Набор «{name}» уже есть. Введите другое название.")
+
+
+def _metadata(db, version, uid, expected):
+    row = None
+    if db is not None:
+        row = db.execute(f"SELECT name, {_revision_field(version)} FROM layouts WHERE id=?", (uid,)).fetchone()
+    if row is None:
+        if expected is not None:
+            raise StampSetConflict("Набор штампов не найден. Возможно, его удалили в другом окне. Обновите список.")
+        raise PdfError("Набор штампов не найден. Обновите список.")
+    name, revision = row
+    _check_revision(revision)
+    if expected is not None and revision != expected:
+        raise StampSetConflict("Набор уже изменён в другом окне. Откройте его заново или сохраните свою копию.")
+    return _set_name(name), revision
+
+
+def _update_header(db, version, uid, name, expected):
+    _metadata(db, version, uid, expected)
+    _check_name(db, uid, name)
+    db.execute("UPDATE layouts SET name=?, folded=?, revision=revision+1 WHERE id=?", (name, name.casefold(), uid))
+
+
+def _remove_unused_images(db):
+    db.execute("DELETE FROM images WHERE NOT EXISTS (SELECT 1 FROM items WHERE items.image=images.digest)")
 
 
 def save_set(name, placements, names, page_sizes, *, root=None, progress=None) -> StampSet:
-    try:
-        name = stamps._name(name)
-    except PdfError as exc:
-        raise PdfError("Введите название набора в одну строку длиной до 120 символов.") from exc
+    return _write_set(uuid4().hex, None, name, placements, names, page_sizes, root, progress)
+
+
+def update_set(set_id, name, placements, names, page_sizes, *, expected_revision, root=None, progress=None) -> StampSet:
+    _check_revision(expected_revision)
+    return _write_set(set_id, expected_revision, name, placements, names, page_sizes, root, progress)
+
+
+def _write_set(uid, expected, name, placements, names, page_sizes, root, progress):
+    name = _set_name(name)
     placements, names = tuple(placements), tuple(names)
     if not placements:
         raise PdfError("Сначала поставьте хотя бы один штамп.")
     if len(placements) != len(names):
         raise PdfError("Для каждого штампа требуется название.")
-    uid = uuid4().hex
     rows = []
     images = {}
     pages = set()
@@ -189,26 +260,70 @@ def save_set(name, placements, names, page_sizes, *, root=None, progress=None) -
         stamps._check_png(png)
         images[png] = hashlib.sha256(png).hexdigest()
 
-    with _library(root, write=True) as db:
-        if db.execute("SELECT 1 FROM layouts WHERE folded=?", (name.casefold(),)).fetchone():
-            raise PdfError(f"Набор «{name}» уже есть. Введите другое название.")
-        db.execute("INSERT INTO layouts VALUES (?,?,?)", (uid, name, name.casefold()))
+    with _library(root, write=True) as (db, version):
+        if expected is None:
+            _check_name(db, uid, name)
+            db.execute("INSERT INTO layouts (id, name, folded) VALUES (?,?,?)", (uid, name, name.casefold()))
+            revision = 1
+        else:
+            _update_header(db, version, uid, name, expected)
+            db.execute("DELETE FROM items WHERE layout=?", (uid,))
+            revision = expected + 1
         db.executemany("INSERT OR IGNORE INTO images VALUES (?,?)",
                        ((digest, png) for png, digest in images.items()))
         db.executemany("INSERT INTO items VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                        (row + (images[item.png],) for row, item in zip(rows, placements)))
+        if expected is not None:
+            _remove_unused_images(db)
         _progress(progress, len(images), len(images))
-    return StampSet(uid, name, len(rows), tuple(sorted(pages)))
+    return StampSet(uid, name, len(rows), tuple(sorted(pages)), revision)
 
 
-def load_set(set_id, *, root=None, progress=None) -> StampSetContents:
-    with _library(root) as db:
-        if db is None or not db.execute("SELECT 1 FROM layouts WHERE id=?", (set_id,)).fetchone():
-            raise PdfError("Набор штампов не найден. Обновите список.")
+def rename_set(set_id, name, *, expected_revision, root=None) -> StampSet:
+    _check_revision(expected_revision)
+    name = _set_name(name)
+    with _library(root, write=True) as (db, version):
+        _update_header(db, version, set_id, name, expected_revision)
+        entries = _summaries(db, version, set_id)
+        if not entries:
+            raise PdfError("В сохранённом наборе отсутствуют штампы.")
+        return entries[0]
+
+
+def list_set_items(set_id, *, expected_revision, root=None) -> tuple[tuple[str, int], ...]:
+    """Названия и номера страниц в порядке наложения без чтения изображений."""
+    _check_revision(expected_revision)
+    with _library(root) as (db, version):
+        _metadata(db, version, set_id, expected_revision)
+        rows = db.execute("SELECT name, page FROM items WHERE layout=? ORDER BY position", (set_id,))
+        result = []
+        for label, page in rows:
+            if type(page) is not int or page < 0:
+                raise PdfError("В наборе повреждён номер страницы.")
+            result.append((stamps._name(label), page))
+        if not result:
+            raise PdfError("В сохранённом наборе отсутствуют штампы.")
+        return tuple(result)
+
+
+def load_set(set_id, *, root=None, progress=None, expected_revision=None, indices=None) -> StampSetContents:
+    if expected_revision is not None:
+        _check_revision(expected_revision)
+    with _library(root) as (db, version):
+        name, revision = _metadata(db, version, set_id, expected_revision)
         rows = db.execute("""SELECT page, name, width, height, x0, y0, x1, y1, image
             FROM items WHERE layout=? ORDER BY position""", (set_id,)).fetchall()
         if not rows:
             raise PdfError("В сохранённом наборе отсутствуют штампы.")
+        if indices is not None:
+            selected = set()
+            for index in indices:
+                if type(index) is not int or not 0 <= index < len(rows) or index in selected:
+                    raise PdfError("Ошибка выбора штампов. Обновите список набора.")
+                selected.add(index)
+            if not selected:
+                raise PdfError("Выберите хотя бы один штамп из набора.")
+            rows = [row for index, row in enumerate(rows) if index in selected]
         images = {}
         digests = dict.fromkeys(row[-1] for row in rows)
         for i, digest in enumerate(digests):
@@ -231,11 +346,14 @@ def load_set(set_id, *, root=None, progress=None) -> StampSetContents:
             placements.append(StampPlacement(page, rect, images[digest]))
             names.append(stamps._name(label))
         _progress(progress, len(digests), len(digests))
-    return StampSetContents(tuple(placements), tuple(names), sizes)
+    return StampSetContents(tuple(placements), tuple(names), sizes, name, revision)
 
 
-def remove_set(set_id, *, root=None):
-    with _library(root, write=True) as db:
+def remove_set(set_id, *, expected_revision=None, root=None):
+    with _library(root, write=True) as (db, version):
+        if expected_revision is not None:
+            _check_revision(expected_revision)
+            _metadata(db, version, set_id, expected_revision)
         if not db.execute("DELETE FROM layouts WHERE id=?", (set_id,)).rowcount:
             raise PdfError("Набор штампов не найден. Обновите список.")
-        db.execute("DELETE FROM images WHERE NOT EXISTS (SELECT 1 FROM items WHERE items.image=images.digest)")
+        _remove_unused_images(db)

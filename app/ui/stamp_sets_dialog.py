@@ -1,10 +1,11 @@
 """Сохранение и повторное размещение наборов штампов в рабочем документе."""
 from PySide6.QtCore import QSignalBlocker, QSize, Qt
-from PySide6.QtWidgets import (QDialog, QHBoxLayout, QInputDialog, QLabel, QListWidget, QListWidgetItem,
-                               QMessageBox, QSizePolicy, QSpinBox, QStackedWidget, QVBoxLayout)
+from PySide6.QtWidgets import (QDialog, QHBoxLayout, QInputDialog, QLabel, QListWidget, QListWidgetItem, QMenu,
+                               QMessageBox, QSizePolicy, QSpinBox, QStackedWidget, QVBoxLayout, QWidget)
 
 from ..core import stamp_sets
 from ..core.pdfutil import Cancelled, PdfError, human_error
+from .stamp_subset_dialog import StampSubsetDialog
 from .widgets import big_button, progress_window
 
 
@@ -33,19 +34,35 @@ class StampSetsDialog(QDialog):
         self.btn_save = big_button("Сохранить набор…", self.save_current, icon_name="save",
                                    tip="Сохранить все поставленные в этом документе штампы и их расположение")
         row.addWidget(self.btn_save)
+        self.editor = None
+        self.btn_edit = big_button("Изменить…", self.open_editor, tip="Изменить название, штампы и их расположение")
+        self.btn_edit.setAutoDefault(False)
+        row.addWidget(self.btn_edit)
         row.addStretch(1)
-        self.btn_delete = big_button("", self.remove_selected, icon_name="trash-2",
-                                     tip="Удалить выбранный набор из библиотеки")
-        row.addWidget(self.btn_delete)
+        self.btn_more = big_button("Ещё", tip="Создать, обновить или удалить набор штампов")
+        menu = QMenu(self.btn_more)
+        self.action_new = menu.addAction("Новый набор…", self.new_set)
+        self.action_update = menu.addAction("Обновить из документа…", self.update_from_document)
+        self.action_delete = menu.addAction("Удалить набор…", self.remove_selected)
+        self.btn_more.setMenu(menu)
+        row.addWidget(self.btn_more)
         outer.addLayout(row)
         self.list = QListWidget()
         self.list.setAccessibleName("Сохранённые наборы штампов")
         self.list.setTextElideMode(Qt.ElideMiddle)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.list.currentRowChanged.connect(self._selection)
-        self.empty = QLabel("Пока нет сохранённых наборов. Расставьте штампы в PDF и нажмите «Сохранить набор…».")
-        self.empty.setWordWrap(True)
-        self.empty.setAlignment(Qt.AlignCenter)
+        self.empty = QWidget()
+        empty_layout = QVBoxLayout(self.empty)
+        empty_layout.addStretch()
+        hint = QLabel("Создайте первый набор из картинок и надписей или сохраните штампы, расставленные в PDF.")
+        hint.setWordWrap(True)
+        hint.setAlignment(Qt.AlignCenter)
+        empty_layout.addWidget(hint)
+        self.btn_create = big_button("Создать набор…", self.new_set)
+        self.btn_create.setAutoDefault(False)
+        empty_layout.addWidget(self.btn_create, alignment=Qt.AlignHCenter)
+        empty_layout.addStretch()
         self.stack = QStackedWidget()
         self.stack.addWidget(self.list)
         self.stack.addWidget(self.empty)
@@ -56,12 +73,15 @@ class StampSetsDialog(QDialog):
         self.start_page = QSpinBox()
         self.start_page.setRange(1, 1)
         self.start_page.setAccessibleName(label.text())
-        self.start_page.setToolTip("Страница документа для первого штампа набора")
+        self.start_page.setToolTip("Страница документа для первых выбранных штампов")
         self.start_page.valueChanged.connect(self._details)
         label.setBuddy(self.start_page)
         positions.addWidget(label)
         positions.addWidget(self.start_page)
         positions.addStretch()
+        self.btn_subset = big_button("Состав…", self.choose_subset, tip="Выбрать отдельные штампы для этой вставки")
+        self.btn_subset.setAutoDefault(False)
+        positions.addWidget(self.btn_subset)
         outer.addLayout(positions)
         self.detail = QLabel()
         self.detail.setWordWrap(True)
@@ -78,7 +98,7 @@ class StampSetsDialog(QDialog):
         actions.addStretch()
         self.btn_close = big_button("Закрыть", self.reject)
         self.btn_apply = big_button("Применить набор", self.apply_selected, primary=True)
-        for button in (self.btn_save, self.btn_delete, self.btn_close):
+        for button in (self.btn_save, self.btn_more, self.btn_close):
             button.setAutoDefault(False)
         self.btn_apply.setDefault(True)
         actions.addWidget(self.btn_close)
@@ -122,19 +142,53 @@ class StampSetsDialog(QDialog):
 
     def _selection(self, *_):
         saved = self.current_set()
-        pages = len(self.tab.doc) if self.tab.doc is not None else 0
-        last_start = pages - (saved.last_page - saved.first_page) if saved else 0
-        with QSignalBlocker(self.start_page):
-            self.start_page.setRange(1, max(1, last_start))
-            self.start_page.setValue(saved.first_page + 1 if saved and saved.first_page < last_start
-                                     else self.tab.number + 1)
-        self.start_page.setEnabled(last_start > 0 and not self.tab.has_pending)
-        self.btn_apply.setEnabled(self.start_page.isEnabled())
-        self.btn_delete.setEnabled(saved is not None)
+        self._selected_rows = None
+        self._source_pages = saved.pages if saved else ()
+        self._set_start_range()
+        self.btn_subset.setEnabled(saved is not None and self.tab.doc is not None and not self.tab.has_pending)
+        self.btn_edit.setEnabled(saved is not None)
+        self.action_delete.setEnabled(saved is not None)
+        self.action_update.setEnabled(saved is not None and bool(self.tab.placements) and not self.tab.has_pending)
         self.btn_save.setEnabled(bool(self.tab.placements) and not self.tab.has_pending)
         self.btn_save.setToolTip("Сначала поставьте в документе хотя бы один штамп."
                                  if not self.tab.placements else "Сохранить все поставленные штампы и их расположение")
         self._details()
+
+    def _set_start_range(self, preferred=None):
+        pages = len(self.tab.doc) if self.tab.doc is not None else 0
+        source = self._source_pages
+        last_start = pages - (source[-1] - source[0]) if source else 0
+        if preferred is None:
+            preferred = source[0] + 1 if source and source[0] < last_start else self.tab.number + 1
+        with QSignalBlocker(self.start_page):
+            self.start_page.setRange(1, max(1, last_start))
+            self.start_page.setValue(preferred)
+        self.start_page.setEnabled(last_start > 0 and not self.tab.has_pending)
+        self.btn_apply.setEnabled(self.start_page.isEnabled())
+
+    def choose_subset(self):
+        saved = self.current_set()
+        if saved is None or not self.btn_subset.isEnabled():
+            return
+        try:
+            items = stamp_sets.list_set_items(saved.id, expected_revision=saved.revision)
+        except stamp_sets.StampSetConflict as exc:
+            self.refresh(saved.id)
+            self._notice(human_error(exc))
+            return
+        except (PdfError, OSError) as exc:
+            self._notice(human_error(exc))
+            return
+        picker = StampSubsetDialog(self, items, self._selected_rows)
+        accepted = picker.exec() == QDialog.Accepted
+        if accepted:
+            selected = picker.selected_rows()
+            self._selected_rows = selected if len(selected) != len(items) else None
+            self._source_pages = tuple(sorted({items[i][1] for i in selected}))
+            self._set_start_range(self.start_page.value())
+            self._notice()
+            self._details()
+        picker.deleteLater()
 
     def _details(self, *_):
         saved = self.current_set()
@@ -143,15 +197,19 @@ class StampSetsDialog(QDialog):
         if self.tab.has_pending:
             detail = "Чтобы работать с набором, нажмите «Поставить» или снимите предпросмотр штампа."
         elif not pages:
-            detail = "Для сохранения или применения набора откройте PDF на экране «Штампы»."
+            detail = "Чтобы применить набор, откройте PDF на экране «Штампы»."
+        elif saved and not self._source_pages:
+            detail = "Нажмите «Состав…» и отметьте хотя бы один штамп для вставки."
         elif saved:
-            needed = saved.last_page - saved.first_page + 1
+            source = self._source_pages
+            needed = source[-1] - source[0] + 1
             if pages < needed:
-                detail = f"Для всего набора нужно страниц: {needed}. В документе: {pages}."
+                detail = f"Для размещения нужно страниц: {needed}. В PDF: {pages}. Можно выбрать часть штампов."
             else:
-                offset = self.start_page.value() - saved.first_page
-                groups = _ranges([page + offset for page in saved.pages])
-                prefix = f"Добавится штампов: {saved.count}. Страницы: "
+                offset = self.start_page.value() - source[0]
+                groups = _ranges([page + offset for page in source])
+                count = str(saved.count) if self._selected_rows is None else f"{len(self._selected_rows)} из {saved.count}"
+                prefix = f"Добавится штампов: {count}. Страницы: "
                 tip = prefix + ", ".join(groups)
                 detail = tip if len(groups) <= 8 else prefix + ", ".join(groups[:8]) + "…"
         self.detail.setText(detail)
@@ -177,6 +235,36 @@ class StampSetsDialog(QDialog):
         self.refresh(saved.id)
         self._notice("Набор сохранён.")
 
+    def new_set(self):
+        self._show_editor(None, None)
+
+    def open_editor(self):
+        saved = self.current_set()
+        if saved is None:
+            return
+        try:
+            with progress_window(self, "Открываем редактор набора…") as job:
+                contents = job.run(stamp_sets.load_set, saved.id)
+        except Cancelled:
+            return
+        except (OSError, PdfError) as exc:
+            self._notice(human_error(exc))
+            return
+        self._show_editor(saved.id, contents)
+
+    def _show_editor(self, uid, contents):
+        from .stamp_set_editor import StampSetEditor
+        self.editor = StampSetEditor(self, uid, contents)
+        self.editor.finished.connect(self._editor_closed)
+        self.editor.open()
+
+    def _editor_closed(self, result):
+        editor, self.editor = self.editor, None
+        if result == QDialog.Accepted:
+            self.refresh(editor.saved_id)
+            self._notice("Набор сохранён.")
+        editor.deleteLater()
+
     def apply_selected(self):
         saved = self.current_set()
         if saved is None or not self.btn_apply.isEnabled():
@@ -184,17 +272,62 @@ class StampSetsDialog(QDialog):
         document = self.tab.doc
         try:
             with progress_window(self, "Открываем набор штампов…") as job:
-                contents = job.run(stamp_sets.load_set, saved.id)
+                contents = job.run(stamp_sets.load_set, saved.id, expected_revision=saved.revision,
+                                   indices=self._selected_rows)
             if self.tab.doc is not document:
                 self.refresh()
                 raise PdfError("Документ изменился. Проверьте стартовую страницу и примените набор ещё раз.")
             self.tab.apply_stamp_set(contents, self.start_page.value() - 1)
         except Cancelled:
             return
+        except stamp_sets.StampSetConflict as exc:
+            self.refresh(saved.id)
+            self._notice(human_error(exc))
+            return
         except (OSError, PdfError) as exc:
             self._notice(human_error(exc))
             return
         self.accept()
+
+    def update_from_document(self):
+        saved = self.current_set()
+        if saved is None or self.tab.doc is None or self.tab.has_pending or not self.tab.placements:
+            return
+        placements, names = self.tab.get_state()
+        confirm = QMessageBox(QMessageBox.Question, "Обновление набора", "", parent=self)
+        confirm.setTextFormat(Qt.PlainText)
+        confirm.setText(f"Заменить расстановку в наборе «{saved.name}»?")
+        confirm.setInformativeText(f"Все штампы выбранного набора ({saved.count}) будут заменены "
+                                   f"штампами из открытого документа ({len(placements)}) и их расположением.")
+        replace_button = confirm.addButton("Заменить расстановку", QMessageBox.AcceptRole)
+        cancel = confirm.addButton("Отмена", QMessageBox.RejectRole)
+        confirm.setDefaultButton(cancel)
+        confirm.setEscapeButton(cancel)
+        document = self.tab.doc
+        confirm.exec()
+        accepted = confirm.clickedButton() is replace_button
+        confirm.deleteLater()
+        if not accepted:
+            return
+        if self.tab.doc is not document or self.tab.has_pending or self.tab.get_state() != (placements, names):
+            self._notice("Расстановка в документе изменилась. Проверьте её и повторите обновление.")
+            return
+        try:
+            sizes = self.tab.stamp_page_sizes({pl.page for pl in placements})
+            with progress_window(self, "Обновляем набор штампов…") as job:
+                updated = job.run(stamp_sets.update_set, saved.id, saved.name, placements, names, sizes,
+                                  expected_revision=saved.revision)
+        except Cancelled:
+            return
+        except stamp_sets.StampSetConflict as exc:
+            self.refresh(saved.id)
+            self._notice(human_error(exc))
+            return
+        except (OSError, PdfError) as exc:
+            self._notice(human_error(exc))
+            return
+        self.refresh(updated.id)
+        self._notice("Набор обновлён из документа.")
 
     def remove_selected(self):
         saved = self.current_set()
@@ -205,7 +338,11 @@ class StampSetsDialog(QDialog):
                                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         try:
-            stamp_sets.remove_set(saved.id)
+            stamp_sets.remove_set(saved.id, expected_revision=saved.revision)
+        except stamp_sets.StampSetConflict as exc:
+            self.refresh(saved.id)
+            self._notice(human_error(exc))
+            return
         except (OSError, PdfError) as exc:
             self._notice(human_error(exc))
             return
