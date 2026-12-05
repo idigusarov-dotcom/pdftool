@@ -166,15 +166,27 @@ class StampSetsDialog(QDialog):
         self.start_page.setEnabled(last_start > 0 and not self.tab.has_pending)
         self.btn_apply.setEnabled(self.start_page.isEnabled())
 
+    def _refresh_changed_set(self, saved):
+        self.refresh(saved.id)
+        current = self.current_set()
+        if current and current.id == saved.id:
+            self._selected_rows = ()
+            self._source_pages = ()
+            self._set_start_range()
+            self._details()
+            self._notice("Набор изменился в другом окне. Проверьте новый состав и отметьте штампы заново.")
+        else:
+            self.list.setCurrentRow(-1)
+            self._notice("Набор удалён в другом окне. Выберите другой набор.")
+
     def choose_subset(self):
         saved = self.current_set()
         if saved is None or not self.btn_subset.isEnabled():
             return
         try:
             items = stamp_sets.list_set_items(saved.id, expected_revision=saved.revision)
-        except stamp_sets.StampSetConflict as exc:
-            self.refresh(saved.id)
-            self._notice(human_error(exc))
+        except stamp_sets.StampSetConflict:
+            self._refresh_changed_set(saved)
             return
         except (PdfError, OSError) as exc:
             self._notice(human_error(exc))
@@ -280,9 +292,8 @@ class StampSetsDialog(QDialog):
             self.tab.apply_stamp_set(contents, self.start_page.value() - 1)
         except Cancelled:
             return
-        except stamp_sets.StampSetConflict as exc:
-            self.refresh(saved.id)
-            self._notice(human_error(exc))
+        except stamp_sets.StampSetConflict:
+            self._refresh_changed_set(saved)
             return
         except (OSError, PdfError) as exc:
             self._notice(human_error(exc))

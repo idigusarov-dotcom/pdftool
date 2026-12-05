@@ -85,7 +85,7 @@ def test_choose_individual_stamps_for_a_shorter_pdf(win, tmp_path):
     stamp_sets.update_set(saved.id, saved.name, placements[1:], names[1:], sizes,
                           expected_revision=saved.revision)
     dialog.btn_apply.click()
-    assert dialog.isVisible() and dialog.message.text()
+    assert dialog.isVisible() and "заново" in dialog.message.text()
     assert not tab.placements
     assert not dialog.btn_apply.isEnabled()
     dialog.btn_close.click()
