@@ -14,6 +14,9 @@ from ..core import fragment, pages, stamps, textedit
 from ..core.drafts import Draft, DraftSyncError, TOOLS
 from ..core.intake import opened_from
 from ..core.pdfutil import Cancelled, PdfError, safe_output_path
+from .stamp_access import stamp_access_button
+from .stamp_library import StampPickerDialog
+from .stamp_sets_dialog import StampSetsDialog
 from .tab_fragment import FragmentTab
 from .tab_pages import PagesTab
 from .tab_text import TextTab
@@ -44,14 +47,19 @@ class DraftEditor(QDialog):
             raise
         self.tab = None
         self._pending_sync = None
+        self.stamp_picker = None
         self.setWindowTitle(f"Черновик — {Path(draft.original).name}")
         layout = QVBoxLayout(self)
         layout.setSizeConstraint(QLayout.SetNoConstraint)
         self.controls = QHBoxLayout()
+        tool_actions = QHBoxLayout()
         self.tools = QComboBox()
         self.tools.addItems(LABELS)
         self.tools.setAccessibleName("Инструмент черновика")
-        self.controls.addWidget(self.tools, 1)
+        tool_actions.addWidget(self.tools, 1)
+        self.btn_stamps = stamp_access_button(self, self.open_stamp_library, self.open_stamp_sets)
+        tool_actions.addWidget(self.btn_stamps)
+        self.controls.addLayout(tool_actions, 1)
         actions = QHBoxLayout()
         self.btn_checkpoint = QPushButton("Сохранить черновик", clicked=self.checkpoint)
         self.btn_checkpoint.setToolTip("Записать изменения в локальную библиотеку черновиков")
@@ -63,7 +71,7 @@ class DraftEditor(QDialog):
             actions.addWidget(button)
         self.controls.addLayout(actions)
         layout.addLayout(self.controls)
-        self.setMinimumSize(actions.minimumSize().width() + 24, 210)
+        self.setMinimumSize(max(actions.minimumSize().width(), tool_actions.minimumSize().width()) + 24, 210)
         self.scroll = QScrollArea(widgetResizable=True)
         layout.addWidget(self.scroll, 1)
         footer = QHBoxLayout()
@@ -90,6 +98,7 @@ class DraftEditor(QDialog):
         except (PdfError, OSError) as exc:
             self.status.setText(f"Черновик открыт. Не удалось очистить прежние версии: {exc}")
         QShortcut(QKeySequence.Save, self, activated=self.checkpoint)
+        QShortcut(QKeySequence("Ctrl+Shift+I"), self, activated=self.open_stamp_library)
         QShortcut(QKeySequence.Undo, self, activated=lambda: self.tab.undo_stack.undo())
         QShortcut(QKeySequence.Redo, self, activated=lambda: self.tab.undo_stack.redo())
 
@@ -97,11 +106,15 @@ class DraftEditor(QDialog):
         super().resizeEvent(event)
         if hasattr(self, "controls"):
             width = self.contentsRect().width() - 2 * self.layout().contentsMargins().left()
-            needed = self.tools.minimumSizeHint().width() + self.controls.itemAt(1).minimumSize().width()
+            needed = sum(self.controls.itemAt(i).minimumSize().width() for i in range(self.controls.count()))
             self.controls.setDirection(QBoxLayout.TopToBottom if width < needed + self.controls.spacing()
                                        else QBoxLayout.LeftToRight)
 
     def _open_tool(self, key, page):
+        tab, path, signature = self._prepare_tool(key, page)
+        self._install_tool(tab, key, path, signature)
+
+    def _prepare_tool(self, key, page):
         from .tab_stamps import StampsTab
 
         path = self.draft.pdf
@@ -129,6 +142,9 @@ class DraftEditor(QDialog):
         except Exception:
             self._release_tab(tab)
             raise
+        return tab, path, signature
+
+    def _install_tool(self, tab, key, path, signature):
         self._release_tab()
         self.tab, self.key, self.base, self.signature = tab, key, path, signature
         with QSignalBlocker(self.tools):
@@ -137,6 +153,50 @@ class DraftEditor(QDialog):
         self.status.setText("Черновик сохраняется при смене инструмента и закрытии.")
         tab.undo_stack.indexChanged.connect(self._tab_changed)
         tab.destroyed.connect(lambda: DraftEditor._close_files(tab))
+
+    def open_stamp_library(self):
+        if self.stamp_picker is None:
+            self.stamp_picker = StampPickerDialog(self, self._choose_stamp, action="Вставить в черновик")
+        self.stamp_picker.open()
+
+    def _choose_stamp(self, png, name):
+        def place(tab):
+            tab.choose_stamp(png, name, repeat=True)
+            return True
+
+        if not self._use_stamp_tool(place):
+            raise PdfError("Не удалось сохранить текущие правки. Штамп можно выбрать повторно.")
+
+    def open_stamp_sets(self):
+        def select(tab):
+            dialog = StampSetsDialog(tab, start_page=tab.number + 1)
+            dialog.setParent(self, dialog.windowFlags())
+            try:
+                dialog.refresh()
+                return dialog.exec() == QDialog.Accepted
+            finally:
+                dialog.deleteLater()
+
+        try:
+            self._use_stamp_tool(select)
+        except (OSError, PdfError) as exc:
+            error(self, str(exc))
+
+    def _use_stamp_tool(self, select):
+        if self.key == "stamps":
+            return select(self.tab)
+        if not self.checkpoint():
+            return False
+        tab, path, signature = self._prepare_tool("stamps", self.draft.page)
+        try:
+            if not select(tab):
+                return False
+            self._install_tool(tab, "stamps", path, signature)
+        finally:
+            if self.tab is not tab:
+                self._release_tab(tab)
+        self.checkpoint()
+        return True
 
     @Slot(int)
     def _tab_changed(self, _index):

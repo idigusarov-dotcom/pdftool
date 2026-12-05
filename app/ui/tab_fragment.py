@@ -15,7 +15,9 @@ from ..core import pages
 from ..core.ink import FRAGMENT_MODES
 from ..core.logsetup import log
 from ..core.intake import file_label, opened_from
-from ..core.pdfutil import NRect, PdfError, safe_output_path
+from ..core.pdfutil import Cancelled, NRect, PdfError, safe_output_path
+from . import stamp_output
+from .stamp_overlay import StampOverlay
 from .chrome import DropZone, ScreenHeader
 from .fragment_view import FragmentPageView
 from .fragment_review import fragment_page_pixmap, open_fragment_review, review_stamp
@@ -213,6 +215,7 @@ class FragmentTab(QWidget, UndoMixin):
         # --- куда ---
         g2, v2 = card("Куда", "Переместите фрагмент мышью или стрелками. Shift + стрелки меняют размер")
         self.view_dst = FragmentPageView(source=False)
+        self.stamp_overlay = StampOverlay(self, self.view_dst)
         self.view_dst.rectChanged.connect(self.dst_rect_changed)
         v2.addWidget(self.view_dst, 1)
         zb2 = zoom_bar(self.view_dst)
@@ -475,11 +478,12 @@ class FragmentTab(QWidget, UndoMixin):
         path, doc = open_document(self, path)
         if doc is None:
             return
-        if self.placed and not confirm_discard(self, f"вставленные фрагменты ({len(self.placed)})"):
+        if (self.placed or stamp_output.count_for_screen(self)) and not confirm_discard(self, "вставленные фрагменты и штампы"):
             doc.close()
             return
         if self.dst is not None:
             self.dst.close()
+        stamp_output.reset(self)
         self.dst_path, self.dst = path, doc
         self.dz_dst.set_loaded(f"{file_label(path)} · {len(self.dst)} стр.")
         with QSignalBlocker(self.sp_dst):
@@ -518,7 +522,7 @@ class FragmentTab(QWidget, UndoMixin):
                 pixmap = fragment_page_pixmap(doc, page, VIEW_DPI)
         else:
             pixmap = fragment_page_pixmap(self.dst, page, VIEW_DPI)
-        self.view_dst.set_page(pixmap)
+        self.view_dst.set_page(pixmap, page_number=page)
 
     # ---------- вырезание ----------
     def src_rect_changed(self, key="main"):
@@ -770,14 +774,17 @@ class FragmentTab(QWidget, UndoMixin):
             # иначе сохранялся файл без видимой вставки, а сообщение говорило «Поставлено фрагментов: 1»
             return error(self, "В рамке ничего не найдено. Обведите фрагмент на странице «Откуда» "
                                "или выберите другой цвет в «Что вырезать».")
-        if self.dst is None or not pls:
+        if self.dst is None or not (pls or stamp_output.count_for_screen(self)):
             return error(self, "Нечего сохранять: откройте оба PDF и обведите фрагмент.")
-        out = out or ask_save(self, safe_output_path(self.dst_path, "с_фрагментами"))
+        out = out or ask_save(self, safe_output_path(self.dst_path, "с_фрагментами" if pls else "со_штампами"))
         if not out:
             return
         original_stamp = review_stamp(self.dst_path)
         try:
-            fr.apply(self.dst_path, pls, out).close()
+            writer = (lambda path: fr.apply(self.dst_path, pls, path).close()) if pls else None
+            stamp_output.write(self, out, writer, source=self.dst_path, inputs=(self.src_path, *(p.src_path for p in pls)))
+        except Cancelled:
+            return
         except Exception as e:  # noqa: BLE001
             log.exception("Вырезать и перенести")
             return error(self, str(e))
@@ -786,10 +793,13 @@ class FragmentTab(QWidget, UndoMixin):
         changes = {}
         for placement in pls:
             changes.setdefault(placement.dst_page, []).append(placement.dst_rect)
+        for item in stamp_output.placements_for_screen(self):
+            changes.setdefault(item.page, []).append(item.rect)
         self._last_export = (out, self.dst_path, changes, min(changes), (review_stamp(out), original_stamp))
         self.btn_review.setEnabled(True)
         self.btn_review.setToolTip(f"Открыть сохранённый файл {os.path.basename(out)}")
-        info(self, f"Сохранён {os.path.basename(out)}. Поставлено фрагментов: {len(pls)}, страниц с изменениями: {len(changes)}.",
+        info(self, f"Сохранён {os.path.basename(out)}. Страниц с изменениями: {len(changes)}. "
+             f"Поставлено фрагментов: {len(pls)}, штампов: {stamp_output.count_for_screen(self)}.",
              action=("Открыть результат", lambda export=self._last_export: open_fragment_review(self, *export)))
 
     def review_last_export(self):

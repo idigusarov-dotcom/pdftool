@@ -7,11 +7,13 @@ import time
 from PySide6.QtWidgets import QButtonGroup, QFrame, QHBoxLayout, QLabel, QRadioButton, QSpinBox, QVBoxLayout, QWidget
 
 from ..core import compress as cz
+from ..core.drafts import copy_pdf
 from ..core.intake import file_label
 from ..core.logsetup import log
 from ..core.pdfutil import Cancelled, safe_output_path
+from . import stamp_output
 from .chrome import DropZone, ScreenHeader
-from .infra import UndoMixin, settings
+from .infra import UndoMixin, confirm_discard, settings
 from .preview import open_preview
 from .widgets import ask_open_pdf, ask_save, big_button, card, error, info, np_to_pixmap, open_document, open_folder, \
     progress_window
@@ -164,12 +166,19 @@ class CompressTab(QWidget, UndoMixin):
         path, doc = open_document(self, path)
         if doc is None:
             return
+        if stamp_output.is_dirty(self) and not confirm_discard(self, "расстановка штампов"):
+            doc.close()
+            return
         try:
             self.pages = doc.page_count
             n_img = len({x[0] for p in doc for x in p.get_images(full=True)})
+            self.source_stamp = doc.source_stamp
+            self.has_images = bool(n_img)
         finally:
             doc.close()
+        stamp_output.reset(self)
         self.path = path
+        self.reset_undo()
         self._saved = False
         self.result.hide()
         self.page_spin.setMaximum(max(1, self.pages))
@@ -196,7 +205,7 @@ class CompressTab(QWidget, UndoMixin):
         caption = (f"Страница {index + 1} · {cz.LEVELS[level].title}. "
                    "Так страница будет выглядеть после сжатия. Файл ещё не сохранён.")
         open_preview(self, "Страница после сжатия", "CompressPreview", "Страница", 1,
-                     lambda _i: (pixmap, caption))
+                     lambda _i: (pixmap, caption), stamp_page_offset=index)
 
     def save(self, out: str = ""):
         if not self.path:
@@ -206,15 +215,31 @@ class CompressTab(QWidget, UndoMixin):
             return
         level = self.level()
         t0 = time.monotonic()
+        has_stamps = bool(stamp_output.count_for_screen(self))
         try:
             with progress_window(self, "Сжимаю картинки…") as prog:
-                rep = prog.run(cz.compress, self.path, out, level, only_if_smaller=True)
+                if has_stamps and not self.has_images:
+                    stamp_output.write(self, out, source=self.path, run=prog.run)
+                    rep = {"before": os.path.getsize(self.path), "images": 0, "changed": 0}
+                else:
+                    def compress(path):
+                        report = prog.run(cz.compress, self.path, path, level, only_if_smaller=True)
+                        if has_stamps and not report["saved"]:
+                            prog.run(copy_pdf, self.path, path)
+                        return report
+
+                    rep = stamp_output.write(self, out, compress, inputs=(self.path,), run=prog.run)
+                if has_stamps:
+                    rep.update(after=os.path.getsize(out), saved=True)
         except Cancelled:
             return info(self, "Отменено — новый файл не создан.")
         except Exception as e:  # noqa: BLE001
             log.exception("Сжатие PDF")
             return error(self, str(e))
         sec = time.monotonic() - t0
+        if rep["saved"]:
+            stamp_output.mark_saved(self)
+            self.mark_saved()
         log.info("Сжатие %s (%s): %d → %d за %.1f с", self.path, level, rep["before"], rep["after"], sec)
         self.show_result(rep, out)
 
@@ -232,13 +257,14 @@ class CompressTab(QWidget, UndoMixin):
             info(self, "Меньше не стало — новый файл не создан.")
             return
         self.last_out = out
-        pct = round(100 * (1 - after / before))
-        self.lbl_sizes.setText(f"{cz.human_size(before)}  →  {cz.human_size(after)}   (−{pct}%)")
+        pct = round(100 * (after / before - 1))
+        delta = f"{pct:+d}%" if pct else "0%"
+        self.lbl_sizes.setText(f"{cz.human_size(before)}  →  {cz.human_size(after)}   ({delta})")
         self.lbl_detail.setText(f"Сохранён файл {os.path.basename(out)}. Сжато картинок: {rep['changed']} из "
                                 f"{rep['images']}. Исходный файл не изменён.")
         if after > MAIL_LIMIT:
             self.lbl_warn.setText("Файл всё ещё больше 25 МБ — почта может его не принять. Выберите "
                                   "«Сильное» или разделите файл на части на экране «Страницы».")
             self.lbl_warn.show()
-        info(self, f"Готово: {cz.human_size(before)} → {cz.human_size(after)} (−{pct}%).",
+        info(self, f"Готово: {cz.human_size(before)} → {cz.human_size(after)} ({delta}).",
              action=("Открыть папку", lambda: open_folder(out)))

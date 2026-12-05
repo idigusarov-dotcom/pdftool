@@ -229,7 +229,26 @@ def run(out_dir: str) -> int:
             assert pix.pixel(100, 100) == ink and pix.pixel(50, 30) == ink
             assert pix.pixel(30, 30) == (255, 255, 255)
         tab.close_document()
-        return os.path.basename(set_result)
+        w.show_screen(w.pages)
+        w.pages.open(target)
+        w.btn_stamps.click()
+        picker = w.stamp_picker
+        picker.sources.setCurrentWidget(picker.set_items)
+        picker.set_items.list.setCurrentRow(0)
+        picker.choose_button.click()
+        placement = w.stamp_placement
+        assert placement is not None and placement.tab.repeat.isChecked()
+        for page_number in (1, 2):
+            placement.tab.spin.setValue(page_number)
+            placement.tab.view.set_nrect(NRect(.25, .25, .75, .75), placement.tab.view.box.pixmap)
+            placement.tab.btn_place.click()
+        placement.btn_apply.click()
+        assert w.current() is w.pages and w.stamp_placement is None
+        combined = os.path.join(work, "Страницы с повторной вставкой.pdf")
+        w.pages.save(combined)
+        with pymupdf.open(combined) as doc:
+            assert [page.get_pixmap().pixel(100, 100) for page in doc] == [ink, ink]
+        return os.path.basename(combined)
 
     def window():
         from .ui.infra import settings

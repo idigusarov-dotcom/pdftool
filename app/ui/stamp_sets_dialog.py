@@ -23,9 +23,10 @@ def _ranges(numbers):
 
 
 class StampSetsDialog(QDialog):
-    def __init__(self, tab):
+    def __init__(self, tab, *, start_page=None):
         super().__init__(tab)
         self.tab = tab
+        self.preferred_start = start_page
         self.setWindowTitle("Наборы штампов")
         outer = QVBoxLayout(self)
         outer.setContentsMargins(14, 14, 14, 14)
@@ -158,6 +159,8 @@ class StampSetsDialog(QDialog):
         pages = len(self.tab.doc) if self.tab.doc is not None else 0
         source = self._source_pages
         last_start = pages - (source[-1] - source[0]) if source else 0
+        if preferred is None:
+            preferred = self.preferred_start
         if preferred is None:
             preferred = source[0] + 1 if source and source[0] < last_start else self.tab.number + 1
         with QSignalBlocker(self.start_page):

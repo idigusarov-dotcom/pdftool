@@ -4,7 +4,6 @@ from __future__ import annotations
 import os
 import stat
 import sys
-import unicodedata
 from dataclasses import dataclass, field, replace
 from typing import Callable, Optional, Sequence
 
@@ -14,7 +13,7 @@ from . import signatures as sig
 from . import templates as tp
 from .intake import ensure_pdf_path, opened_from
 from .logsetup import log
-from .pdfutil import Cancelled, NRect, PdfError, open_pdf, windows_name_problem
+from .pdfutil import Cancelled, NRect, PdfError, open_pdf, path_key, windows_name_problem
 
 
 @dataclass(frozen=True)
@@ -65,23 +64,6 @@ def review_inputs(item: BatchItem) -> list[list[int] | None]:
 
 def review_outdated(item: BatchItem) -> bool:
     return item.checked_inputs is not None and review_inputs(item) != item.checked_inputs
-
-
-def path_key(path: str):
-    """Замечаем ссылки на один файл и совпадающие будущие имена результатов."""
-    try:
-        st = os.stat(path)
-        if st.st_ino:
-            return st.st_dev, st.st_ino
-    except ValueError:
-        # Повреждённая строка пути в сохранённой паре не может совпасть с настоящим файлом.
-        return os.fspath(path)
-    except OSError:
-        pass
-    name = os.path.normcase(os.path.realpath(os.path.abspath(path)))
-    if sys.platform == "darwin":
-        name = unicodedata.normalize("NFD", name).casefold()
-    return name
 
 
 def _selected_rows(items, rows):

@@ -5,14 +5,14 @@ import os
 
 from PySide6.QtCore import QEvent, QSignalBlocker, QSize, Qt, QTimer
 from PySide6.QtGui import QIcon, QPixmap, QTransform
-from PySide6.QtWidgets import (QBoxLayout, QButtonGroup, QComboBox, QFrame, QHBoxLayout, QLabel, QMessageBox, QProgressDialog,
+from PySide6.QtWidgets import (QAbstractItemView, QBoxLayout, QButtonGroup, QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressDialog,
                                QRadioButton, QScrollArea, QSplitter, QStackedWidget, QStyledItemDelegate, QTabBar, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 from ..core import numbers, sorting
 from ..core.logsetup import log
-from ..core.pdfutil import NRect, PdfError, file_stamp, human_error, safe_output_path
-from . import style
+from ..core.pdfutil import Cancelled, NRect, PdfError, file_stamp, human_error, safe_output_path
+from . import stamp_output, style
 from .infra import UndoMixin, load_rect, run_task, save_rect, settings
 from .chrome import Collapsible, DropZone, ScreenHeader
 from .templbar import TemplateBar
@@ -407,6 +407,7 @@ class SortTab(QWidget, UndoMixin):
             self._reading = None
         if self.doc is not None:
             self.doc.close()
+        stamp_output.reset(self)
         self.path, self.doc, self.stamp = path, doc, stamp
         self._displayed_page = None
         self.dz.set_loaded(f"{file_label(path)} · {len(self.doc)} стр.")
@@ -516,6 +517,15 @@ class SortTab(QWidget, UndoMixin):
             p = self.table.item(r, 0).data(Qt.UserRole)
             vals[p] = (self.table.item(r, 1).text().strip() or None)
         return vals
+
+    def values_for_export(self):
+        labels = self.values_by_page()
+        if self.table.state() == QAbstractItemView.EditingState:
+            editor = self.table.focusWidget()
+            item = self.table.item(self.table.currentRow(), 0)
+            if isinstance(editor, QLineEdit) and item is not None:
+                labels[item.data(Qt.UserRole)] = editor.text().strip() or None
+        return labels
 
     def _show_sorted(self, vals=None):
         """Строки в том порядке, в каком их запишет «Сохранить отсортированный PDF»."""
@@ -831,12 +841,15 @@ class SortTab(QWidget, UndoMixin):
         out = out or ask_save(self, safe_output_path(self.path, "отсортирован"))
         if out:
             try:
-                sorting.export_sorted(self.path, self.values_by_page(), out, bool(self.direction.currentIndex()),
-                                      self.rotations, expected_stamp=self.stamp)
+                stamp_output.write(self, out, lambda path: sorting.export_sorted(
+                    self.path, self.values_for_export(), path, bool(self.direction.currentIndex()),
+                    self.rotations, expected_stamp=self.stamp), inputs=(self.path,))
                 self._saved = True
                 self.mark_saved()
                 info(self, f"Готово! Страницы сохранены в выбранном порядке: {os.path.basename(out)}",
                      action=("Открыть папку", lambda: open_folder(out)))
+            except Cancelled:
+                return
             except Exception as e:  # noqa: BLE001
                 log.exception("Сортировка")
                 error(self, str(e))
@@ -847,7 +860,7 @@ class SortTab(QWidget, UndoMixin):
         out = out or ask_save(self, safe_output_path(self.path, "порядок_страниц", ".csv"), "CSV (*.csv)")
         if out:
             try:
-                sorting.export_csv(self.values_by_page(), out, bool(self.direction.currentIndex()), unsure=self.unsure,
+                sorting.export_csv(self.values_for_export(), out, bool(self.direction.currentIndex()), unsure=self.unsure,
                                    source_path=self.path, expected_stamp=self.stamp)
             except PdfError as e:
                 return error(self, str(e))

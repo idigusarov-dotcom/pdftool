@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from functools import partial
 
 import numpy as np
 from PySide6.QtWidgets import (QCheckBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QRadioButton, QSpinBox,
@@ -11,6 +12,8 @@ from ..core import imageinsert, pages
 from ..core.logsetup import log
 from ..core.intake import IMAGE_FILTER, IMAGES, file_label, is_image
 from ..core.pdfutil import Cancelled, NRect, PdfError, safe_output_path
+from . import stamp_output
+from .stamp_overlay import StampOverlay
 from .infra import UndoMixin, confirm_discard, last_dir, remember_dir
 from .thumbs import page_pixmap
 from .chrome import DropZone, ScreenHeader
@@ -67,6 +70,7 @@ class ImageTab(QWidget, UndoMixin):
         lay.addLayout(opts)
 
         self.view = PageView(color="#1565c0")
+        self.stamp_overlay = StampOverlay(self, self.view)
         self.view.rectChanged.connect(lambda *_: self.commit("положение картинки"))
         lay.addWidget(self.view, 1)
         lay.addLayout(zoom_bar(self.view))
@@ -156,6 +160,7 @@ class ImageTab(QWidget, UndoMixin):
                 return
             if self.doc is not None:
                 self.doc.close()
+            stamp_output.reset(self)
             self.path, self.doc = path, doc
             self._saved = False
             self.spin.setMaximum(len(self.doc))
@@ -208,7 +213,8 @@ class ImageTab(QWidget, UndoMixin):
 
     def show_page(self, *_):
         if self.doc:
-            self.view.set_page(page_pixmap(self.doc, self.spin.value() - 1, 90))
+            page = self.spin.value() - 1
+            self.view.set_page(page_pixmap(self.doc, page, 90), page_number=page)
 
     def target_pages(self) -> list[int]:
         n = len(self.doc)
@@ -220,17 +226,23 @@ class ImageTab(QWidget, UndoMixin):
         return [self.spin.value() - 1]
 
     def save(self, out: str = ""):
-        if not (self.doc and self.img is not None and self.view.get_nrect()):
+        rect = self.view.get_nrect()
+        has_image = self.img is not None and rect is not None
+        if self.doc is None or not (has_image or stamp_output.count_for_screen(self)):
             return error(self, "Откройте документ и выберите картинку.")
         try:
-            tp = self.target_pages()
-            out = out or ask_save(self, safe_output_path(self.path, "с_картинкой"))
+            tp = self.target_pages() if has_image else []
+            out = out or ask_save(self, safe_output_path(self.path, "с_картинкой" if has_image else "со_штампами"))
             if out:
-                with progress_window(self, "Ставлю картинку на страницы…") as prog:
-                    prog.run(imageinsert.insert_image, self.path, self.img, self.view.get_nrect(), tp, out)
+                with progress_window(self, "Сохраняю PDF…") as prog:
+                    writer = None
+                    if has_image:
+                        writer = partial(prog.run, imageinsert.insert_image, self.path, self.img, rect, tp)
+                    stamp_output.write(self, out, writer, source=self.path, inputs=(self.img_path,), run=prog.run)
                 self.mark_saved()
                 self._saved = True
-                info(self, f"Готово! Картинка поставлена на {len(tp)} стр. Файл: {os.path.basename(out)}",
+                msg = f"Картинка поставлена на {len(tp)} стр." if has_image else "Штампы сохранены."
+                info(self, f"{msg} Файл: {os.path.basename(out)}",
                      action=("Открыть папку", lambda: open_folder(out)))
         except Cancelled:
             info(self, "Отменено — новый файл не создан.")

@@ -6,6 +6,7 @@ import os
 import re
 import sys
 import tempfile
+import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass
 
@@ -76,18 +77,24 @@ class Cancelled(Exception):
     """Пользователь нажал «Отмена» в окне хода работы — файл не сохраняется."""
 
 
-def same_file(a: str, b: str) -> bool:
-    """Один и тот же файл? На Windows регистр букв и вид слэшей не важны."""
-    if not a or not b:
-        return False
-    na = os.path.normcase(os.path.realpath(os.path.abspath(a)))
-    nb = os.path.normcase(os.path.realpath(os.path.abspath(b)))
-    if na == nb:
-        return True
+def path_key(path: str):
+    """Замечаем ссылки на один файл и совпадающие будущие имена результатов."""
     try:
-        return os.path.exists(a) and os.path.exists(b) and os.path.samefile(a, b)
+        st = os.stat(path)
+        if st.st_ino:
+            return st.st_dev, st.st_ino
+    except ValueError:
+        return os.fspath(path)
     except OSError:
-        return False
+        pass
+    name = os.path.normcase(os.path.realpath(os.path.abspath(path)))
+    if sys.platform == "darwin":
+        name = unicodedata.normalize("NFD", name).casefold()
+    return name
+
+
+def same_file(a: str, b: str) -> bool:
+    return bool(a and b and path_key(a) == path_key(b))
 
 
 def file_stamp(path: str) -> tuple[int, int, int, int]:

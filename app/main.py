@@ -16,6 +16,8 @@ from PySide6.QtWidgets import (QAbstractButton, QApplication, QButtonGroup, QDia
 from . import APP_NAME, DISPLAY_NAME, __version__
 from .core.logsetup import data_dir, log, log_dir, log_file, setup_logging
 from .ui import style
+from .ui import stamp_output
+from .ui.stamp_access import stamp_access_button
 from .ui.chrome import Collapsible, DropZone, Toast, Workspace, pdf_paths, reachable
 from .ui.helppage import HelpPage
 from .ui.home import HomePage
@@ -86,6 +88,8 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
         self._toasts: list = []
         self._about_dialog = None
+        self.stamp_picker = None
+        self.stamp_placement = None
         self.tour = None
         self.sign = SignTab()
         self.sort = SortTab()
@@ -152,6 +156,7 @@ class MainWindow(QMainWindow):
         lay.setSpacing(2)
         self.btn_undo = self._tool("undo-2", "Отменить последнее действие (Ctrl + Z)", self.undo)
         self.btn_redo = self._tool("redo-2", "Повторить (Ctrl + Shift + Z)" if IS_MAC else "Повторить (Ctrl + Y)", self.redo)
+        self.btn_stamps = stamp_access_button(self, self.open_stamp_library, self.open_stamp_sets, self.edit_stamp_placement)
         self.btn_theme = self._tool("moon", "Тёмная / светлая тема", self.toggle_theme)
         self.btn_theme.hide()       # тема — в меню «Ещё»: в строке инструментов меньше значков
         self.btn_more = self._tool("ellipsis", "Ещё: тема, справка, журнал ошибок, о программе", None)
@@ -171,6 +176,7 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.btn_undo)
         lay.addWidget(self.btn_redo)
         lay.addStretch()
+        lay.addWidget(self.btn_stamps)
         for b in (self.btn_theme, self.btn_more, self.btn_help):
             lay.addWidget(b)
         for tab in self.all_tabs():
@@ -381,6 +387,10 @@ class MainWindow(QMainWindow):
             button.click()
 
     def _actions(self):
+        self.stamp_action = QAction("Вставить фрагмент или штамп…", self)
+        self.stamp_action.setShortcut(QKeySequence("Ctrl+Shift+I"))
+        self.stamp_action.triggered.connect(self.open_stamp_library)
+        self.addAction(self.stamp_action)
         self.open_action = QAction("Открыть…", self)
         self.open_action.setShortcut(QKeySequence.Open)
         self.open_action.triggered.connect(self.choose_files)
@@ -405,6 +415,7 @@ class MainWindow(QMainWindow):
         app_m = mb.addMenu("Файл")
         app_m.addAction(self.open_action)
         app_m.addAction(self.save_action)
+        app_m.addAction(self.stamp_action)
         app_m.addAction("Локальные черновики…", self.open_drafts)
         a = app_m.addAction("О программе «PDF-помощник»", self.about)
         a.setMenuRole(QAction.AboutRole)
@@ -501,6 +512,8 @@ class MainWindow(QMainWindow):
             self._step_timer.start(0)
 
     def refresh_steps(self):
+        count = stamp_output.count_for_screen(self.current())
+        self.btn_stamps.setText(f"Штампы ({count})" if count else "Штампы")
         self.refresh_workspaces()
         w = self.current()
         if hasattr(w, "step_index") and w.header.steps.items:
@@ -759,13 +772,103 @@ class MainWindow(QMainWindow):
             self.show_screen(self.text)
 
     def edit_document(self, path, page, layout=None):
-        if self.text.open(path, page, layout):
+        if self.sender() is self.pages:
+            from .core.pdfutil import PdfError, human_error
+            from .ui.stamp_target import open_pages_in_text
+            try:
+                opened = open_pages_in_text(self.pages, self.text, path, page, layout)
+            except (OSError, PdfError) as exc:
+                self.toast(human_error(exc), "error")
+                return
+        else:
+            opened = self.text.open(path, page, layout)
+        if opened:
             self.show_screen(self.text)
 
     def templates_changed(self):
         for bar in (self.sign.tbar, self.sort.tbar):
             bar.reload()
         self.batch.refresh_templates()
+
+    def open_stamp_library(self):
+        from .ui.stamp_library import StampPickerDialog
+        if self.stamp_picker is None:
+            self.stamp_picker = StampPickerDialog(self, self._stamp_chosen, action="Вставить штамп")
+            self.stamp_picker.accepted.connect(self._place_chosen_stamp)
+        self._stamp_screen = self.current()
+        self._chosen_stamp = None
+        self.stamp_picker.open()
+
+    def _stamp_chosen(self, png, name):
+        self._chosen_stamp = (png, name)
+
+    def _place_chosen_stamp(self):
+        chosen, self._chosen_stamp = self._chosen_stamp, None
+        if chosen is None or self._stamp_screen is not self.current():
+            return
+        if self.current() is self.stamps:
+            self.stamps.choose_stamp(*chosen, repeat=True)
+        else:
+            self._open_stamp_placement(chosen=chosen)
+
+    def open_stamp_sets(self):
+        if self.current() is self.stamps:
+            self.stamps.open_sets()
+        else:
+            self._open_stamp_placement(sets=True)
+
+    def edit_stamp_placement(self):
+        if self.current() is self.stamps:
+            self.stamps.view.setFocus()
+        else:
+            self._open_stamp_placement()
+
+    def _open_stamp_placement(self, *, chosen=None, sets=False):
+        from .core.pdfutil import Cancelled, PdfError, human_error
+        from .ui.stamp_placement import StampPlacementDialog
+        from .ui.stamp_target import for_screen, from_pdf
+        from .ui.widgets import ask_open_pdf, prepare_document
+        if self.stamp_placement is not None:
+            self.stamp_placement.raise_()
+            return
+        screen = self.current()
+        dialog = None
+        try:
+            if screen is self.batch:
+                from .ui.batch_stamp_target import for_batch
+                target = for_batch(screen)
+            else:
+                target = for_screen(screen)
+            owner = screen if target is not None and screen is not self.batch else None
+            if target is None and chosen:
+                path = ask_open_pdf(self, "Выберите документ для вставки штампа")
+                if not path:
+                    return
+                target = from_pdf(prepare_document(self, path))
+            dialog = StampPlacementDialog(self, target, owner)
+            dialog.prepare()
+            if chosen:
+                dialog.tab.choose_stamp(*chosen, repeat=True)
+        except (Cancelled, PdfError, OSError, RuntimeError) as exc:
+            if dialog is not None:
+                dialog.release_document()
+                dialog.deleteLater()
+            if not isinstance(exc, Cancelled):
+                self.toast(human_error(exc), "error")
+            return
+        self.stamp_placement = dialog
+        dialog.finished.connect(self._close_stamp_placement)
+        dialog.open()
+        if sets:
+            dialog.open_sets()
+
+    def _close_stamp_placement(self, result):
+        dialog, self.stamp_placement = self.stamp_placement, None
+        if result == QDialog.Accepted and dialog.owner is not None:
+            self.toast("Расстановка применена. Сохраните PDF в текущем инструменте.", "ok")
+        dialog.release_document()
+        dialog.deleteLater()
+        self.schedule_refresh()
 
     def open_drafts(self):
         from .ui.draft_editor import DraftLibrary

@@ -7,7 +7,7 @@ from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QIcon, QImage, 
 from PySide6.QtWidgets import (QColorDialog, QDialog, QDialogButtonBox, QFileDialog, QFontComboBox, QFormLayout, QFrame,
                                QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
                                QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
-                               QToolButton, QVBoxLayout, QWidget)
+                               QTabWidget, QToolButton, QVBoxLayout, QWidget)
 
 from ..core import stamps
 from ..core.intake import IMAGE_FILTER
@@ -378,38 +378,67 @@ class StampPickerDialog(QDialog):
     """Библиотека с явным подтверждением выбора для документа или редактора набора."""
     def __init__(self, parent, on_choose, *, action="Выбрать штамп"):
         super().__init__(parent)
+        from .stamp_set_items import StampSetItems
         self.setWindowTitle("Библиотека штампов")
         self.on_choose = on_choose
         layout = QVBoxLayout(self)
+        self.sources = QTabWidget()
+        self.sources.setAccessibleName("Источник штампа")
         self.library = StampLibrary(self)
-        layout.addWidget(self.library, 1)
+        self.set_items = StampSetItems(self)
+        self.sources.addTab(self.library, "Штампы")
+        self.sources.addTab(self.set_items, "Из наборов")
+        layout.addWidget(self.sources, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         self.choose_button = buttons.button(QDialogButtonBox.Ok)
         self.choose_button.setText(action)
-        self.choose_button.setEnabled(self.library.current_stamp() is not None)
+        self._single_ready = self.library.current_stamp() is not None
+        self.choose_button.setEnabled(self._single_ready)
         buttons.button(QDialogButtonBox.Cancel).setText("Отмена")
         buttons.rejected.connect(self.reject)
         buttons.accepted.connect(self._choose)
-        self.library.chosen.connect(lambda data, _: self.choose_button.setEnabled(bool(data)))
-        self.library.list.itemDoubleClicked.connect(lambda _: self.choose_button.click())
-        for key in (Qt.Key_Return, Qt.Key_Enter):
-            QShortcut(QKeySequence(key), self.library.list, context=Qt.WidgetShortcut,
-                      activated=self.choose_button.click)
+        self.library.chosen.connect(self._single_selected)
+        self.set_items.selectionChanged.connect(self._sync_choice)
+        self.sources.currentChanged.connect(self._refresh_source)
+        for box in (self.library.list, self.set_items.list):
+            box.itemDoubleClicked.connect(lambda _: self.choose_button.click())
+            for key in (Qt.Key_Return, Qt.Key_Enter):
+                QShortcut(QKeySequence(key), box, context=Qt.WidgetShortcut, activated=self.choose_button.click)
         layout.addWidget(buttons)
         self.resize(QSize(600, 500).boundedTo(parent.screen().availableSize() - QSize(20, 60)))
 
     def open(self):
-        self.library.refresh()
+        self._refresh_source()
         super().open()
 
+    def _single_selected(self, data, _):
+        self._single_ready = bool(data)
+        self._sync_choice()
+
+    def _sync_choice(self):
+        enabled = (self.set_items.list.currentRow() >= 0 if self.sources.currentWidget() is self.set_items
+                   else self._single_ready)
+        self.choose_button.setEnabled(enabled)
+
+    def _refresh_source(self, *_):
+        self.sources.currentWidget().refresh()
+        self._sync_choice()
+
     def _choose(self):
-        stamp = self.library.current_stamp()
-        if stamp is None:
-            return
+        source = self.sources.currentWidget()
         try:
-            self.on_choose(stamp.path.read_bytes(), stamp.name)
+            if source is self.set_items:
+                choice = source.selected_png()
+                if choice is None:
+                    return
+                self.on_choose(*choice)
+            else:
+                stamp = self.library.current_stamp()
+                if stamp is None:
+                    return
+                self.on_choose(stamp.path.read_bytes(), stamp.name)
         except (OSError, PdfError) as exc:
-            self.library.message.setText(human_error(exc))
+            source.message.setText(human_error(exc))
             return
         self.accept()
 

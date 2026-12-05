@@ -17,7 +17,9 @@ from ..core import ocr
 from ..core import textedit as editor
 from ..core.intake import file_label
 from ..core.pdfutil import Cancelled, PdfError, human_error, page_derotation, safe_output_path
-from . import style
+from . import stamp_output, style
+from .stamp_overlay import StampOverlay
+from .stamp_target import text_layout
 from .chrome import DropZone, FileStartPanel, ScreenHeader
 from .infra import UndoMixin
 from .thumbs import page_pixmap, visible_rows
@@ -97,7 +99,7 @@ class TextView(PageView):
     def display(self, doc, number):
         page = doc[number]
         dpi = max(1, min(135, int(2200 * 72 / max(page.rect.width, page.rect.height))))
-        self.set_page(page_pixmap(doc, number, dpi))
+        self.set_page(page_pixmap(doc, number, dpi), page_number=number)
         self.page = page
         self.to_raw = page_derotation(page)
         self.to_display = ~self.to_raw
@@ -849,6 +851,7 @@ class TextTab(QWidget, UndoMixin):
         brush_options.addStretch(1)
         layout.addWidget(self.scan_tools)
         self.view = TextView()
+        self.stamp_overlay = StampOverlay(self, self.view, layout=lambda: text_layout(self))
         self.mode.currentIndexChanged.connect(self.update_mode)
         self.view.picked.connect(self.edit)
         self.view.missed.connect(self.missed)
@@ -1012,6 +1015,7 @@ class TextTab(QWidget, UndoMixin):
             return False
         if self.doc is not None:
             self.doc.close()
+        stamp_output.reset(self)
         self.path, self.doc, self.stamp, self.source = path, doc, stamp, None
         self.turns = {}
         self.opened_layout = layout
@@ -1241,12 +1245,14 @@ class TextTab(QWidget, UndoMixin):
         self.view.display(self.doc, self.number)
         self.update_mode()
 
-    def save(self):
-        path = ask_save(self, safe_output_path(self.path, "текст"))
+    def save(self, out=""):
+        path = out or ask_save(self, safe_output_path(self.path, "текст"))
         if path:
             try:
                 with progress_window(self, "Сохранение PDF…") as progress:
-                    progress.run(editor.save, self.path, path, self.edits, self.stamp, self.page_layout)
+                    stamp_output.write(self, path, lambda target: progress.run(
+                        editor.save, self.path, target, self.edits, self.stamp, self.page_layout),
+                        inputs=(self.path,), run=progress.run)
                 self.mark_saved()
                 info(self, f"Сохранено в {path}")
             except Cancelled:

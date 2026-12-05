@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 
 from PySide6.QtCore import QEvent, QItemSelectionModel, QSignalBlocker, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon, QKeySequence, QPixmap, QShortcut, QTransform
@@ -13,6 +14,7 @@ from ..core.intake import OPEN_FILTER, file_label, opened_from
 from ..core.logsetup import log
 from ..core.pdfutil import Cancelled, safe_output_path
 from .infra import UndoMixin, last_dir, remember_dir
+from . import stamp_output
 from .preview import open_preview
 from .thumbs import ThumbLoader, page_pixmap, placeholder_icon, visible_rows
 from .chrome import Collapsible, DropZone, FileStartPanel, ScreenHeader
@@ -175,6 +177,7 @@ class PagesTab(QWidget, UndoMixin):
         self._update_merge_actions()
         self.reset_undo()
         self.undo_stack.indexChanged.connect(self.sync_saved_state)
+        self.header.state_changed.connect(self._update_merge_actions)
 
     def update_workspace(self):
         if self.modes.currentIndex() == 1:
@@ -211,7 +214,10 @@ class PagesTab(QWidget, UndoMixin):
         self._update_split_action()
 
     def _update_merge_actions(self):
-        self.btn_merge.setEnabled(self.merge_list.count() >= 2)
+        count = self.merge_list.count()
+        single = count == 1 and bool(stamp_output.count_for_screen(self, "merge"))
+        self.btn_merge.setText("Сохранить PDF со штампами…" if single else "Объединить и сохранить…")
+        self.btn_merge.setEnabled(count >= 2 or single)
         self.btn_remove_file.setEnabled(bool(self.merge_list.selectedItems()))
         self.update_workspace()
 
@@ -219,7 +225,7 @@ class PagesTab(QWidget, UndoMixin):
     def sync_saved_state(self):
         state = self.get_state()
         for key in self._baseline:
-            self._changed[key] = state[key] != self._baseline[key]
+            self._changed[key] = state[key] != self._baseline[key] or stamp_output.is_dirty(self, key)
         if any(self._changed.values()):
             if self.undo_stack.isClean():
                 self.undo_stack.resetClean()
@@ -227,6 +233,7 @@ class PagesTab(QWidget, UndoMixin):
             self.mark_saved()
 
     def saved_work(self, key):
+        stamp_output.mark_saved(self, key)
         self._baseline[key] = self.get_state()[key]
         self._exported.add(key)
         self.sync_saved_state()
@@ -284,17 +291,18 @@ class PagesTab(QWidget, UndoMixin):
             pdf_path, doc = open_document(self, p)   # пароль, битый, пустой — сразу понятное сообщение
             if doc is None:
                 continue
+            self._add_merge_item(pdf_path, doc.source_stamp, len(doc))
             doc.close()
-            self._add_merge_item(pdf_path)
             added += 1
         if added:
             self.modes.setCurrentIndex(1)
             self._update_merge_actions()
             self.commit("добавить файлы")
 
-    def _add_merge_item(self, p):
+    def _add_merge_item(self, p, stamp, count):
         it = QListWidgetItem(file_label(p))
         it.setData(Qt.UserRole, p)
+        it.setData(Qt.UserRole + 1, (stamp, count))
         it.setToolTip(opened_from(p))
         self.merge_list.addItem(it)
 
@@ -305,8 +313,16 @@ class PagesTab(QWidget, UndoMixin):
         self.commit("убрать файл")
 
     # ---------- Ctrl+Z ----------
+    def merge_sources(self):
+        result = []
+        for i in range(self.merge_list.count()):
+            item = self.merge_list.item(i)
+            stamp, count = item.data(Qt.UserRole + 1)
+            result.append((item.data(Qt.UserRole), stamp, count))
+        return result
+
     def get_state(self):
-        merge = [self.merge_list.item(i).data(Qt.UserRole) for i in range(self.merge_list.count())]
+        merge = self.merge_sources()
         pg = [(self.grid.item(i).data(Qt.UserRole), self.grid.item(i).data(Qt.UserRole + 1))
               for i in range(self.grid.count())]
         return dict(merge=merge, pages=pg)
@@ -318,8 +334,8 @@ class PagesTab(QWidget, UndoMixin):
         elif current["merge"] != st["merge"]:
             self.modes.setCurrentIndex(1)
         self.merge_list.clear()
-        for p in st["merge"]:
-            self._add_merge_item(p)
+        for path, stamp, count in st["merge"]:
+            self._add_merge_item(path, stamp, count)
         self._update_merge_actions()
         selected = {item.data(Qt.UserRole) for item in self.grid.selectedItems()}
         current = self.grid.currentItem()
@@ -372,15 +388,21 @@ class PagesTab(QWidget, UndoMixin):
 
     def do_merge(self, out: str = ""):
         paths = [self.merge_list.item(i).data(Qt.UserRole) for i in range(self.merge_list.count())]
-        if len(paths) < 2:
+        single = len(paths) == 1 and bool(stamp_output.count_for_screen(self, "merge"))
+        if len(paths) < 2 and not single:
             return error(self, "Добавьте хотя бы два файла.")
-        out = out or ask_save(self, safe_output_path(paths[0], "объединённый"))
+        out = out or ask_save(self, safe_output_path(paths[0], "со_штампами" if single else "объединённый"))
         if out:
             try:
-                with progress_window(self, "Объединяю файлы…") as prog:
-                    n = prog.run(pages.merge, paths, out)
+                with progress_window(self, "Сохраняю PDF…" if single else "Объединяю файлы…") as prog:
+                    if single:
+                        stamp_output.write(self, out, source=paths[0], mode="merge", run=prog.run)
+                        n = self.merge_sources()[0][2]
+                    else:
+                        n = stamp_output.write(self, out, lambda path: prog.run(pages.merge, paths, path),
+                                               inputs=paths, mode="merge", run=prog.run)
                 self.saved_work("merge")
-                info(self, f"Готово! Файлы объединены: {os.path.basename(out)}, страниц: {n}",
+                info(self, f"Сохранён {os.path.basename(out)}, страниц: {n}.",
                      action=("Открыть папку", lambda: open_folder(out)))
             except Cancelled:
                 info(self, "Отменено — новый файл не создан.")
@@ -419,6 +441,7 @@ class PagesTab(QWidget, UndoMixin):
             return
         if self.doc is not None:
             self.doc.close()
+        stamp_output.reset(self, "pages")
         self.path, self.doc = path, doc
         self.modes.setCurrentIndex(0)
         self.update_workspace()
@@ -472,14 +495,18 @@ class PagesTab(QWidget, UndoMixin):
             return pixmap, f"{name} · исходная страница {original + 1}"
 
         start = max(0, self.grid.currentRow()) if row is None else row
-        open_preview(self, "Просмотр страниц", "PagesPreview", "Страница", len(order), render, start)
+        layout = tuple((page, rotations[page]) for page in order)
+        open_preview(self, "Просмотр страниц", "PagesPreview", "Страница", len(order), render, start,
+                     stamp_page_offset=0, stamp_layout=layout)
 
     def save(self, out: str = "", *, selected_only: bool = False):
         if not self.doc:
             return error(self, "Сначала откройте документ.")
         order, rot = self.state()
+        selected_pages = None
         if selected_only:
             selected = {item.data(Qt.UserRole) for item in self.grid.selectedItems()}
+            selected_pages = [i for i, original in enumerate(order) if original in selected]
             order = [i for i in order if i in selected]
             if not order:
                 return error(self, "Выберите страницы для извлечения.")
@@ -489,7 +516,8 @@ class PagesTab(QWidget, UndoMixin):
         if out:
             try:
                 with progress_window(self, "Сохраняю страницы…") as prog:
-                    n = prog.run(pages.rebuild, self.path, order, rot, out)
+                    n = stamp_output.write(self, out, lambda path: prog.run(pages.rebuild, self.path, order, rot, path),
+                                           inputs=(self.path,), mode="pages", selected_pages=selected_pages, run=prog.run)
                 if not selected_only:
                     self.saved_work("pages")
                 info(self, f"Готово! Сохранено страниц: {n}. Файл: {os.path.basename(out)}",
@@ -511,7 +539,17 @@ class PagesTab(QWidget, UndoMixin):
         mapped = [[order[i] for i in group] for group in groups]
         try:
             with progress_window(self, title) as prog:
-                outs = prog.run(pages.split, self.path, mapped, out_dir, rotations=rot)
+                if stamp_output.count_for_screen(self, mode="pages"):
+                    with tempfile.TemporaryDirectory(dir=out_dir) as folder:
+                        snapshot = os.path.join(folder, "document.pdf")
+                        writer = None
+                        if order != list(range(len(self.doc))) or any(rot.values()):
+                            def writer(path):
+                                return prog.run(pages.rebuild, self.path, order, rot, path)
+                        stamp_output.write(self, snapshot, writer, source=self.path, mode="pages", run=prog.run)
+                        outs = prog.run(pages.split, snapshot, groups, out_dir, original=self.path, page_labels=order)
+                else:
+                    outs = prog.run(pages.split, self.path, mapped, out_dir, rotations=rot)
         except Cancelled:
             return info(self, "Остановлено. Уже созданные части остались в папке.")
         except Exception as e:  # noqa: BLE001
