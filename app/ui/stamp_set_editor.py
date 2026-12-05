@@ -13,6 +13,8 @@ from ..core.stamps import StampPlacement
 from . import style
 from .widgets import big_button, progress_window
 
+_A4 = (595.28, 841.89)  # размеры исходного листа нового набора в пунктах PDF
+
 
 class _PagePreview(QWidget):
     selected = Signal(int)
@@ -24,7 +26,7 @@ class _PagePreview(QWidget):
         self.setToolTip("Выберите штамп или перетащите его по листу")
         self.setMinimumSize(86, 108)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.page_size = (595.28, 841.89)
+        self.page_size = _A4
         self.layers = []
         self.images = {}
         self.current = -1
@@ -117,7 +119,7 @@ class StampSetEditor(QDialog):
         self.revision = contents.revision if uid else None
         self.placements = list(contents.placements) if uid else []
         self.names = list(contents.names) if uid else []
-        self.page_sizes = dict(contents.page_sizes) if uid else {0: (595.28, 841.89)}
+        self.page_sizes = dict(contents.page_sizes) if uid else {0: _A4}
         self.picker = None
 
         outer = QVBoxLayout(self)
@@ -272,7 +274,7 @@ class StampSetEditor(QDialog):
                                  (self.width_percent, rect.x1 - rect.x0), (self.height_percent, rect.y1 - rect.y0)):
                 with QSignalBlocker(field):
                     field.setValue(100 * value)
-        size = self.page_sizes[self.placements[row].page] if row >= 0 else (595.28, 841.89)
+        size = self.page_sizes[self.placements[row].page] if row >= 0 else _A4
         self.preview.show_page(self.placements, row, size)
 
     def _row_text(self, row):
@@ -351,6 +353,8 @@ class StampSetEditor(QDialog):
             self.placements.pop(row)
             self.names.pop(row)
             self._refresh_list(row)
+            if not self.placements:
+                self._notice("Чтобы сохранить набор, добавьте штамп через «Действия».")
 
     def _pick(self, replacing):
         from .stamp_library import StampPickerDialog
