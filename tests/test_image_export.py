@@ -196,3 +196,23 @@ def test_aborted_tiff_and_unknown_format_preserve_previous_result(tmp_path):
     assert out.read_bytes() == b"previous" and not list(tmp_path.glob("~pdftool.*"))
     with pytest.raises(PdfError):
         image_export.save_pages(doc, tmp_path / "out.bmp", 1)
+
+
+def test_large_pages_reopen_at_exported_print_size(win, tmp_path):
+    source = tmp_path / "Длинные листы.pdf"
+    with pymupdf.open() as doc:
+        for width, height, rotation in [(120, 2400, 0), (144, 216, 0), (120, 2400, 90)]:
+            page = doc.new_page(width=width, height=height)
+            page.insert_text((12, 24), "TEST")
+            page.set_rotation(rotation)
+        doc.save(source)
+    tab = win.stamps
+    win.show_screen(tab)
+    for suffix in (".tif", ".png", ".jpg"):
+        out = tmp_path / ("Копия" + suffix)
+        image_export.save_pages(source, out, 2)
+        assert tab.open(str(out))
+        sizes = [(120, 2400), (144, 216), (2400, 120)] if suffix == ".tif" else [(2400, 120)]
+        assert len(tab.doc) == len(sizes)
+        for page, size in zip(tab.doc, sizes):
+            assert (page.rect.width, page.rect.height) == pytest.approx(size, abs=.1)

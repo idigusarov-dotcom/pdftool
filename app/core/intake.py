@@ -23,7 +23,7 @@ import pymupdf
 from PIL import Image, ImageOps
 
 from .logsetup import log
-from .pdfutil import PdfError, open_pdf
+from .pdfutil import MAX_RENDER_SIDE, PdfError, open_pdf
 from .resources import resource
 
 # То, что диалог «Открыть» показывает и что можно перетащить в окно.
@@ -395,22 +395,22 @@ def _image_pdf(path: str) -> bytes:
 
 
 def _add_image_page(doc: pymupdf.Document, frame: Image.Image, info: dict) -> None:
-    if max(frame.size) > 8000:
-        frame = frame.copy()
-        frame.thumbnail((8000, 8000), Image.Resampling.LANCZOS)
-    dpi = frame.info.get("dpi") or (info or {}).get("dpi") or (96, 96)
+    # У экспортированного листа DPI задаёт физический размер даже после
+    # ограничения растра. Прежний предел 20 дюймов нужен только без надёжного DPI.
+    dpi = frame.info.get("dpi") or (info or {}).get("dpi")
     try:
-        xdpi = float(dpi[0] or 96)
+        xdpi = float(dpi[0])
     except (TypeError, ValueError, IndexError):
-        xdpi = 96
-    if xdpi < 36 or xdpi > 1200:
-        xdpi = 96
-    width = frame.width * 72.0 / xdpi
-    height = frame.height * 72.0 / xdpi
-    longest = max(width, height)
-    if longest > 1440:
-        width *= 1440 / longest
-        height *= 1440 / longest
+        xdpi = 0
+    if not 36 <= xdpi <= 1200:
+        xdpi, limit = 96, 1440
+    else:
+        limit = 14400  # стандартный предел PDF без UserUnit
+    scale = min(72.0 / xdpi, limit / max(frame.size))
+    width, height = frame.width * scale, frame.height * scale
+    if max(frame.size) > MAX_RENDER_SIDE:
+        frame = frame.copy()
+        frame.thumbnail((MAX_RENDER_SIDE, MAX_RENDER_SIDE), Image.Resampling.LANCZOS)
     if width < 1 or height < 1:
         return
     if frame.mode == "P":
