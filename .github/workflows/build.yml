@@ -292,6 +292,30 @@ jobs:
             ${{ env.DMG }}
             ${{ env.DMG }}.sha256
 
+  verify-packages:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/ci/verify-')
+    needs: [linux-tests, windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: PdfTool-*
+          path: out
+          merge-multiple: true
+      - name: Проверка скачанных DMG и EXE без публикации
+        run: |
+          version=$(python -c 'from app import __version__; print(__version__)')
+          python -m tools.check_packages out --tag "v$version"
+          (cd out && sha256sum --check SHA256SUMS)
+          while IFS= read -r line; do
+            echo "::notice title=SHA-256::$line"
+            echo "    $line" >> "$GITHUB_STEP_SUMMARY"
+          done < out/SHA256SUMS
+
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
