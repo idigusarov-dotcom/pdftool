@@ -172,3 +172,83 @@ def test_swap_keeps_stamp_history_and_protects_unsaved_direction(win, tmp_path, 
     tab.btn_swap.click()
     assert not tab.is_dirty() and not stamp_output.has_stamp_output(tab)
     assert (tab.src_path, tab.dst_path) == (paths[2], paths[1])
+
+
+@pytest.fixture
+def transfer_files(win, tmp_path):
+    QTest.mouseClick(win.nav["fragment"], Qt.LeftButton)
+    tab = win.fragment
+    tab.cb_mode.setCurrentIndex(tab.cb_mode.findData("none"))
+    return [_document(tmp_path / name, 3, 2, (1, 0, 0), (240, 280)) for name in ("A.pdf", "B.pdf", "C.pdf")]
+
+
+def test_open_target_after_selection_keeps_undo_and_unsaved_warning(win, transfer_files, monkeypatch):
+    tab = win.fragment
+    a, b, c = transfer_files
+    paths = iter((a, b, c))
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (next(paths), "PDF (*.pdf)"))
+    QTest.mouseClick(tab.dz_src, Qt.LeftButton)
+    QTest.keyClick(tab.sp_src, Qt.Key_Up)
+    QTest.keyClick(tab.view_src, Qt.Key_Return)
+    assert wait_until(app, lambda: tab.cur_rgba is not None, timeout=4)
+    QTest.mouseClick(tab.dz_dst, Qt.LeftButton)
+    selection = tab.current_placement()
+    assert selection.src_page == 1 and selection.dst_page == 0
+    assert tab.is_dirty() and tab.btn_undo.isEnabled()
+    QTest.mouseClick(tab.btn_undo, Qt.LeftButton)
+    assert not tab.all_placements()
+    QTest.mouseClick(tab.btn_redo, Qt.LeftButton)
+    _check_selection(tab.current_placement(), selection)
+
+    QTest.mouseClick(tab.btn_swap, Qt.LeftButton)
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *_: QMessageBox.No))
+    QTest.mouseClick(tab.dz_dst, Qt.LeftButton)
+    assert (tab.src_path, tab.dst_path) == (b, a)
+    QTest.mouseClick(tab.btn_swap, Qt.LeftButton)
+    _check_selection(tab.current_placement(), selection)
+
+
+def test_replace_source_requires_confirmation_for_active_selection(win, transfer_files, monkeypatch):
+    tab = win.fragment
+    a, b, c = transfer_files
+    win.open_files([a, b])
+    selection = _select_and_move(tab, .7, .7)
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (c, "PDF (*.pdf)"))
+    answers = iter([QMessageBox.No, QMessageBox.Yes])
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *_: next(answers)))
+    QTest.mouseClick(tab.dz_src, Qt.LeftButton)
+    assert (tab.src_path, tab.dst_path) == (a, b)
+    _check_selection(tab.current_placement(), selection)
+    QTest.mouseClick(tab.dz_src, Qt.LeftButton)
+    assert (tab.src_path, tab.dst_path) == (c, b)
+    assert tab.current_placement() is None
+
+
+def test_saved_selection_page_scope_and_range_are_undoable(win, transfer_files, tmp_path):
+    tab = win.fragment
+    win.open_files(transfer_files[:2])
+    selection = _select_and_move(tab, .7, .7)
+    saved = tmp_path / "saved.pdf"
+    tab.save(str(saved))
+    assert saved.exists() and not tab.is_dirty()
+    QTest.keyClick(tab.sp_dst, Qt.Key_Up)
+    assert tab.is_dirty() and [p.dst_page for p in tab.all_placements()] == [1]
+    QTest.mouseClick(tab.btn_undo, Qt.LeftButton)
+    assert not tab.is_dirty() and tab.sp_dst.value() == 1
+    _check_selection(tab.current_placement(), selection)
+    QTest.mouseClick(tab.r_all, Qt.LeftButton)
+    assert tab.is_dirty() and [p.dst_page for p in tab.all_placements()] == [0, 1, 2]
+    QTest.mouseClick(tab.btn_undo, Qt.LeftButton)
+    assert tab.r_cur.isChecked() and tab.target_pages() == [0] and not tab.is_dirty()
+    QTest.mouseClick(tab.r_sel, Qt.LeftButton)
+    QTest.keyClicks(tab.ed_pages, "2")
+    QTest.keyClick(tab.ed_pages, Qt.Key_Return)
+    tab.save(str(tmp_path / "selected.pdf"))
+    assert not tab.is_dirty() and tab.target_pages() == [1]
+    tab.ed_pages.selectAll()
+    QTest.keyClicks(tab.ed_pages, "3")
+    QTest.keyClick(tab.ed_pages, Qt.Key_Return)
+    assert tab.is_dirty() and tab.target_pages() == [2]
+    QTest.mouseClick(tab.btn_undo, Qt.LeftButton)
+    assert not tab.is_dirty() and tab.ed_pages.text() == "2"
+    assert [p.dst_page for p in tab.all_placements()] == [1]

@@ -324,6 +324,10 @@ class FragmentTab(QWidget, UndoMixin):
         self.r_cur.setToolTip("Фрагмент встанет только на показанную страницу")
         self.r_all.setToolTip("Фрагмент встанет на каждую страницу файла «Куда»")
         self.r_sel.setToolTip("Фрагмент встанет на перечисленные страницы")
+        for choice in (self.r_cur, self.r_all, self.r_sel):
+            choice.toggled.connect(self._target_changed)
+        self.ed_pages.textChanged.connect(lambda: self._target_changed(self.r_sel.isChecked()))
+        self.sp_dst.valueChanged.connect(lambda: self._target_changed(self.r_cur.isChecked()))
         lay.addLayout(where)
 
         self.footer = QWidget()
@@ -450,6 +454,7 @@ class FragmentTab(QWidget, UndoMixin):
         return dict(placed=[self._pl_tuple(p) for p in self.placed], src=self.view_src.get_nrect(),
                     dst=self.view_dst.get_nrect(), mode=self.cb_mode.currentData(), sens=self.sl_sens.value(),
                     keep=self.chk_keep.isChecked(), retouch=self.cur_retouch, retouch_page=self._retouch_page,
+                    target=(self.sp_dst.value(), self.r_all.isChecked(), self.r_sel.isChecked(), self.ed_pages.text()),
                     selection_source=(self._source_generation, self.sp_src.value()))
 
     def set_state(self, st):
@@ -464,6 +469,12 @@ class FragmentTab(QWidget, UndoMixin):
         self.cb_mode.setCurrentIndex(max(0, self.cb_mode.findData(st["mode"])))
         self.sl_sens.setValue(st["sens"])
         self.chk_keep.setChecked(st["keep"])
+        if same_source and st["dst"] is not None and "target" in st:
+            page, all_pages, selected, ranges = st["target"]
+            with QSignalBlocker(self.sp_dst):
+                self.sp_dst.setValue(page)
+            self.ed_pages.setText(ranges)
+            (self.r_all if all_pages else self.r_sel if selected else self.r_cur).setChecked(True)
         self._loading = False
         self.refresh_list()
         self.show_dst()
@@ -596,13 +607,15 @@ class FragmentTab(QWidget, UndoMixin):
         path, doc = open_document(self, path)
         if doc is None:
             return False
-        if (self.fixed_document and self.view_src.get_nrect() is not None
-                and QMessageBox.question(self, "Заменить источник?", "Текущее выделение ещё не закреплено. "
-                                         "Сбросить его и открыть другой источник?", QMessageBox.Yes | QMessageBox.No,
-                                         QMessageBox.No) != QMessageBox.Yes):
-            doc.close()
-            return False
-        if self._other_dirty() and not confirm_discard(self, "правки в обратном направлении"):
+        if self.view_src.get_nrect() is not None and (
+                self.fixed_document or not self._saved or not self.undo_stack.isClean() or self._timer.isActive()):
+            lost = "текущее выделение и правки в обратном направлении" if self._other_dirty() else "текущее выделение"
+            discard = QMessageBox.question(self, "Заменить источник?",
+                                           f"Сбросить {lost} и открыть другой источник?",
+                                           QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
+        else:
+            discard = not self._other_dirty() or confirm_discard(self, "правки в обратном направлении")
+        if not discard:
             doc.close()
             return False
         self._forget_other()
@@ -636,8 +649,8 @@ class FragmentTab(QWidget, UndoMixin):
             return
         if self._other_dirty():
             discard = confirm_discard(self, "правки обоих направлений переноса")
-        elif self.placed or stamp_output.has_stamp_output(self):
-            discard = confirm_discard(self, "вставленные фрагменты и штампы")
+        elif self.placed or stamp_output.has_stamp_output(self) or self.view_dst.get_nrect() is not None:
+            discard = confirm_discard(self, "размещение фрагментов и штампов")
         else:
             discard = True
         if not discard:
@@ -658,9 +671,12 @@ class FragmentTab(QWidget, UndoMixin):
         self.page_tabs.setCurrentIndex(1)
         self.show_dst()
         self.view_dst.fit()
-        if self.view_src.get_nrect() is not None:
-            self.recut()
         self.reset_undo()
+        if self.view_src.get_nrect() is not None:
+            # Выделение могло появиться до открытия получателя. В новой истории
+            # первой отменой снимаем вставку, повтор возвращает её вместе с мазками.
+            self._last_state.update(src=None, retouch=(), retouch_page=None)
+            self.recut()
 
     def show_src(self, *_):
         if self.src is not None:
@@ -810,6 +826,11 @@ class FragmentTab(QWidget, UndoMixin):
     def dst_rect_changed(self, key="main"):
         if not self._loading:
             self.commit("место фрагмента")
+
+    def _target_changed(self, active):
+        # Пока рамка не закреплена, выбор страниц меняет сам результат экспорта.
+        if active and not self._loading and self.view_dst.get_nrect() is not None:
+            self.commit("страницы для фрагмента")
 
     # ---------- список ----------
     def target_pages(self) -> list[int]:

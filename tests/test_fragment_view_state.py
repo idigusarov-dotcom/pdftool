@@ -7,7 +7,7 @@ import pymupdf as pdf
 import pytest
 import shiboken6
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from app.core.pdfutil import NRect
 from app.ui.tab_fragment import FragmentTab
@@ -26,6 +26,7 @@ def _document(path, dimensions):
 def workspace(tmp_path, monkeypatch):
     app = QApplication.instance() or QApplication([])
     monkeypatch.setenv("PDFTOOL_SETTINGS", "PdfToolTestFragmentViewState")
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *_: QMessageBox.Yes))
     first = _document(tmp_path / "source.pdf", [(380, 520), (430, 540), (550, 630)])
     second = _document(tmp_path / "target.pdf", [(320, 450), (500, 400), (460, 580)])
     f = FragmentTab()
