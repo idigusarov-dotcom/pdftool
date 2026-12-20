@@ -51,8 +51,8 @@ SCREENS = [("pages", "Страницы", "files", "Открыть докумен
            # «Главная» — последней, чтобы Ctrl+1…9 в меню Mac вели на те же экраны, что и раньше
            ("home", "Главная", "house", "Что нужно сделать: частые задачи и все инструменты")]
 # Левая панель: частые задачи сверху, остальные — под «Ещё инструменты» (свёрнуто, пока не нужно).
-NAV_MAIN = ["home", "sign", "text", "pages", "batch"]
-NAV_MORE = ["image", "fragment", "stamps", "compress", "sort"]
+NAV_MAIN = ["home", "sign", "fragment", "text", "pages", "batch"]
+NAV_MORE = ["image", "stamps", "compress", "sort"]
 
 
 class ScreenStack(QStackedWidget):
@@ -258,7 +258,7 @@ class MainWindow(QMainWindow):
         self.more_tools.setObjectName("SideMore")
         self.more_tools.setCheckable(True)
         self.more_tools.setCursor(Qt.PointingHandCursor)
-        self.more_tools.setToolTip("Картинка, вырезать и перенести, штампы, сжатие, сортировка")
+        self.more_tools.setToolTip("Картинка, штампы, сжатие, сортировка")
         self.more_tools.setAccessibleName("Ещё инструменты")
         self.more_tools.toggled.connect(self.show_more_tools)
         self._special_section = self.more_tools     # совместимость: в узком окне — только значок
@@ -331,8 +331,8 @@ class MainWindow(QMainWindow):
                                  "После этого появятся список страниц, распознавание номеров и сохранение по порядку.",
                                  "list-ordered"),
             self.fragment: Workspace(self.fragment, lambda: self.fragment.src is not None or self.fragment.dst is not None,
-                                     "Откройте два PDF", "Первый — откуда вырезать участок, "
-                                     "второй — куда вставить. Можно один и тот же файл.", "scissors",
+                                     "Откройте два PDF", "Выберите источник в поле «Откуда», а получателя в поле "
+                                     "«Куда». Их можно поменять местами или открыть один файл дважды.", "scissors",
                                      body=self.fragment.body, footer=self.fragment.footer),
             self.batch: Workspace(self.batch, lambda: bool(self.batch.items), "Добавьте пары файлов",
                                   "Для каждой пары — PDF-источник и PDF назначения. Чтобы просто уменьшить много PDF, нажмите "

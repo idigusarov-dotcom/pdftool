@@ -15,6 +15,7 @@ from .ink import extract_ink, to_png_bytes
 from .pdfutil import Cancelled, NRect, PdfError, check_page, insert_png, render_page, save_doc, open_pdf
 
 CUT_DPI = 300
+TRIM_PAD = 6
 
 
 def cut_parts(doc: pymupdf.Document, page: int, rect: NRect, mode: str = "blue", sensitivity: float = 0.5,
@@ -38,16 +39,27 @@ def cut_parts(doc: pymupdf.Document, page: int, rect: NRect, mode: str = "blue",
 def cut(doc: pymupdf.Document, page: int, rect: NRect, mode: str = "blue", sensitivity: float = 0.5,
         keep_colors: bool = True, dpi: int = CUT_DPI, retouch=()) -> np.ndarray:
     """RGBA фрагмента. mode: blue/black/color/any — фон убирается; none — вырезается как есть (непрозрачно).
-    retouch — ручные правки (мазки «Ластик» / «Вернуть чернила»), накладываются поверх автоматики."""
+    retouch — ручные правки фрагмента, накладываются поверх автоматики."""
     auto, crop, box, page_px = cut_parts(doc, page, rect, mode, sensitivity, keep_colors, dpi)
     if not retouch or box[0] == box[2] or box[1] == box[3]:
         return auto
     return rt.apply(auto, crop, retouch, box, page_px, mode, keep_colors)
 
 
-def trim(rgba: np.ndarray, pad: int = 6) -> tuple[np.ndarray, tuple[float, float, float, float]]:
+def has_paint(strokes) -> bool:
+    return any(s.op == rt.PAINT for s in strokes)
+
+
+def empty_cut(rgba, strokes) -> bool:
+    # Даже одна точка слабой кисти — осознанная правка. У автоматической маски отсеиваем пыль.
+    if has_paint(strokes):
+        return not rgba[..., 3].any()
+    return np.count_nonzero(rgba[..., 3] > 30) < 10
+
+
+def trim(rgba: np.ndarray, pad: int = TRIM_PAD, *, retouch=()) -> tuple[np.ndarray, tuple[float, float, float, float]]:
     """Обрезает прозрачные поля. Возвращает картинку и доли (x0, y0, x1, y1) от исходной."""
-    m = rgba[..., 3] > 30
+    m = rgba[..., 3] > (0 if has_paint(retouch) else 30)
     if not m.any():
         return rgba, (0.0, 0.0, 1.0, 1.0)
     ys, xs = np.where(m)
@@ -99,7 +111,7 @@ class Placement:
             with open_pdf(self.src_path) as d:
                 check_page(d, self.src_page, self.src_path)
                 rgba, _ = trim(cut(d, self.src_page, self.src_rect, self.mode, self.sensitivity, self.keep_colors,
-                                     retouch=self.retouch))
+                                   retouch=self.retouch), retouch=self.retouch)
             if self.opacity < 1:
                 rgba = rgba.copy()
                 rgba[..., 3] = (rgba[..., 3] * self.opacity).astype(np.uint8)

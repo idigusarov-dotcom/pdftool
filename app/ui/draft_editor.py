@@ -13,7 +13,8 @@ from PySide6.QtWidgets import (QBoxLayout, QComboBox, QDialog, QHBoxLayout, QLab
 from ..core import fragment, pages, stamps, textedit
 from ..core.drafts import Draft, DraftSyncError, TOOLS
 from ..core.intake import opened_from
-from ..core.pdfutil import Cancelled, PdfError, safe_output_path
+from ..core.pdfutil import Cancelled, PdfError, check_output_path, safe_output_path
+from .export_formats import RESULT_FILTER, RESULT_HINT
 from .stamp_access import stamp_access_button
 from .stamp_library import StampPickerDialog
 from .stamp_sets_dialog import StampSetsDialog
@@ -63,8 +64,8 @@ class DraftEditor(QDialog):
         actions = QHBoxLayout()
         self.btn_checkpoint = QPushButton("Сохранить черновик", clicked=self.checkpoint)
         self.btn_checkpoint.setToolTip("Записать изменения в локальную библиотеку черновиков")
-        self.btn_export = QPushButton("Экспорт PDF…", clicked=self.export)
-        self.btn_export.setToolTip("Сохранить отдельный PDF с правками из всех инструментов")
+        self.btn_export = QPushButton("Экспорт…", clicked=self.export)
+        self.btn_export.setToolTip("Сохранить копию с правками из всех инструментов. " + RESULT_HINT)
         self.btn_export.setProperty("kind", "primary")
         for button in (self.btn_checkpoint, self.btn_export):
             button.setAutoDefault(False)
@@ -127,6 +128,7 @@ class DraftEditor(QDialog):
                 hidden.extend((tab.modes, tab.btn_text, tab.btn_extract, tab.split_box, tab.dz))
                 tab.grid.setCurrentRow(min(page, tab.grid.count() - 1))
             elif key == "fragment":
+                tab.check_fragment_export = self.draft.check_export
                 tab.open_dst(path)
                 hidden.extend((tab.dz_dst, tab.btn_review))
                 tab.sp_dst.setValue(page + 1)
@@ -295,6 +297,8 @@ class DraftEditor(QDialog):
                     self.draft = job.run(write)
                 self.signature = state
             self.draft.prune((self.base,))
+            if self.key == "fragment":
+                self.tab.check_fragment_export = self.draft.check_export
             self.tab.mark_saved()
             if self.key == "stamps" and self.tab.has_pending:
                 self.status.setText("Черновик сохранён. Нажмите «Поставить», чтобы добавить штамп из предпросмотра.")
@@ -332,12 +336,14 @@ class DraftEditor(QDialog):
             error(self, "На странице виден предпросмотр штампа. Нажмите «Поставить» "
                         "или снимите предпросмотр перед экспортом.")
             return
-        out = ask_save(self, safe_output_path(self.draft.original, "готово"))
+        out = ask_save(self, safe_output_path(self.draft.original, "готово"), RESULT_FILTER)
         if out and self.checkpoint(for_export=True):
             try:
-                with progress_window(self, "Экспортируем PDF…") as job:
+                if self.key == "fragment":
+                    check_output_path(out, self.tab.export_inputs())
+                with progress_window(self, "Экспортируем документ…") as job:
                     job.run(self.draft.export, out)
-                self.status.setText(f"PDF сохранён: {out}")
+                self.status.setText(f"Сохранён файл {out}")
             except Cancelled:
                 self.status.setText("Экспорт отменён. Черновик сохранён.")
                 return

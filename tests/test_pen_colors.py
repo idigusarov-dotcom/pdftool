@@ -108,6 +108,40 @@ def test_color_mode_does_not_fill_yellow_paper():
     assert halo_frac <= 0.02 and halo <= 0.04, f"жёлтая бумага стала «печатью»: halo={halo:.4f} frac={halo_frac:.4f}"
 
 
+@pytest.mark.parametrize("color", [(0.86, 0.24, 0.1), (0, 0.26, 0.7)])
+@pytest.mark.parametrize("dpi", [150, 300])
+def test_color_stamp_on_white_pdf_keeps_ring_text_and_line(color, dpi):
+    import pymupdf
+    from app.core import fragment
+    from app.core.pdfutil import NRect
+
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=120, height=120)
+        page.draw_circle((60, 60), 46, color=color, width=2)
+        page.insert_text((32, 54), "SAMPLE 42", color=color, fontsize=10)
+        page.draw_line((18, 60), (102, 60), color=color, width=2)
+        page.insert_text((32, 76), "BLACK 42", color=(0, 0, 0), fontsize=10)
+        rgba, rgb, _, _ = fragment.cut_parts(doc, 0, NRect(0, 0, 1, 1), "color", dpi=dpi)
+    h, w = rgb.shape[:2]
+    chromatic = np.ptp(rgb, axis=-1) > 110
+    for y0, y1 in ((8, 24), (42, 56), (58, 62)):
+        area = np.s_[h * y0 // 120:h * y1 // 120, w // 4:3 * w // 4]
+        assert chromatic[area].any()
+        assert (rgba[area][chromatic[area], 3] > 170).mean() > .95
+    assert not rgba[h * 66 // 120:h * 80 // 120, w // 4:3 * w // 4, 3].any()
+
+
+@pytest.mark.parametrize("size", [210, 280, 420])  # Рамка одного PDF при 150, 200 и 300 dpi.
+def test_tightly_cropped_blue_stamp_survives_paper_estimation(size):
+    yy, xx = np.ogrid[:size, :size]
+    stamp = (xx - size / 2) ** 2 + (yy - size / 2) ** 2 < (size / 2.8) ** 2
+    rgb = np.full((size, size, 3), 255, np.uint8)
+    rgb[stamp] = (24, 38, 172)
+    rgba = extract_ink(rgb, uniform=False, mode="blue")
+    assert (rgba[stamp, 3] > 200).mean() > 0.99
+    assert not rgba[~stamp, 3].any()
+
+
 def test_retouch_restore_keeps_ink_not_paper():
     for pen, mode, paper in (("blue_ballpoint", "blue", "yellow"), ("red", "any", "yellow"),
                              ("black", "black", "cream"), ("pencil", "black", "cream")):

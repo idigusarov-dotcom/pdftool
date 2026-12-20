@@ -1,60 +1,80 @@
-"""Ручная доработка вырезанного фрагмента: «Ластик» и «Вернуть чернила».
+"""Ручная доработка вырезанного фрагмента поверх автоматической маски.
 
-Правки хранятся не как картинка, а как список мазков (поправка к автоматической маске). Координаты мазков —
-в долях страницы-источника, поэтому правки не зависят от разрешения (предпросмотр 150 dpi, итог 300 dpi),
-переживают сдвиг рамки и смену чувствительности/режима: автоматическая маска пересчитывается, а мазки
-накладываются поверх неё заново.
-
-Порядок важен: более поздний мазок перекрывает ранний в тех же пикселях.
-«Вернуть чернила» не рисует произвольным цветом — берёт пиксели исходного скана (тот же режим цвета,
-что и автоматическое вырезание)."""
+Мазки хранятся в долях страницы-источника. При смене режима, рамки или разрешения
+накладываем их в том же порядке на пересчитанную маску. Цветные мазки могут быть
+полупрозрачными, а «Вернуть чернила» всегда берёт цвет из исходного скана.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
+from math import floor
 
 import numpy as np
 from PIL import Image, ImageDraw
 
 from .ink import ink_color_for, unblend_white
 
-ERASE, RESTORE = "erase", "restore"
-_CODE = {ERASE: 1, RESTORE: 2}
+ERASE, RESTORE, PAINT = "erase", "restore", "paint"
+RESTORE_CLEAN = "restore_clean"
+_CODE = {ERASE: 1, RESTORE: 2, RESTORE_CLEAN: 3, PAINT: 4}
 
 
 @dataclass(frozen=True)
 class Stroke:
-    op: str                                   # ERASE / RESTORE
+    op: str
     radius: float                             # радиус кисти в долях ширины страницы
     points: tuple[tuple[float, float], ...]   # точки (x, y) в долях страницы
+    rgba: tuple[int, int, int, int] | None = None  # только для цветной кисти
 
 
 Retouch = tuple  # tuple[Stroke, ...] — неизменяемый, удобно для отмены и сравнения
 
 
-def rasterize(strokes, box: tuple[int, int, int, int], page_px: tuple[int, int]) -> np.ndarray:
-    """Метки пикселей фрагмента: 0 — как вырезалось автоматически, 1 — стёрто, 2 — возвращено.
-    box — (x0, y0, x1, y1) фрагмента в пикселях страницы размером page_px = (W, H)."""
+def _mask(stroke: Stroke, box, page_px):
+    """Маска в границах мазка. Даже при повторном проходе одна точка закрашивается один раз."""
     x0, y0, x1, y1 = box
-    w, h = max(1, x1 - x0), max(1, y1 - y0)
-    lab = np.zeros((h, w), np.uint8)
     W, H = page_px
-    for s in strokes:
-        code = _CODE.get(s.op)
-        if not code or not s.points:
-            continue
-        r = max(0.5, s.radius * W)
-        pts = [(x * W - x0, y * H - y0) for x, y in s.points]
-        xs = [p[0] for p in pts]
-        ys = [p[1] for p in pts]
-        if max(xs) + r < 0 or min(xs) - r > w or max(ys) + r < 0 or min(ys) - r > h:
-            continue
-        m = Image.new("L", (w, h), 0)
-        d = ImageDraw.Draw(m)
-        if len(pts) > 1:
-            d.line(pts, fill=255, width=max(1, int(round(2 * r))))
-        for px, py in pts:
-            d.ellipse((px - r, py - r, px + r, py + r), fill=255)
-        lab[np.asarray(m) > 0] = code
+    width = max(1, round(2 * stroke.radius * W))
+    # Сцене [x, x+1) соответствует ровно один пиксель x, включая последний в рамке.
+    pts = [(floor(x * W) - x0, floor(y * H) - y0) for x, y in stroke.points]
+    xs, ys = zip(*pts)
+    pad = width // 2 + 1
+    left, top = max(0, min(xs) - pad), max(0, min(ys) - pad)
+    right, bottom = min(x1 - x0, max(xs) + pad + 1), min(y1 - y0, max(ys) + pad + 1)
+    if left >= right or top >= bottom:
+        return None
+    local = [(x - left, y - top) for x, y in pts]
+    mask = Image.new("L", (right - left, bottom - top))
+    draw = ImageDraw.Draw(mask)
+    if len(local) > 1:
+        if width % 2:
+            draw.line(local, fill=255, width=width)
+        else:
+            # У чётных линий Pillow лишний пиксель зависит от направления движения.
+            for p, q in zip(local, local[1:]):
+                axis = 0 if abs(q[0] - p[0]) >= abs(q[1] - p[1]) else 1
+                draw.line((p, q) if p[axis] >= q[axis] else (q, p), fill=255, width=width)
+    if width == 1:
+        draw.point(local, fill=255)
+    else:
+        # Pillow включает обе границы эллипса. Диаметр d занимает d, а не d+1 пикселей.
+        a, b = width // 2, (width - 1) // 2
+        for x, y in local:
+            draw.ellipse((x - a, y - a, x + b, y + b), fill=255)
+    return np.s_[top:bottom, left:right], np.asarray(mask) != 0
+
+
+def rasterize(strokes, box: tuple[int, int, int, int], page_px: tuple[int, int]) -> np.ndarray:
+    """Последняя операция в каждой точке. Для смешивания цветов нужен весь список мазков."""
+    x0, y0, x1, y1 = box
+    lab = np.zeros((max(1, y1 - y0), max(1, x1 - x0)), np.uint8)
+    for stroke in strokes:
+        if stroke.op in _CODE and stroke.points:
+            region = _mask(stroke, box, page_px)
+            if region is not None:
+                area, mask = region
+                lab[area][mask] = _CODE[stroke.op]
     return lab
 
 
@@ -109,22 +129,73 @@ def restore_layer(crop_rgb: np.ndarray, mode: str, keep_colors: bool) -> np.ndar
     return np.dstack([col, (a * 255).astype(np.uint8)]).astype(np.uint8)
 
 
+def yellow_stains(rgb: np.ndarray) -> np.ndarray:
+    """Светлые жёлтые пятна на бумаге. Проверяем скан до усиления цвета или перекраски.
+
+    Оба тёплых канала заметно ярче синего и близки между собой. Сохраняем
+    синие линии, серый текст, красные, оранжевые, зелёные и тёмные оттиски.
+    """
+    r, g, b = rgb.astype(np.int16).transpose(2, 0, 1)
+    warmth = np.minimum(r, g) - b
+    return (np.minimum(r, g) >= 160) & (warmth >= 10) & (np.abs(r - g) <= 5 + warmth * 0.45)
+
+
+class Renderer:
+    """Общий рендерер предпросмотра и экспорта. Слой исходных чернил считаем один раз."""
+
+    def __init__(self, auto, crop, box, page_px, mode, keep_colors):
+        self.auto, self.crop = auto, crop
+        self.box, self.page_px = box, page_px
+        self.mode, self.keep_colors = mode, keep_colors
+
+    @cached_property
+    def restored(self):
+        layer = restore_layer(self.crop, self.mode, self.keep_colors)
+        keep = self.auto[..., 3] > layer[..., 3]
+        layer[keep] = self.auto[keep]
+        return layer
+
+    def render(self, strokes, base=None):
+        out = (self.auto if base is None else base).copy()
+        for stroke in strokes:
+            if not stroke.points:
+                continue
+            region = _mask(stroke, self.box, self.page_px)
+            if region is None:
+                continue
+            area, mask = region
+            part = out[area]
+            if stroke.op == ERASE:
+                part[mask] = 0
+            elif stroke.op in (RESTORE, RESTORE_CLEAN):
+                part[mask] = self.restored[area][mask]
+                if stroke.op == RESTORE_CLEAN:
+                    part[mask & yellow_stains(self.crop[area])] = 0
+            elif stroke.op == PAINT and stroke.rgba is not None:
+                if stroke.rgba[3] == 255:
+                    part[mask] = stroke.rgba
+                else:
+                    # Обычное наложение source-over, без примеси цвета шахматного фона.
+                    pixels = Image.fromarray(part[mask][None, ...])
+                    ink = Image.new("RGBA", pixels.size, stroke.rgba)
+                    part[mask] = np.asarray(Image.alpha_composite(pixels, ink))[0]
+        return out
+
+
 def apply(auto_rgba: np.ndarray, crop_rgb: np.ndarray, strokes, box, page_px, mode: str,
           keep_colors: bool, labels: np.ndarray | None = None) -> np.ndarray:
-    """Автоматический фрагмент + ручные правки. Стёртое — прозрачное, возвращённое — из исходного скана
-    (непрозрачнее из двух: автоматического и исходного, чтобы не ослабить уже взятые чернила)."""
-    if not strokes and labels is None:
-        return auto_rgba
-    lab = rasterize(strokes, box, page_px) if labels is None else labels
-    h, w = auto_rgba.shape[:2]
-    lab = lab[:h, :w]
+    """Наложить правки в порядке рисования или применить готовую маску ластика и возврата."""
+    renderer = Renderer(auto_rgba, crop_rgb, box, page_px, mode, keep_colors)
+    if labels is None:
+        return renderer.render(strokes) if strokes else auto_rgba
     out = auto_rgba.copy()
-    if (lab == 2).any():
-        rest = restore_layer(crop_rgb[:h, :w], mode, keep_colors)
-        m = lab == 2
-        take = m & (rest[..., 3] >= out[..., 3])
-        out[take] = rest[take]
+    lab = labels[:out.shape[0], :out.shape[1]]
     out[lab == 1] = 0
+    restore = (lab == 2) | (lab == 3)
+    if restore.any():
+        out[restore] = renderer.restored[restore]
+        if (lab == 3).any():
+            out[(lab == 3) & yellow_stains(crop_rgb)] = 0
     return out
 
 

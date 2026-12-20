@@ -7,10 +7,10 @@ from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QMessageBox, QVBoxLayout
 
-from ..core import stamps
 from ..core.intake import file_label
 from ..core.pdfutil import Cancelled, PdfError, human_error, safe_output_path
 from . import stamp_output
+from .export_formats import RESULT_FILTER, RESULT_HINT
 from .stamp_sets_dialog import StampSetsDialog
 from .tab_stamps import StampsTab
 from .widgets import ask_save, big_button, progress_window
@@ -41,7 +41,7 @@ class StampPlacementDialog(QDialog):
         self.btn_cancel = big_button("Закрыть" if owner is None else "Отмена", self.reject)
         footer.addWidget(self.btn_cancel)
         footer.addStretch()
-        self.btn_export = big_button("Сохранить копию…", self.export_copy, primary=owner is None)
+        self.btn_export = big_button("Сохранить копию…", self.export_copy, primary=owner is None, tip=RESULT_HINT)
         footer.addWidget(self.btn_export)
         self.btn_apply = big_button("Применить", self.apply, primary=True,
                                     tip="Включить расстановку в обычное сохранение PDF этого инструмента")
@@ -83,7 +83,7 @@ class StampPlacementDialog(QDialog):
         if self.target is None and self.tab.path and self.tab.path != self._display_path:
             self._display_path = self.tab.path
             self.setWindowTitle(f"Расстановка штампов — {file_label(self.tab.path)}")
-            self.status.setText("Расставьте штампы и сохраните PDF в отдельный файл.")
+            self.status.setText("Расставьте штампы и сохраните копию документа.")
         ready = self.tab.doc is not None and not self.tab.has_pending
         self.btn_export.setEnabled(self.tab.can_export)
         existing = self.owner is not None and stamp_output.count_for_screen(self.owner)
@@ -109,23 +109,21 @@ class StampPlacementDialog(QDialog):
             return False
         source = self.target.source if self.target else self.tab.path
         suffix = "со_штампами" if self.tab.placements else "без_штампов"
-        out = out or ask_save(self, safe_output_path(source, suffix))
+        out = out or ask_save(self, safe_output_path(source, suffix), RESULT_FILTER)
         if not out:
             return False
         try:
             if self.target:
                 self.target.check_files()
-            with progress_window(self, "Сохраняем PDF со штампами…") as job:
-                job.run(stamps.apply_stamps, self.tab.path, out, tuple(self.tab.placements),
-                        expected_stamp=self.tab.stamp, protected_inputs=self.protected_inputs,
-                        before_publish=self.target.check_files if self.target else None)
+            self.tab.write_result(out, protected_inputs=self.protected_inputs,
+                                  before_publish=self.target.check_files if self.target else None,
+                                  mark_clean=self.owner is None)
         except Cancelled:
             return False
         except (OSError, PdfError) as exc:
             self.status.setText(human_error(exc))
             return False
         self.status.setText(f"Копия сохранена · {os.path.basename(out)}")
-        self.tab.record_export(mark_clean=self.owner is None)
         return True
 
     def reject(self):

@@ -126,8 +126,8 @@ def _describe(tab, mode):
     elif isinstance(tab, ImageTab) and tab.doc is not None:
         return make_target("image", [(tab.path, tab.doc.source_stamp)], tab.spin.value() - 1, extra=(tab.img_path,))
     elif isinstance(tab, FragmentTab) and tab.dst is not None:
-        donors = [tab.src_path, *(pl.src_path for pl in tab.placed)]
-        return make_target("fragment", [(tab.dst_path, tab.dst.source_stamp)], tab.sp_dst.value() - 1, extra=donors)
+        return make_target("fragment", [(tab.dst_path, tab.dst.source_stamp)], tab.sp_dst.value() - 1,
+                           extra=tab.export_inputs())
     elif isinstance(tab, SignTab) and tab.rec is not None:
         files = [(tab.rec_path, tab.rec.source_stamp)]
         if tab.acts is not None:

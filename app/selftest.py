@@ -82,7 +82,7 @@ def run(out_dir: str) -> int:
         elif sys.platform.startswith("win"):
             assert fam.startswith("Segoe UI") or fam == "Inter", fam
         icons = [n for n in ("pen-tool", "eraser", "brush", "layers", "scissors", "image", "files", "save", "circle-help",
-                             "chevron-up", "chevron-down", "stamp")
+                             "chevron-up", "chevron-down", "stamp", "pipette", "arrow-left-right")
                  if style.icon(n).isNull()]
         assert not icons, f"не загрузились иконки: {icons}"
         assert os.path.isfile(style.asset("icons", "app-logo.png")), "нет логотипа"
@@ -135,6 +135,33 @@ def run(out_dir: str) -> int:
         assert templates.get(t.name) is not None
         return "ok"
     check("операции с PDF", core)
+
+    def image_formats():
+        import pymupdf
+        from PIL import Image
+        from .core import fragment, image_export, retouch
+        from .core.pdfutil import NRect
+        ink = (22, 52, 189, 128)
+        stroke = retouch.Stroke(retouch.PAINT, .01, ((.50, .50),), ink)
+        area = NRect(.4, .45, .6, .55)
+        placement = fragment.Placement(acts, 0, area, 1, area, retouch=(stroke,))
+        for ext in ("png", "tif", "jpg"):
+            path = os.path.join(work, "Фрагмент." + ext)
+            image_export.save_fragment(placement.png(), path)
+            with Image.open(path) as image:
+                mid = image.getpixel((image.width // 2, image.height // 2))
+                if ext == "jpg":
+                    assert image.mode == "RGB" and mid[2] > mid[0], mid
+                else:
+                    assert mid == ink and image.getpixel((0, 0))[3] == 0, mid
+        result = os.path.join(work, "Все страницы.tif")
+        image_export.save_pages(acts, result, 0)
+        with Image.open(result) as image, pymupdf.open(acts) as doc:
+            assert image.n_frames == len(doc)
+            image.seek(2)
+            image.load()
+        return "PNG, TIFF, JPEG"
+    check("кисть, прозрачность и экспорт изображений", image_formats)
 
     def text_editor():
         import pymupdf

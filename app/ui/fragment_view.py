@@ -21,6 +21,20 @@ class FragmentPageView(PageView):
         self.setToolTip(hint)
         self.setAccessibleDescription(hint)
 
+    def view_position(self):
+        if self._auto_fit:
+            return None
+        return self.transform(), self.mapToScene(self.viewport().rect().center())
+
+    def restore_position(self, position):
+        if position is None:
+            self.fit()
+            return
+        transform, center = position
+        self._auto_fit = False
+        self.setTransform(transform)
+        self.centerOn(center)
+
     def keyPressEvent(self, event):
         key, modifiers = event.key(), event.modifiers() & ~Qt.KeypadModifier
         if (self.source and self.page_item and self.box is None and not modifiers

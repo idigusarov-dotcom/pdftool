@@ -107,9 +107,24 @@ def with_ext(path: str, flt: str) -> str:
 
 
 def ask_save(parent: QWidget, suggested: str, flt="PDF (*.pdf)") -> str:
+    import os
+    import re
     from .infra import remember_dir
-    p, _ = QFileDialog.getSaveFileName(parent, "Сохранить как", suggested, flt)
-    p = with_ext(p, flt)
+    multiple = ";;" in flt
+    path, selected = QFileDialog.getSaveFileName(parent, "Сохранить как", suggested, flt)
+    if not path:
+        return ""
+    chosen = selected or flt.split(";;")[0]
+    p = with_ext(path, chosen)
+    if multiple and os.path.basename(path) == os.path.basename(suggested):
+        # Некоторые системные диалоги не обновляют расширение при смене фильтра.
+        ext = re.search(r"\*(\.\w+)", chosen)
+        if ext:
+            p = os.path.splitext(path)[0] + ext.group(1)
+    if multiple and p != path and os.path.exists(p):
+        if QMessageBox.question(parent, "Заменить файл?", f"Файл «{os.path.basename(p)}» уже существует. Заменить?",
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return ""
     remember_dir(p)
     return p
 

@@ -209,6 +209,11 @@ def _flatten(rgb: np.ndarray):
     lo, hi = float(np.percentile(lum_s, 5)), float(np.percentile(lum_s, 95))
     if hi >= PHOTO_DARK and (hi - lo) / max(hi, 1.0) <= PHOTO_UNEVEN:
         return rgb, None
+    # У плотного оттиска на белом листе модель может принять заливку за тень
+    # и предсказать фон намного ярче белого. Как и в _paper_ref, для оценки
+    # бумаги достаточно десятой части рамки. Сохраняем исходные цвета PDF.
+    if hi > 255 * (1 + PHOTO_UNEVEN) and np.mean((rgb == 255).all(-1)) >= 0.1:
+        return rgb, None
     bg = _upscale(small, *rgb.shape[:2])
     flat = np.clip(rgb.astype(np.float32) / bg * PAPER_TARGET, 0, 255).astype(np.uint8)
     # шум матрицы усиливается вместе с бумагой (в тёмном углу — в несколько раз). Не размываем: буквы бланка
@@ -268,17 +273,20 @@ def _ink_alpha_core(rgb: np.ndarray, mode: str, sensitivity: float, gate=None) -
         hsv = _rgb_to_hsv_cv(rgb)
         smin = 40 - 30 * sens
         sat = np.clip((hsv[..., 1] - smin) / 40.0, 0, 1)
-        ph = float(_rgb_to_hsv_cv(np.array([[paper_c]], np.uint8))[0, 0, 0])
+        ph, p_s, _ = _rgb_to_hsv_cv(np.array([[paper_c]], np.uint8))[0, 0]
         hd = np.minimum(np.abs(hsv[..., 0] - ph), 180.0 - np.abs(hsv[..., 0] - ph))
         # красная ручка на жёлтом: разница тона ~20; бумага и коричневая кайма текста — около 0
         hue_sep = np.clip((hd - 8.0) / 14.0, 0, 1)
-        if gate is not None:
-            # снимок после выравнивания: бумага почти серая, её «тон» — случайный (бывает и красным);
-            # сравнение по тону тогда ничего не значит, отличаем по насыщенности
-            p_s = float(_rgb_to_hsv_cv(np.array([[paper_c]], np.uint8))[0, 0, 1])
-            hue_sep = np.maximum(hue_sep, float(np.clip((20.0 - p_s) / 10.0, 0, 1)))
+        # У белой и серой бумаги тон не определён. В HSV он может совпасть с красным штампом.
+        hue_sep = np.maximum(hue_sep, float(np.clip((20.0 - p_s) / 10.0, 0, 1)))
         a = (sat * np.maximum(dark, chroma) * hue_sep * g).astype(np.float32)
-        return _strip_printed_letters(_strip_form_lines(a), gate is not None)
+        cleaned = _strip_printed_letters(_strip_form_lines(a), gate is not None)
+        if gate is None and p_s < 20:
+            # На нейтральной бумаге фильтр бланка нужен для серых линий и букв.
+            # Сохраняем цветные надписи, рамку и горизонтальные участки дуг оттиска.
+            # Размах каналов отделяет их от шума около чёрных букв.
+            return np.where(_x.max(-1) - mn >= 40, a, cleaned)
+        return cleaned
     # чёрная / любая: темнее бумаги; плюс отличие цвета — карандаш на жёлтом фоне
     margin = 34 - 18 * sens
     a = np.clip((paper_v - margin - mn) / 40.0, 0, 1) * g

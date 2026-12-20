@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
+from . import image_export
 from .intake import opened_from
 from .pdfutil import PdfError, check_output_path, file_stamp, open_pdf, same_file
 
@@ -253,7 +254,7 @@ class Draft:
             raise
         removed.unlink()
 
-    def _check_export(self, out):
+    def check_export(self, out):
         check_output_path(os.fspath(out), (self.pdf, self.original, *self.sources))
         target = Path(out)
         root = self.folder.parent.resolve()
@@ -261,18 +262,23 @@ class Draft:
         # os.replace меняет саму ссылку в каталоге, даже когда её цель лежит снаружи.
         if (target.resolve().is_relative_to(root) or
                 any(same_file(path, root) for path in (parent, *parent.parents))):
-            raise PdfError("Сохраните итоговый PDF за пределами папки черновиков.")
+            raise PdfError("Сохраните результат за пределами папки черновиков.")
 
     def export(self, out: str, progress=None):
-        self._current_data()
-        self._check_export(out)
+        def verify():
+            self._current_data()
+            self.check_export(out)
+
+        verify()
+        if image_export.output_format(out) != "PDF":
+            image_export.save_pages(self.pdf, out, self.page, progress=progress, before_publish=verify)
+            return
         with tempfile.NamedTemporaryFile(dir=Path(out).parent, delete=False) as f:
             tmp = Path(f.name)
         try:
             copy_pdf(self.pdf, tmp, progress)
             _verify_pdf(tmp)
-            self._current_data()
-            self._check_export(out)
+            verify()
             _publish(tmp, Path(out))
         finally:
             tmp.unlink(missing_ok=True)

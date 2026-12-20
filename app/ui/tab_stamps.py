@@ -9,10 +9,11 @@ from PySide6.QtGui import QKeySequence, QPainterPath, QPixmap, QShortcut, QTrans
 from PySide6.QtWidgets import (QBoxLayout, QCheckBox, QComboBox, QFrame, QGraphicsPixmapItem, QGraphicsRectItem, QHBoxLayout,
                                QLabel, QLineEdit, QScrollArea, QSizePolicy, QSpinBox, QVBoxLayout, QWidget)
 
-from ..core import pages, stamp_sets, stamps
+from ..core import image_export, pages, stamp_sets, stamps
 from ..core.intake import file_label, is_image
 from ..core.pdfutil import Cancelled, NRect, PdfError, file_stamp, safe_output_path
 from .chrome import DropZone, ScreenHeader
+from .export_formats import RESULT_FILTER, RESULT_HINT, result_pdf
 from .infra import UndoMixin, confirm_discard
 from .stamp_library import StampPickerDialog
 from .stamp_sets_dialog import StampSetsDialog
@@ -186,7 +187,7 @@ class StampsTab(QWidget, UndoMixin):
         self.work_scroll.setWidget(body)
         outer.addWidget(self.work_scroll, 1)
         self.header = ScreenHeader("Штампы", "Выберите штамп из библиотеки и укажите, где его поставить.",
-                                   ["Откройте файл", "Поставьте штампы", "Сохраните PDF"])
+                                   ["Откройте файл", "Поставьте штампы", "Сохраните результат"])
         layout.addWidget(self.header)
         self.dz = DropZone("Открыть документ", "Нажмите или перетащите PDF")
         self.dz.clicked.connect(lambda: self.open())
@@ -258,7 +259,7 @@ class StampsTab(QWidget, UndoMixin):
         self.repeat = QCheckBox("Повторять")
         self.repeat.setAccessibleName("Повторять штамп")
         self.repeat.setToolTip("После вставки оставлять штамп для следующего места или страницы. "
-                               "В PDF попадут только поставленные оттиски. Esc завершает повтор.")
+                               "В результат попадут только поставленные оттиски. Esc завершает повтор.")
         self.repeat.toggled.connect(self._repeat_toggled)
         actions.addWidget(self.repeat)
         self.btn_place = big_button("Поставить", self.place, icon_name="stamp")
@@ -282,7 +283,7 @@ class StampsTab(QWidget, UndoMixin):
         footer.addWidget(self.btn_undo)
         footer.addWidget(self.btn_redo)
         footer.addStretch(1)
-        self.btn_save = big_button("Сохранить PDF…", self.save, primary=True, icon_name="save")
+        self.btn_save = big_button("Сохранить…", self.save, primary=True, icon_name="save")
         footer.addWidget(self.btn_save)
         outer.addLayout(footer)
         if draft_mode:
@@ -447,7 +448,7 @@ class StampsTab(QWidget, UndoMixin):
         self._fit_toolbars()
         self.btn_save.setEnabled(self.can_export)
         save_hint = ("Нажмите «Поставить» или снимите предпросмотр кнопкой с корзиной." if self.has_pending
-                     else "Сохранить документ со всеми поставленными штампами")
+                     else "Сохранить документ с поставленными штампами. " + RESULT_HINT)
         self.btn_save.setToolTip(save_hint)
         self.btn_save.setAccessibleDescription(save_hint)
         self.btn_remove.setEnabled(active or self._pending is not None)
@@ -713,21 +714,30 @@ class StampsTab(QWidget, UndoMixin):
         if self.draft_mode or not self.can_export:
             return False
         suffix = "со_штампами" if self.placements else "без_штампов"
-        out = out or ask_save(self, safe_output_path(self.path, suffix))
+        out = out or ask_save(self, safe_output_path(self.path, suffix), RESULT_FILTER)
         if not out:
             return False
         try:
-            with progress_window(self, "Ставим штампы…") as job:
-                job.run(stamps.apply_stamps, self.path, out, tuple(self.placements), expected_stamp=self.stamp)
+            self.write_result(out)
         except Cancelled:
             return False
         except Exception as exc:
             error(self, str(exc))
             return False
-        self.record_export()
-        info(self, f"Сохранён {os.path.basename(out)}. Штампов: {len(self.placements)}.",
+        page_only = image_export.output_format(out) in ("PNG", "JPEG")
+        detail = f"Страница {self.number + 1}" if page_only else f"Штампов: {len(self.placements)}"
+        info(self, f"Сохранён {os.path.basename(out)}. {detail}.",
              action=("Открыть папку", lambda: open_folder(out)))
         return True
+
+    def write_result(self, out, *, protected_inputs=(), before_publish=None, mark_clean=True):
+        inputs = (self.path, *protected_inputs)
+        with result_pdf(self, out, self.number, inputs, before_publish=before_publish) as path:
+            with progress_window(self, "Ставим штампы…") as job:
+                job.run(stamps.apply_stamps, self.path, path, tuple(self.placements), expected_stamp=self.stamp,
+                        protected_inputs=protected_inputs, before_publish=before_publish)
+        if image_export.output_format(out) in ("PDF", "TIFF") or len(self.doc) == 1:
+            self.record_export(mark_clean=mark_clean)
 
     def accept_files(self, paths):
         # При совместном перетаскивании сначала открываем назначение, затем
@@ -776,6 +786,6 @@ class StampsTab(QWidget, UndoMixin):
             Step(self.view, "Место и размер", "Двигайте штамп мышью или стрелками. Потяните за синий угол рамки, чтобы изменить размер."),
             Step(self.where, "Страницы", "Поставьте штамп на текущую страницу, диапазон или весь документ."),
             Step(self.btn_place, "Поставить", "Включите «Повторять», чтобы ставить один штамп в нескольких местах. "
-                 "Enter на странице ставит оттиск, Esc завершает повтор. Сохраните готовые оттиски в PDF."),
-            Step(self.btn_save, "Сохранить", "Запишите результат в новый PDF."),
+                 "Enter на странице ставит оттиск, Esc завершает повтор."),
+            Step(self.btn_save, "Сохранить", RESULT_HINT),
         ]

@@ -145,6 +145,6 @@ class HomePage(PdfDropFrame):
                           "Штамп из «Вырезать и перенести» тоже появится здесь.",
                           prepare=lambda: self.more.set_expanded(True)))
         steps.append(Step(self.cards["sort"], "Все инструменты",
-                          "Здесь остальные инструменты. Они же — в левой панели под «Ещё инструменты».",
+                          "Здесь остальные инструменты. В левой панели «Вырезать и перенести» видно сразу.",
                           prepare=lambda: self.more.set_expanded(True)))
         return steps
