@@ -203,6 +203,7 @@ jobs:
             tests/test_platform.py::test_preview_extract_and_save_current_pages \
             tests/test_retouch_paint.py \
             tests/test_fragment_directions.py \
+            tests/test_retouch_zoom.py \
             tests/test_retouch.py::test_pinch_in_retouch_dialog \
             tests/test_fragment_workspace.py::test_compact_transfer_keeps_placement_and_opens_written_file \
             tests/test_fragment_compact_actions.py::test_transfer_actions_stay_visible_with_first_run_tour \

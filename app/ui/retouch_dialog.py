@@ -6,11 +6,11 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from math import floor
+from math import floor, isfinite
 
 import numpy as np
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut, QTransform
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QColorDialog, QDialog, QGraphicsEllipseItem,
                                QGraphicsPixmapItem, QLayout, QSpinBox,
                                QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel, QPushButton, QSlider,
@@ -101,12 +101,16 @@ class RetouchView(QGraphicsView):
     strokeEnded = Signal()
     brushWheel = Signal(int)
     scaleChanged = Signal(float)
+    pinchChanged = Signal(bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setScene(QGraphicsScene(self))
         self.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
-        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+        # Все инструменты обрабатываются самим видом. Сцене не нужно строить
+        # маску прозрачности каждой картинки для поиска объекта под мышью.
+        self.setInteractive(False)
+        self.setTransformationAnchor(QGraphicsView.NoAnchor)
         self.setBackgroundBrush(QColor(style.colors()["page"]))
         self.setMouseTracking(True)
         self.viewport().setCursor(Qt.BlankCursor)
@@ -115,6 +119,12 @@ class RetouchView(QGraphicsView):
         self._drawing = False
         self._pan = None
         self._auto_fit = True
+        self._fit_scale = 1.0
+        self._pinch_anchor = None
+        self._ignore_momentum = False
+        self._frame = QTimer(self, interval=16, timerType=Qt.PreciseTimer, timeout=self._flush_pinch)
+        # Конец жеста может не прийти, например при смене активного окна.
+        self._idle = QTimer(self, singleShot=True, interval=140, timeout=self.finish_pinch)
         self.radius = BRUSH_DEFAULT / 2
         self.picking = False
         self.cursor_item.hide()
@@ -141,20 +151,113 @@ class RetouchView(QGraphicsView):
         r = self.scene().sceneRect()
         if r.isEmpty():
             return
+        self.finish_pinch()
         self._auto_fit = True
-        self.resetTransform()
-        self.fitInView(r.adjusted(-8, -8, 8, 8), Qt.KeepAspectRatio)
-        if self.transform().m11() > 16:
-            self.resetTransform()
-            self.scale(16, 16)
-        self.scaleChanged.emit(self.transform().m11())
+        self.setSceneRect(QRectF())   # снова используем границы исходного изображения
+        size = self.maximumViewportSize()
+        self._fit_scale = min(16.0, max(1, size.width() - 4) / (r.width() + 16),
+                              max(1, size.height() - 4) / (r.height() + 16))
+        self.setTransform(QTransform.fromScale(self._fit_scale, self._fit_scale))
+        self.centerOn(r.center())
+        self.scaleChanged.emit(self._fit_scale)
 
-    def zoom(self, f: float):
+    def _anchor(self, pos):
+        # Если жест начался на полях, изображение не должно уехать за край окна.
+        point = self.viewportTransform().inverted()[0].map(pos)
+        r = self.scene().sceneRect()
+        point = QPointF(max(r.left(), min(point.x(), r.right())),
+                        max(r.top(), min(point.y(), r.bottom())))
+        return point, self.viewportTransform().map(point), pos
+
+    def _bounded(self, scale):
+        # У больших сканов начальный масштаб может быть меньше обычного минимума.
+        return max(min(.1, self._fit_scale), min(scale, 16.0))
+
+    def _apply_zoom(self, scale, anchor):
+        if scale == self.transform().m11():
+            return
         self._auto_fit = False
-        cur = self.transform().m11()
-        f = max(0.1 / cur, min(f, 16 / cur))
-        self.scale(f, f)
-        self.scaleChanged.emit(self.transform().m11())
+        point, pos, cursor = anchor
+        # Даже у узкого фрагмента нужна свобода перемещения по обеим осям.
+        # Расширяем только область прокрутки, размеры самого штампа прежние.
+        width, height = self.viewport().width() / scale, self.viewport().height() / scale
+        dx, dy = width / 2, height / 2
+        area = self.scene().sceneRect().adjusted(-dx, -dy, dx, dy)
+        # При сильном уменьшении у края точка может оказаться дальше половины
+        # окна от центра. Оставляем место и для этого положения.
+        visible = QRectF(point.x() - pos.x() / scale, point.y() - pos.y() / scale, width, height)
+        self.setSceneRect(area.united(visible))
+        # Полосы прокрутки принимают целые пиксели. Дробную часть оставляем в
+        # матрице, иначе при множестве малых шагов точка ползёт по экрану.
+        offset = point * scale - pos
+        scroll = offset.toPoint()
+        self.setTransform(QTransform(scale, 0, 0, scale, scroll.x() - offset.x(), scroll.y() - offset.y()))
+        self.horizontalScrollBar().setValue(scroll.x())
+        self.verticalScrollBar().setValue(scroll.y())
+        if self.cursor_item.isVisible():
+            self.place_cursor(self.viewportTransform().inverted()[0].map(cursor))
+        self.scaleChanged.emit(scale)
+
+    def zoom(self, f: float, pos=None):
+        self.finish_pinch()
+        if pos is None and self.cursor_item.isVisible():
+            pos = self.viewportTransform().map(self.cursor_item.rect().center())
+        if pos is None:
+            pos = QRectF(self.viewport().rect()).center()
+        self._apply_zoom(self._bounded(self.transform().m11() * f), self._anchor(pos))
+
+    def _pinch(self, e):
+        factor = 1.0 + e.value()
+        if not isfinite(factor) or factor <= 0 or factor == 1:
+            return
+        if self._pinch_anchor is None:
+            if self._bounded(self.transform().m11() * factor) == self.transform().m11():
+                return
+            # Cocoa передаёт позицию относительно окна, а рисуем в viewport.
+            pos = self.viewport().mapFromGlobal(e.globalPosition())
+            self._ignore_momentum = True
+            if self._drawing:
+                self._drawing = False
+                self.strokeEnded.emit()
+            self._pinch_anchor = self._anchor(pos)
+            self._target_scale = self.transform().m11()
+            # Кадр меняется целиком. Копировать старое изображение при каждом
+            # сдвиге полос прокрутки особенно дорого на дисплеях Retina.
+            self.setViewportUpdateMode(QGraphicsView.FullViewportUpdate)
+            self.pinchChanged.emit(True)
+        self._target_scale = self._bounded(self._target_scale * factor)
+        # Не теряем приращений трекпада, но пересчитываем вид один раз за кадр.
+        # Первый шаг показываем сразу, последний применяем при отпускании пальцев.
+        if not self._frame.isActive():
+            self._flush_pinch()
+            self._frame.start()
+        self._idle.start()
+
+    def _flush_pinch(self):
+        if self._pinch_anchor is not None:
+            self._apply_zoom(self._target_scale, self._pinch_anchor)
+
+    @property
+    def pinching(self):
+        return self._pinch_anchor is not None
+
+    def finish_pinch(self):
+        if self._pinch_anchor is not None:
+            self._frame.stop()
+            self._idle.stop()
+            self._flush_pinch()
+            self._pinch_anchor = None
+            self.setViewportUpdateMode(QGraphicsView.MinimalViewportUpdate)
+            self.pinchChanged.emit(False)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        if self._auto_fit:
+            self.fit()
+
+    def hideEvent(self, e):
+        self.finish_pinch()
+        super().hideEvent(e)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -162,28 +265,46 @@ class RetouchView(QGraphicsView):
             self.fit()
 
     def viewportEvent(self, e):
-        if e.type() == QEvent.NativeGesture and e.gestureType() == Qt.ZoomNativeGesture:
-            self.zoom(1.0 + e.value())
+        if e.type() == QEvent.NativeGesture:
+            kind = e.gestureType()
+            if kind == Qt.ZoomNativeGesture:
+                self._pinch(e)
+            elif kind in (Qt.BeginNativeGesture, Qt.EndNativeGesture):
+                self.finish_pinch()
+            else:
+                return super().viewportEvent(e)
             e.accept()
             return True
         return super().viewportEvent(e)
 
     def wheelEvent(self, e):
         mods = e.modifiers()
-        if mods & Qt.ControlModifier:
-            self.zoom(1.15 if e.angleDelta().y() > 0 else 1 / 1.15)
+        if e.phase() in (Qt.ScrollBegin, Qt.ScrollUpdate, Qt.NoScrollPhase) and not self.pinching:
+            self._ignore_momentum = False
+        if self.pinching or (self._ignore_momentum and e.phase() == Qt.ScrollMomentum):
+            # Остаточная прокрутка трекпада не должна сдвинуть точку жеста.
+            e.accept()
+        elif mods & Qt.ControlModifier:
+            steps = e.pixelDelta().y() or e.angleDelta().y()
+            if steps:
+                self.zoom(1.15 ** max(-4., min(4., steps / 120)), e.position())
             e.accept()
         elif mods & Qt.AltModifier:
-            self.brushWheel.emit(1 if (e.angleDelta().y() or e.angleDelta().x()) > 0 else -1)
+            delta = e.angleDelta().y() or e.angleDelta().x()
+            if delta:
+                self.brushWheel.emit(1 if delta > 0 else -1)
             e.accept()
         else:
             super().wheelEvent(e)
+            if self.cursor_item.isVisible():
+                self.place_cursor(self._scene_point(e))
 
     def _scene_point(self, e):
         # Учитываем прокрутку и дробные координаты мыши (HiDPI) до выбора пикселя.
         return self.viewportTransform().inverted()[0].map(e.position())
 
     def mousePressEvent(self, e):
+        self.finish_pinch()
         if e.button() in (Qt.MiddleButton, Qt.RightButton):
             self._pan = e.position()
             self.cursor_item.hide()
@@ -328,7 +449,8 @@ class RetouchDialog(QDialog):
 
         self.view = RetouchView()
         sc = self.view.scene()
-        self.bg_item = QGraphicsPixmapItem(np_to_pixmap(checker(h, w, style.is_dark())))
+        self._checker = np_to_pixmap(checker(h, w, style.is_dark()))
+        self.bg_item = QGraphicsPixmapItem(self._checker)
         self.orig_item = QGraphicsPixmapItem(np_to_pixmap(self.crop))
         self.orig_item.setOpacity(0.28)
         self.orig_item.setVisible(False)
@@ -343,6 +465,7 @@ class RetouchDialog(QDialog):
         self.view.strokeEnded.connect(self._end)
         self.view.brushWheel.connect(lambda d: self.sl_size.setValue(self.sl_size.value() + d))
         self.view.scaleChanged.connect(self._scale_changed)
+        self.view.pinchChanged.connect(self._pinch_changed)
         lay.addWidget(self.view, 1)
 
         status = QHBoxLayout()
@@ -530,9 +653,38 @@ class RetouchDialog(QDialog):
             self._select_color(color)
 
     def _scale_changed(self, factor):
-        self.lbl_zoom.setText(f"{factor:.0%}")
-        for item in (self.res_item, self.orig_item):
-            item.setTransformationMode(Qt.FastTransformation if factor > 1 else Qt.SmoothTransformation)
+        text = f"{factor:.0%}"
+        if self.lbl_zoom.text() != text:
+            self.lbl_zoom.setText(text)
+        if not self.view.pinching:
+            for item in (self.res_item, self.orig_item):
+                item.setTransformationMode(Qt.FastTransformation if factor > 1 else Qt.SmoothTransformation)
+
+    def _pinch_changed(self, active):
+        # Во время жеста двигаем одну непрозрачную картинку. На Retina это
+        # избавляет от повторного смешивания трёх слоёв на каждом кадре.
+        if active:
+            for item in (self.bg_item, self.orig_item, self.res_item):
+                item.setTransformationMode(Qt.FastTransformation)
+            # У очень больших сканов не выделяем ещё одну полную копию (>48 МБ).
+            if self._checker.width() * self._checker.height() > 12_000_000:
+                return
+            preview = self._checker.copy()
+            with QPainter(preview) as painter:
+                if self.orig_item.isVisible():
+                    painter.setOpacity(self.orig_item.opacity())
+                    painter.drawPixmap(0, 0, self.orig_item.pixmap())
+                painter.setOpacity(1.0)
+                painter.drawPixmap(0, 0, self.res_item.pixmap())
+            self.bg_item.setPixmap(preview)
+            self.orig_item.hide()
+            self.res_item.hide()
+        else:
+            self.bg_item.setPixmap(self._checker)
+            self.bg_item.setTransformationMode(Qt.SmoothTransformation)
+            self.orig_item.setVisible(self.chk_orig.isChecked())
+            self.res_item.show()
+            self._scale_changed(self.view.transform().m11())
 
     def _size_changed(self, v):
         self.view.radius = v / 2
@@ -541,6 +693,7 @@ class RetouchDialog(QDialog):
             self.view.place_cursor(c)
 
     def _show_orig(self, on):
+        self.view.finish_pinch()
         self.orig_item.setVisible(on)
 
     # ---------- правки ----------
@@ -622,6 +775,7 @@ class RetouchDialog(QDialog):
         return self._result
 
     def _render(self, live: bool = False):
+        self.view.finish_pinch()
         self.res_item.setPixmap(np_to_pixmap(self.composed(live)))
         n = len(self.strokes())
         self.lbl_count.setText(f"Ручных правок: {n}" if n else "Без ручных правок")
@@ -629,7 +783,3 @@ class RetouchDialog(QDialog):
         self.btn_redo.setEnabled(self.pos < len(self.hist) - 1)
         self.btn_reset.setEnabled(bool(n))
         self.btn_clean.setEnabled(any(s.op == rt.RESTORE for s in self.strokes()))
-
-    def showEvent(self, e):
-        super().showEvent(e)
-        self.view.fit()
