@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (QBoxLayout, QButtonGroup, QCheckBox, QColorDialog
 from ..core import ocr
 from ..core import textedit as editor
 from ..core.intake import file_label
-from ..core.pdfutil import Cancelled, PdfError, human_error, page_derotation, safe_output_path
+from ..core.pdfutil import Cancelled, NRect, PdfError, human_error, page_derotation, safe_output_path
 from . import stamp_output, style
 from .stamp_overlay import StampOverlay
 from .stamp_target import text_layout
@@ -34,6 +34,8 @@ MODES = {
     "scan": ("Исправить скан", "Обведите текст на скане. Участок закрасится цветом бумаги вокруг него. "
              "«Взять цвет» копирует ручку или маркер, «Рисовать» проводит линию этим цветом."),
     "field": ("Заполнить поле", "Щёлкните по полю PDF-формы. Tab — следующее поле, Enter — заполнить."),
+    "retouch": ("Рисовать и стирать", "Обведите участок страницы. В нём можно рисовать и стирать цветом бумаги. "
+                "Закрашенное содержимое остаётся в PDF."),
 }
 
 EDIT_KEYS = "Enter — применить, Esc — отмена, Tab — применить и перейти к следующей строке."
@@ -764,10 +766,10 @@ class TextTab(QWidget, UndoMixin):
         layout.setContentsMargins(24, 18, 24, 16)
         if fixed_document:
             layout.setContentsMargins(8, 4, 8, 4)
-        self.header = ScreenHeader("Текст", "Редактируйте текст на странице, исправляйте сканы и заполняйте формы.",
+        self.header = ScreenHeader("Текст", "Правьте текст, рисуйте и стирайте на странице или заполняйте формы.",
                                    ["Откройте файл", "Внесите правки", "Сохраните копию"])
         layout.addWidget(self.header)
-        self.start = FileStartPanel("Откройте документ", "Перетащите PDF, Word или картинку для правки текста",
+        self.start = FileStartPanel("Откройте документ", "Перетащите PDF, Word или картинку для правки текста и рисунков",
                                    "Выбрать файл…", lambda: self.open(ask_open_pdf(self)))
         self.start.files.connect(self.accept_files)
         layout.addWidget(self.start, 1)
@@ -963,7 +965,7 @@ class TextTab(QWidget, UndoMixin):
             self.source = self.doc.tobytes()
         additions = [replace(edit, page_rotation=self.doc[edit.page].rotation) for edit in additions]
         self.set_state(self.edits + additions)
-        self.commit("правка текста")
+        self.commit("рисование и ластик" if additions and additions[0].mode == "retouch" else "правка текста")
         self.refresh_steps()
 
     def rotate_current(self, deg):
@@ -1051,6 +1053,9 @@ class TextTab(QWidget, UndoMixin):
                        self.btn_save, self.page_num):
             widget.setEnabled(ready)
         key = self.mode.currentData()
+        if self.view.mode != key:
+            self.view.start = self.view.current = None
+            self.view.cancel_stroke()
         self.view.mode = key
         self.view.tool = self._scan_tool_key() if key == "scan" else "cover"
         self.scan_tools.setVisible(ready and key == "scan")
@@ -1062,7 +1067,7 @@ class TextTab(QWidget, UndoMixin):
             if key == "line":
                 self.view.targets = editor.spans(page)
                 if not self.view.targets:
-                    hint = "На этой странице нет текстового слоя. Выберите «Исправить скан» и обведите текст."
+                    hint = "Нет текстового слоя. Выберите «Исправить скан» или «Рисовать и стирать» и обведите участок."
             elif key == "field":
                 self.view.targets = [editor.Target(tuple(w.rect), w.field_name) for w in page.widgets() or ()]
                 if not self.view.targets:
@@ -1070,7 +1075,9 @@ class TextTab(QWidget, UndoMixin):
         self.hint.setText(hint if ready else "")
         self.view.outline()
         if ready:
-            self.view.mark([edit.text_rect or edit.target.rect for edit in self.edits if edit.page == self.number])
+            # Зелёная подсветка исказила бы оттенок бумаги после ретуши.
+            self.view.mark([edit.text_rect or edit.target.rect for edit in self.edits
+                            if edit.page == self.number and edit.mode != "retouch"])
         self.refresh_steps()
 
     def refresh_steps(self):
@@ -1182,6 +1189,9 @@ class TextTab(QWidget, UndoMixin):
         dlg.move(x, max(screen.top(), min(y, screen.bottom() - size.height())))
 
     def edit(self, target):
+        if self.view.mode == "retouch":
+            self._retouch(target)
+            return
         while target is not None:
             advance = 0
             try:
@@ -1196,6 +1206,26 @@ class TextTab(QWidget, UndoMixin):
             target = self.neighbour(target, advance) if advance else None
         self.view.current = None
         self.view.outline()
+
+    def _retouch(self, target):
+        from .retouch_dialog import RetouchDialog
+        page = self.view.page
+        area = NRect.from_points(seen_rect(target.rect, page), page.rect)
+        try:
+            dlg = RetouchDialog(self, self.doc, self.number, area, "page")
+            try:
+                if dlg.exec() != QDialog.Accepted or not dlg.strokes():
+                    return
+                patch = dlg.page_patch()
+                if patch is not None:
+                    rect, overlay = patch
+                    self.change([editor.Edit(self.number, "retouch", editor.Target(rect), "", overlay=overlay)])
+            finally:
+                dlg.deleteLater()
+        except Exception as exc:
+            error(self, human_error(exc))
+        finally:
+            self.view.outline()
 
     def neighbour(self, target, delta):
         """Следующая строка после правки: список строк перестроен, ищем по положению на экране."""
@@ -1374,7 +1404,7 @@ class TextTab(QWidget, UndoMixin):
                 Step(self.start.button, "Выбрать файл", "Откройте PDF для редактирования текста или скана."),
                 Step(self.dz, "Открыть PDF", "Выберите документ или перетащите его сюда."),
                 Step(self.mode, "Выбрать инструмент", "Щёлкните строку или поле формы. Для абзаца и скана обведите область. "
-                     "На скане можно взять цвет ручки или маркера и дорисовать линию."),
+                     "Чтобы дорисовать или стереть цветом бумаги, выберите «Рисовать и стирать» и обведите участок."),
                 Step(self.btn_pick, "Взять цвет штриха", "Щёлкните по ручке или маркеру на странице. "
                      "«Рисовать» проведёт линию этим цветом поверх бумаги."),
                 Step(self.thumbs, "Страницы", "Выберите страницу по миниатюре или введите её номер внизу."),

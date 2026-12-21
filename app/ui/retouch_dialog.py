@@ -359,19 +359,26 @@ class RetouchView(QGraphicsView):
 class RetouchDialog(QDialog):
     """strokes() после exec() == Accepted — новые правки (tuple[Stroke, ...])."""
 
-    def __init__(self, parent, src_doc, page: int, nrect, mode: str, sensitivity: float, keep_colors: bool,
+    def __init__(self, parent, src_doc, page: int, nrect, mode: str, sensitivity: float = .5, keep_colors: bool = True,
                  strokes=(), dpi: int = DLG_DPI):
         super().__init__(parent)
-        self.setWindowTitle("Доработать вручную")
+        self.page_mode = mode == "page"
+        self.setWindowTitle("Рисовать и стирать" if self.page_mode else "Доработать вручную")
         self.setObjectName("RetouchDialog")
         self.mode, self.keep = mode, keep_colors
-        self.auto, self.crop, self.box, self.page_px = fr.cut_parts(src_doc, page, nrect, mode, sensitivity,
-                                                                    keep_colors, dpi)
+        if self.page_mode:
+            from ..core.page_retouch import PageRenderer
+            self.renderer = PageRenderer(src_doc[page], nrect, dpi)
+        else:
+            parts = fr.cut_parts(src_doc, page, nrect, mode, sensitivity, keep_colors, dpi)
+            self.renderer = rt.Renderer(*parts, mode, keep_colors)
+        self.auto, self.crop = self.renderer.auto, self.renderer.crop
+        self.box, self.page_px = self.renderer.box, self.renderer.page_px
         h, w = self.auto.shape[:2]
         self.hist: list[tuple] = [tuple(strokes)]
         self.pos = 0
         self._cur: rt.Stroke | None = None
-        self.renderer = rt.Renderer(self.auto, self.crop, self.box, self.page_px, mode, keep_colors)
+        self.paper_color = None
         self._result = None
         self.paint_color = QColor("#1c30a0")
         self.sample: rt.BrushSample | None = None
@@ -397,6 +404,10 @@ class RetouchDialog(QDialog):
         tools.addStretch()
         self.btn_clean = big_button("Убрать жёлтые пятна", self.clean_yellow, icon_name="sparkles",
                                     tip="Удалить желтизну только в местах возврата чернил. Можно отменить.")
+        if self.page_mode:
+            self.btn_clean.hide()
+            self.btn_erase.setToolTip("Закрасить лишнее цветом бумаги (E)")
+            self.btn_restore.setToolTip("Снять мазки и вернуть исходное изображение участка (B)")
         tools.addWidget(self.btn_clean)
         lay.addLayout(tools)
 
@@ -409,7 +420,7 @@ class RetouchDialog(QDialog):
             field.setRange(BRUSH_MIN, BRUSH_MAX)
             field.setValue(BRUSH_DEFAULT)
             field.setAccessibleName("Диаметр кисти в пикселях")
-            field.setToolTip("Диаметр кисти в пикселях штампа. Клавиши [ и ] или Alt + колесо мыши")
+            field.setToolTip("Диаметр кисти в пикселях. Клавиши [ и ] или Alt + колесо мыши")
         self.sl_size.setMinimumWidth(75)
         self.sl_size.setMaximumWidth(260)
         self.sl_size.valueChanged.connect(self.sp_size.setValue)
@@ -419,7 +430,8 @@ class RetouchDialog(QDialog):
         size.addWidget(self.sp_size)
         size.addStretch(1)
         self.chk_orig = QCheckBox("Показать исходник")
-        self.chk_orig.setToolTip("Бледно показать скан под фрагментом, чтобы видеть, что можно вернуть (O)")
+        self.chk_orig.setToolTip("Сравнить с участком до правок (O)" if self.page_mode else
+                                 "Бледно показать скан под фрагментом, чтобы видеть, что можно вернуть (O)")
         self.chk_orig.toggled.connect(self._show_orig)
         size.addWidget(self.chk_orig)
         lay.addLayout(size)
@@ -485,19 +497,37 @@ class RetouchDialog(QDialog):
         colors.addWidget(self.sp_opacity)
         colors.addStretch(1)
         self.palette.addWidget(self.color_bar)
+        if self.page_mode:
+            self.paper_bar = QWidget()
+            row = QHBoxLayout(self.paper_bar)
+            row.setContentsMargins(0, 0, 0, 0)
+            self.paper_swatch = QLabel()
+            self.paper_label = QLabel()
+            self.btn_pick_paper = big_button("Взять с листа", self._tool_changed, icon_name="pipette",
+                                             tip="Щёлкнуть по чистому месту и взять цвет бумаги для ластика")
+            self.btn_pick_paper.setCheckable(True)
+            self.btn_auto_paper = big_button("Авто", self._auto_paper, icon_name="sparkles",
+                                             tip="Снова подбирать цвет по бумаге рядом с каждым мазком")
+            for widget in (self.paper_swatch, self.paper_label, self.btn_pick_paper, self.btn_auto_paper):
+                row.addWidget(widget)
+            row.addStretch()
+            self.palette.addWidget(self.paper_bar)
         self._cursor_colors = {t: cursor_color(t) for t in (rt.ERASE, rt.RESTORE)}
 
         self.view = RetouchView()
         sc = self.view.scene()
-        self._checker = np_to_pixmap(checker(h, w, style.is_dark()))
+        self._checker = np_to_pixmap(self.crop if self.page_mode else checker(h, w, style.is_dark()))
         self.bg_item = QGraphicsPixmapItem(self._checker)
-        self.orig_item = QGraphicsPixmapItem(np_to_pixmap(self.crop))
+        self.orig_item = QGraphicsPixmapItem(self._checker if self.page_mode else np_to_pixmap(self.crop))
         self.orig_item.setOpacity(0.28)
         self.orig_item.setVisible(False)
         self.res_item = QGraphicsPixmapItem()
         for it in (self.bg_item, self.orig_item, self.res_item):
             it.setTransformationMode(Qt.SmoothTransformation)
             sc.addItem(it)
+        if self.page_mode:
+            self.live_item = sc.addPixmap(QPixmap())
+            self.live_item.setZValue(1)
         sc.addItem(self.view.cursor_item)
         sc.setSceneRect(QRectF(0, 0, w, h))
         self.view.strokeStarted.connect(self._start)
@@ -541,6 +571,9 @@ class RetouchDialog(QDialog):
         self.btn_cancel = big_button("Отмена", self.reject, tip="Закрыть без изменений (Esc)")
         self.btn_ok = big_button("Готово", self.accept, primary=True, icon_name="check",
                                  tip="Применить правки к фрагменту")
+        if self.page_mode:
+            self.btn_reset.setToolTip("Убрать все мазки в этом окне")
+            self.btn_ok.setToolTip("Применить правки к странице")
         bottom.addWidget(self.btn_cancel)
         bottom.addWidget(self.btn_ok)
         lay.addLayout(bottom)
@@ -597,7 +630,7 @@ class RetouchDialog(QDialog):
         self._compact = compact
         self.btn_clean.setAccessibleName("Убрать жёлтые пятна")
         self.btn_clean.setText("" if compact else "Убрать жёлтые пятна")
-        self.btn_restore.setText("Вернуть" if compact else "Вернуть чернила")
+        self.btn_restore.setText("Вернуть" if compact or self.page_mode else "Вернуть чернила")
         self.btn_reset.setAccessibleName("Сбросить ручные правки")
         self.btn_reset.setText("" if compact else "Сбросить")
         self.lbl_zoom.setVisible(not compact)
@@ -618,6 +651,29 @@ class RetouchDialog(QDialog):
     def tool(self) -> str:
         return next(key for key, button in self._tools.items() if button.isChecked())
 
+    def _auto_paper(self):
+        self.paper_color = None
+        self.btn_pick_paper.setChecked(False)
+        self._tool_changed()
+
+    def _paper_options(self):
+        self.palette.setCurrentWidget(self.paper_bar)
+        self.view.picking = self.btn_pick_paper.isChecked()
+        self.paper_swatch.setVisible(self.paper_color is not None)
+        self.btn_auto_paper.setEnabled(self.view.picking or self.paper_color is not None)
+        if self.paper_color is None:
+            self.paper_label.setText("Бумага · авто")
+        else:
+            chip = QPixmap(18, 18)
+            chip.fill(self.paper_color)
+            self.paper_swatch.setPixmap(chip)
+            self.paper_label.setText(self.paper_color.name().upper())
+        if self.view.picking:
+            return "Щёлкните по чистой бумаге, чтобы взять цвет для ластика."
+        if self.paper_color is None:
+            return "Ластик подбирает цвет бумаги. Текст под ним остаётся в PDF."
+        return "Ластик закрашивает выбранным цветом. Текст остаётся в PDF."
+
     def _tool_changed(self):
         for b in self._tools.values():
             on = b.isChecked()
@@ -626,19 +682,27 @@ class RetouchDialog(QDialog):
             b.style().unpolish(b)
             b.style().polish(b)
         tool = self.tool()
-        self.palette.setCurrentWidget(self.picker_bar if tool == PICK else self.color_bar)
         self.view.sampling = tool == PICK and self.chk_sample.isChecked()
         self.view.picking = tool == PICK and not self.view.sampling
-        self.view.cursor_item.hide()
-        self.view.viewport().setCursor(Qt.CrossCursor if self.view.picking else Qt.BlankCursor)
-        self.hint.setText({
+        hint = {
             rt.ERASE: "Сотрите лишнее. Клетки показывают прозрачные участки.",
             rt.RESTORE: "Проведите по пропавшим штрихам. Жёлтые пятна можно убрать после возврата.",
             rt.PAINT: ("Щелчок переносит образец. Ведите кисть, чтобы повторять узор."
                        if self.sample else "Рисуйте по фрагменту. Для точной правки увеличьте изображение."),
             PICK: ("Задайте диаметр и щёлкните по участку с чернилами."
                    if self.view.sampling else "Щёлкните по штриху, чтобы взять цвет и вернуться к кисти."),
-        }[tool])
+        }[tool]
+        if self.page_mode and tool == rt.ERASE:
+            hint = self._paper_options()
+        else:
+            self.palette.setCurrentWidget(self.picker_bar if tool == PICK else self.color_bar)
+            if self.page_mode:
+                self.btn_pick_paper.setChecked(False)
+                if tool == rt.RESTORE:
+                    hint = "Проведите кистью, чтобы вернуть участок к виду до открытия этого окна."
+        self.view.cursor_item.hide()
+        self.view.viewport().setCursor(Qt.CrossCursor if self.view.picking else Qt.BlankCursor)
+        self.hint.setText(hint)
         self._update_cursor_color()
         self._update_sample_preview()
 
@@ -733,15 +797,15 @@ class RetouchDialog(QDialog):
                     painter.setOpacity(self.orig_item.opacity())
                     painter.drawPixmap(0, 0, self.orig_item.pixmap())
                 painter.setOpacity(1.0)
-                painter.drawPixmap(0, 0, self.res_item.pixmap())
+                if self.res_item.isVisible():
+                    painter.drawPixmap(0, 0, self.res_item.pixmap())
             self.bg_item.setPixmap(preview)
             self.orig_item.hide()
             self.res_item.hide()
         else:
             self.bg_item.setPixmap(self._checker)
             self.bg_item.setTransformationMode(Qt.SmoothTransformation)
-            self.orig_item.setVisible(self.chk_orig.isChecked())
-            self.res_item.show()
+            self._show_orig(self.chk_orig.isChecked())
             self._scale_changed(self.view.transform().m11())
 
     def _size_changed(self, v):
@@ -777,7 +841,8 @@ class RetouchDialog(QDialog):
 
     def _show_orig(self, on):
         self.view.finish_pinch()
-        self.orig_item.setVisible(on)
+        self.orig_item.setVisible(on and not self.page_mode)
+        self.res_item.setVisible(not (on and self.page_mode))
 
     # ---------- правки ----------
     def strokes(self) -> tuple:
@@ -813,7 +878,10 @@ class RetouchDialog(QDialog):
 
     def _pick_sample(self, x, y):
         diameter = self.sp_size.value()
-        sample = rt.sample_ink(self.composed(), x, y, diameter)
+        r = diameter // 2
+        left, top = max(0, x-r), max(0, y-r)
+        pixels = self.composed(area=np.s_[top:y+r+1, left:x+r+1])
+        sample = rt.sample_ink(pixels, x-left, y-top, diameter)
         # Не заполняем просветы штриха бумагой или удалённым печатным текстом.
         if sample is None and self.chk_orig.isChecked():
             sample = rt.sample_original(self.crop, self.mode, x, y, diameter)
@@ -834,11 +902,18 @@ class RetouchDialog(QDialog):
         h, w = self.auto.shape[:2]
         if not (0 <= x < w and 0 <= y < h):
             return
+        if self.page_mode and self.btn_pick_paper.isChecked():
+            # Медиана небольшой окрестности подавляет единичные точки и шум сканера.
+            area = self.composed(area=np.s_[max(0, y-2):y+3, max(0, x-2):x+3])
+            self.paper_color = QColor(*map(int, np.median(area[..., :3], axis=(0, 1))))
+            self.btn_pick_paper.setChecked(False)
+            self._tool_changed()
+            return
         if self.tool() == PICK:
             if self.view.sampling:
                 self._pick_sample(x, y)
                 return
-            r, g, b, a = map(int, self.composed()[y, x])
+            r, g, b, a = map(int, self.composed(area=np.s_[y:y+1, x:x+1])[0, 0])
             if not a:
                 if not self.chk_orig.isChecked():
                     self.hint.setText("Здесь прозрачно. Выберите штрих или включите «Показать исходник».")
@@ -851,8 +926,12 @@ class RetouchDialog(QDialog):
             self.btn_paint.setChecked(True)
             return
         # При смене инструмента горячей клавишей уже начатый мазок не меняется.
+        if self.page_mode:
+            self.chk_orig.setChecked(False)
         sample = self._brush_sample()
         color = self.paint_color.getRgb() if self.tool() == rt.PAINT and sample is None else None
+        if self.tool() == rt.ERASE and self.paper_color is not None:
+            color = self.paper_color.getRgb()
         point = rt.page_point(x + .5, y + .5, self.box, self.page_px)
         self._cur = rt.Stroke(self.tool(), self.view.radius / self.page_px[0], (point,), color, sample)
         self._render(live=True)
@@ -871,16 +950,33 @@ class RetouchDialog(QDialog):
             self._cur = None
             self._push(self.strokes() + (s,))
 
-    def composed(self, live: bool = False) -> np.ndarray:
+    def _layer(self, live: bool = False) -> np.ndarray:
         if self._result is None:
             self._result = self.renderer.render(self.strokes())
         if live and self._cur:
             return self.renderer.render((self._cur,), self._result)
         return self._result
 
+    def composed(self, live: bool = False, *, area=np.s_[:, :]) -> np.ndarray:
+        if self.page_mode:
+            layer = self.auto if self.chk_orig.isChecked() else self._layer(live)
+            return self.renderer.visible(layer[area], area)
+        return self._layer(live)[area]
+
+    def page_patch(self):
+        return self.renderer.patch(self._layer())
+
     def _render(self, live: bool = False):
         self.view.finish_pinch()
-        self.res_item.setPixmap(np_to_pixmap(self.composed(live)))
+        if self.page_mode:
+            if live and self._cur:
+                x, y, pixels = self.renderer.preview(self._cur, self._layer())
+                self.live_item.setPos(x, y)
+                self.live_item.setTransformationMode(self.res_item.transformationMode())
+                self.live_item.setPixmap(np_to_pixmap(pixels))
+                return
+            self.live_item.setPixmap(QPixmap())
+        self.res_item.setPixmap(np_to_pixmap(self._layer(live)))
         n = len(self.strokes())
         self.lbl_count.setText(f"Ручных правок: {n}" if n else "Без ручных правок")
         self.btn_undo.setEnabled(self.pos > 0)

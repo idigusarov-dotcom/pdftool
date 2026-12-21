@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import re
 import zlib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
 import pymupdf as pdf
@@ -49,6 +49,8 @@ class Edit:
     text_rect: tuple | None = None
     # Ориентация листа в момент набора определяет переносы и направление текста.
     page_rotation: int | None = None
+    # Ретушь выделения — только RGB мазков и маска прозрачности в формате PNG.
+    overlay: tuple[bytes, bytes] | None = field(default=None, repr=False)
 
 
 class TextOverflow(PdfError):
@@ -335,6 +337,12 @@ def _draw_pen(page, edit):
 
 
 def apply(page, edit):
+    if edit.mode == "retouch":
+        from .page_retouch import insert_patch
+        if edit.overlay is None:
+            raise PdfError("Пустая область правки.")
+        insert_patch(page, edit.target.rect, edit.overlay)
+        return
     if edit.mode == "pen":
         _draw_pen(page, edit)
         return

@@ -296,7 +296,7 @@ def page_derotation(page: pymupdf.Page) -> pymupdf.Matrix:
 
 
 def insert_png(page: pymupdf.Page, display_rect: pymupdf.Rect, png: bytes, mask: bytes | None = None,
-               *, image_xref: int = 0) -> int:
+               *, image_xref: int = 0, touches=None) -> int:
     """Вставляет картинку так, как её видно на экране, с учётом /Rotate страницы.
     display_rect — в координатах отображаемой страницы. Возвращённый xref позволяет
     повторно использовать ту же картинку и маску внутри открытого PDF."""
@@ -307,7 +307,7 @@ def insert_png(page: pymupdf.Page, display_rect: pymupdf.Rect, png: bytes, mask:
         # MuPDF учитывает смещение CropBox при вставке на неповёрнутую страницу.
         page.set_rotation(0)
     try:
-        uncover(page, target)
+        uncover(page, target, touches=touches)
         image = {"xref": image_xref} if image_xref else {"stream": png, "mask": mask}
         xref = page.insert_image(target, keep_proportion=False, overlay=True, rotate=rot, **image)
     finally:
@@ -352,7 +352,7 @@ _KEEP_ANNOTS = {"Text", "FileAttachment", "Sound", "Link", "Popup", "Redact", "W
 _HIDDEN = 2 | 32           # флаги Hidden и NoView: аннотацию не видно, она ничего не закрывает
 
 
-def uncover(page: pymupdf.Page, rect: pymupdf.Rect) -> int:
+def uncover(page: pymupdf.Page, rect: pymupdf.Rect, *, touches=None) -> int:
     """Чтобы то, что сейчас добавится в содержимое страницы на место rect, было видно, как в окне программы.
 
     Аннотации и поля формы любой программа просмотра рисует поверх содержимого страницы, и белая заливка
@@ -363,12 +363,15 @@ def uncover(page: pymupdf.Page, rect: pymupdf.Rect) -> int:
       выглядели, — уже под вставкой. Остальные аннотации и поля страницы не трогаются.
     Возвращает, сколько объектов изменено. rect — в координатах неповёрнутой страницы (как annot.rect)."""
     rect = pymupdf.Rect(rect)
+    def overlaps(area):
+        return area.intersects(rect) and (touches is None or touches(area & rect))
+
     changed = 0
     for widget in list(page.widgets() or ()):
-        if widget.rect.intersects(rect) and _clear_widget_background(page, widget):
+        if overlaps(widget.rect) and _clear_widget_background(page, widget):
             changed += 1
     flatten = [a for a in (page.annots() or ())
-               if a.rect.intersects(rect) and not (a.flags & _HIDDEN) and a.type[1] not in _KEEP_ANNOTS]
+               if overlaps(a.rect) and not (a.flags & _HIDDEN) and a.type[1] not in _KEEP_ANNOTS]
     for annot in flatten:
         if _flatten_annot(page, annot):
             changed += 1

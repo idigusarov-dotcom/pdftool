@@ -24,7 +24,7 @@ def test_draft_text_and_scan_tools_fit_after_resizing(win, tmp_path):
         viewport = dlg.scroll.viewport()
         for width, height in ((480, 450), (560, 430), (900, 680), (480, 450)):
             dlg.resize(width, height)
-            for key in ("line", "scan", "field"):
+            for key in ("line", "scan", "field", "retouch"):
                 tab.mode.setCurrentIndex(tab.mode.findData(key))
                 controls = [tab.mode, tab.btn_left, tab.btn_rot, tab.query, tab.btn_search,
                             tab.thumbs, tab.view, tab.page_num]

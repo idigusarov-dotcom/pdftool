@@ -233,6 +233,30 @@ class Renderer:
         layer[keep] = self.auto[keep]
         return layer
 
+    def _erase(self, part, area, mask, stroke):
+        part[mask] = 0
+
+    def _paint(self, part, area, mask, stroke):
+        if stroke.op == ERASE:
+            self._erase(part, area, mask, stroke)
+        elif stroke.op in (RESTORE, RESTORE_CLEAN):
+            part[mask] = self.restored[area][mask]
+            if stroke.op == RESTORE_CLEAN:
+                part[mask & yellow_stains(self.crop[area])] = 0
+        elif stroke.op == PAINT and (stroke.sample is not None or stroke.rgba is not None):
+            if stroke.sample is None and stroke.rgba[3] == 255:
+                part[mask] = stroke.rgba
+                return
+            # Обычное наложение source-over, один раз на пиксель за весь мазок.
+            if stroke.sample is not None:
+                coords, colors = _sample_pixels(stroke, area, mask, self.box, self.page_px)
+                ink = Image.fromarray(colors[None, ...])
+            else:
+                coords = mask
+                ink = Image.new("RGBA", (np.count_nonzero(mask), 1), stroke.rgba)
+            pixels = Image.fromarray(part[coords][None, ...])
+            part[coords] = np.asarray(Image.alpha_composite(pixels, ink))[0]
+
     def render(self, strokes, base=None):
         out = (self.auto if base is None else base).copy()
         for stroke in strokes:
@@ -242,26 +266,7 @@ class Renderer:
             if region is None:
                 continue
             area, mask = region
-            part = out[area]
-            if stroke.op == ERASE:
-                part[mask] = 0
-            elif stroke.op in (RESTORE, RESTORE_CLEAN):
-                part[mask] = self.restored[area][mask]
-                if stroke.op == RESTORE_CLEAN:
-                    part[mask & yellow_stains(self.crop[area])] = 0
-            elif stroke.op == PAINT and (stroke.sample is not None or stroke.rgba is not None):
-                if stroke.sample is None and stroke.rgba[3] == 255:
-                    part[mask] = stroke.rgba
-                    continue
-                # Обычное наложение source-over, один раз на пиксель за весь мазок.
-                if stroke.sample is not None:
-                    coords, colors = _sample_pixels(stroke, area, mask, self.box, self.page_px)
-                    ink = Image.fromarray(colors[None, ...])
-                else:
-                    coords = mask
-                    ink = Image.new("RGBA", (np.count_nonzero(mask), 1), stroke.rgba)
-                pixels = Image.fromarray(part[coords][None, ...])
-                part[coords] = np.asarray(Image.alpha_composite(pixels, ink))[0]
+            self._paint(out[area], area, mask, stroke)
         return out
 
 
