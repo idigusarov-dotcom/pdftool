@@ -14,7 +14,7 @@ from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPen, QPixmap, 
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QColorDialog, QDialog, QGraphicsEllipseItem,
                                QGraphicsPixmapItem, QLayout, QSpinBox,
                                QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel, QPushButton, QSlider,
-                               QVBoxLayout)
+                               QRadioButton, QStackedLayout, QVBoxLayout, QWidget)
 
 from ..core import fragment as fr
 from ..core import retouch as rt
@@ -58,6 +58,8 @@ class CursorRing(QGraphicsEllipseItem):
     def __init__(self):
         super().__init__()
         self.px = 1.0      # длина экранного пикселя в единицах сцены (обновляет RetouchView)
+        self.preview = None
+        self.show_preview = False
 
     def set_px(self, px: float):
         if px > 0 and abs(px - self.px) > 1e-9:
@@ -76,6 +78,11 @@ class CursorRing(QGraphicsEllipseItem):
 
     def paint(self, painter, option, widget=None):
         r, d = self.rect(), self.GAP * self.px
+        if self.show_preview and self.preview is not None:
+            painter.save()
+            painter.setRenderHint(QPainter.SmoothPixmapTransform, False)
+            painter.drawPixmap(r, self.preview, QRectF(self.preview.rect()))
+            painter.restore()
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setBrush(Qt.NoBrush)
         for color, width, rect in ((QColor(0, 0, 0, 200), 1.2, r.adjusted(-d, -d, d, d)),
@@ -126,7 +133,9 @@ class RetouchView(QGraphicsView):
         # Конец жеста может не прийти, например при смене активного окна.
         self._idle = QTimer(self, singleShot=True, interval=140, timeout=self.finish_pinch)
         self.radius = BRUSH_DEFAULT / 2
+        self.cursor_point = QPointF()
         self.picking = False
+        self.sampling = False
         self.cursor_item.hide()
         self.setMinimumSize(320, 120)
 
@@ -139,9 +148,12 @@ class RetouchView(QGraphicsView):
     def place_cursor(self, p: QPointF):
         if self.picking:
             return
+        self.cursor_point = p  # точка под мышью до привязки кольца к сетке
         r = self.radius
-        if r == 0.5:
-            p = QPointF(floor(p.x()) + 0.5, floor(p.y()) + 0.5)
+        if r == 0.5 or self.sampling or self.cursor_item.preview is not None:
+            # Как в маске кисти, центр чётного диаметра лежит на границе пикселей.
+            shift = r - floor(r)
+            p = QPointF(floor(p.x()) + shift, floor(p.y()) + shift)
         scale = self.transform().m11()
         self.cursor_item.set_px(1 / scale if scale > 0 else 1.0)
         self.cursor_item.setRect(QRectF(p.x() - r, p.y() - r, 2 * r, 2 * r))
@@ -201,7 +213,7 @@ class RetouchView(QGraphicsView):
     def zoom(self, f: float, pos=None):
         self.finish_pinch()
         if pos is None and self.cursor_item.isVisible():
-            pos = self.viewportTransform().map(self.cursor_item.rect().center())
+            pos = self.viewportTransform().map(self.cursor_point)
         if pos is None:
             pos = QRectF(self.viewport().rect()).center()
         self._apply_zoom(self._bounded(self.transform().m11() * f), self._anchor(pos))
@@ -312,6 +324,8 @@ class RetouchView(QGraphicsView):
             return
         if e.button() == Qt.LeftButton:
             self._drawing = True
+            self.cursor_item.show_preview = False
+            self.cursor_item.update()
             self.strokeStarted.emit(self._scene_point(e))
 
     def mouseMoveEvent(self, e):
@@ -322,6 +336,7 @@ class RetouchView(QGraphicsView):
             self.verticalScrollBar().setValue(self.verticalScrollBar().value() - int(d.y()))
             return
         p = self._scene_point(e)
+        self.cursor_item.show_preview = not self._drawing
         self.place_cursor(p)
         if self._drawing:
             self.strokeMoved.emit(p)
@@ -355,10 +370,11 @@ class RetouchDialog(QDialog):
         h, w = self.auto.shape[:2]
         self.hist: list[tuple] = [tuple(strokes)]
         self.pos = 0
-        self._cur: list[tuple[float, float]] = []          # точки текущего мазка (в пикселях фрагмента)
+        self._cur: rt.Stroke | None = None
         self.renderer = rt.Renderer(self.auto, self.crop, self.box, self.page_px, mode, keep_colors)
         self._result = None
         self.paint_color = QColor("#1c30a0")
+        self.sample: rt.BrushSample | None = None
 
         lay = QVBoxLayout(self)
         lay.setSizeConstraint(QLayout.SetNoConstraint)
@@ -370,7 +386,7 @@ class RetouchDialog(QDialog):
         self.btn_erase = self._tool_button("Ластик", "eraser", "Стереть лишнее (E)")
         self.btn_restore = self._tool_button("Вернуть чернила", "brush", "Вернуть штрихи из исходного скана (B)")
         self.btn_paint = self._tool_button("Кисть", "pencil", "Рисовать выбранным цветом (P)")
-        self.btn_pick = self._tool_button("Пипетка", "pipette", "Взять цвет щелчком по изображению (I)")
+        self.btn_pick = self._tool_button("Пипетка", "pipette", "Взять цвет пикселя или участок с оттенками (I)")
         self.btn_erase.setChecked(True)
         self._tools = {rt.ERASE: self.btn_erase, rt.RESTORE: self.btn_restore,
                        rt.PAINT: self.btn_paint, PICK: self.btn_pick}
@@ -408,10 +424,34 @@ class RetouchDialog(QDialog):
         size.addWidget(self.chk_orig)
         lay.addLayout(size)
 
-        colors = QHBoxLayout()
+        # Обе панели занимают одну и ту же высоту. При переходе от пипетки
+        # к кисти фрагмент остаётся под указателем даже в режиме «По размеру».
+        self.palette = QStackedLayout()
+        lay.addLayout(self.palette)
+        self.picker_bar = QWidget()
+        picker = QHBoxLayout(self.picker_bar)
+        picker.setContentsMargins(0, 0, 0, 0)
+        self.pick_pixel = QRadioButton("Один пиксель")
+        self.pick_pixel.setChecked(True)
+        self.chk_sample = QRadioButton("Взять участок")
+        self.chk_sample.setToolTip("Скопировать цвета внутри круга, их расположение и прозрачность")
+        self.chk_sample.toggled.connect(self._tool_changed)
+        picker.addWidget(self.pick_pixel)
+        picker.addWidget(self.chk_sample)
+        picker.addStretch()
+        self.palette.addWidget(self.picker_bar)
+
+        self.color_bar = QWidget()
+        colors = QHBoxLayout(self.color_bar)
+        colors.setContentsMargins(0, 0, 0, 0)
         colors.setSpacing(6)
         self.lbl_cursor = QLabel()
         colors.addWidget(self.lbl_cursor)
+        self.btn_sample = QPushButton()
+        self.btn_sample.setProperty("kind", "ghost")
+        self.btn_sample.setCursor(Qt.PointingHandCursor)
+        self.btn_sample.clicked.connect(self._original_sample_size)
+        colors.addWidget(self.btn_sample)
         self.color_grp = QButtonGroup(self)
         self.color_grp.setExclusive(False)   # «Другой…» — ни один квадратик не выбран
         self.swatches = {}
@@ -439,12 +479,12 @@ class RetouchDialog(QDialog):
         self.sp_opacity.setSuffix(" %")
         self.sp_opacity.setValue(100)
         self.sp_opacity.setAccessibleName("Непрозрачность кисти в процентах")
-        self.sp_opacity.valueChanged.connect(lambda value: self.paint_color.setAlpha(round(value * 255 / 100)))
+        self.sp_opacity.valueChanged.connect(self._opacity_changed)
         colors.addSpacing(8)
         colors.addWidget(self.lbl_opacity)
         colors.addWidget(self.sp_opacity)
         colors.addStretch(1)
-        lay.addLayout(colors)
+        self.palette.addWidget(self.color_bar)
         self._cursor_colors = {t: cursor_color(t) for t in (rt.ERASE, rt.RESTORE)}
 
         self.view = RetouchView()
@@ -565,6 +605,7 @@ class RetouchDialog(QDialog):
             button.setStyleSheet("QPushButton { padding: 6px; }" if compact else "")
         self.lbl_count.setVisible(not compact)
         self.lbl_opacity.setText("Плотность" if compact else "Непрозрачность")
+        self._sample_label()
         for value in ("#2e9e44", "#f57c00", "#c2189b"):
             self.swatches[value].setVisible(not compact)
 
@@ -585,23 +626,37 @@ class RetouchDialog(QDialog):
             b.style().unpolish(b)
             b.style().polish(b)
         tool = self.tool()
-        self.view.picking = tool == PICK
+        self.palette.setCurrentWidget(self.picker_bar if tool == PICK else self.color_bar)
+        self.view.sampling = tool == PICK and self.chk_sample.isChecked()
+        self.view.picking = tool == PICK and not self.view.sampling
         self.view.cursor_item.hide()
-        self.view.viewport().setCursor(Qt.CrossCursor if tool == PICK else Qt.BlankCursor)
+        self.view.viewport().setCursor(Qt.CrossCursor if self.view.picking else Qt.BlankCursor)
         self.hint.setText({
             rt.ERASE: "Сотрите лишнее. Клетки показывают прозрачные участки.",
             rt.RESTORE: "Проведите по пропавшим штрихам. Жёлтые пятна можно убрать после возврата.",
-            rt.PAINT: "Рисуйте по фрагменту. Для точной правки увеличьте изображение.",
-            PICK: "Щёлкните по штриху, чтобы взять цвет и вернуться к кисти.",
+            rt.PAINT: ("Щелчок переносит образец. Ведите кисть, чтобы повторять узор."
+                       if self.sample else "Рисуйте по фрагменту. Для точной правки увеличьте изображение."),
+            PICK: ("Задайте диаметр и щёлкните по участку с чернилами."
+                   if self.view.sampling else "Щёлкните по штриху, чтобы взять цвет и вернуться к кисти."),
         }[tool])
         self._update_cursor_color()
+        self._update_sample_preview()
 
     def _update_cursor_color(self):
         tool = self.tool()
         painting = tool in (rt.PAINT, PICK)
         self.lbl_opacity.setVisible(painting)
         self.sp_opacity.setVisible(painting)
-        if painting:
+        textured = tool == rt.PAINT and self.sample is not None
+        self.lbl_cursor.setVisible(not textured)
+        self.btn_sample.setVisible(textured)
+        if textured:
+            color = self.paint_color
+            self._sample_label()
+            self.btn_other_color.setText("Цвет…")
+            self.btn_other_color.setIcon(QIcon())
+            self.btn_other_color.setToolTip("Заменить образец однотонным цветом")
+        elif painting:
             color = self.paint_color
             self.lbl_cursor.setText("Цвет кисти")
             self.btn_other_color.setText(color.name().upper())
@@ -619,7 +674,7 @@ class RetouchDialog(QDialog):
         self.view.set_cursor_color(color.name())
         border = style.colors()["text"]
         for value, b in self.swatches.items():
-            on = QColor(value).name() == color.name()
+            on = not textured and QColor(value).name() == color.name()
             b.setChecked(on)
             ring = f"3px solid {border}" if on else "1px solid rgba(128,128,128,.6)"
             b.setStyleSheet(f"QPushButton {{ background: {value}; border: {ring}; border-radius: 14px;"
@@ -629,10 +684,13 @@ class RetouchDialog(QDialog):
 
     def _select_color(self, color):
         if self.tool() in (rt.PAINT, PICK):
+            self.sample = None
             self.paint_color = QColor(color)
             self.paint_color.setAlpha(round(self.sp_opacity.value() * 255 / 100))
-            self.btn_paint.setChecked(True)
-            self._update_cursor_color()
+            if self.btn_paint.isChecked():
+                self._tool_changed()
+            else:
+                self.btn_paint.setChecked(True)
         else:
             self.set_cursor_color(color)
 
@@ -688,9 +746,34 @@ class RetouchDialog(QDialog):
 
     def _size_changed(self, v):
         self.view.radius = v / 2
+        self._update_sample_preview()
         if self.view.cursor_item.isVisible():
-            c = self.view.cursor_item.rect().center()
-            self.view.place_cursor(c)
+            self.view.place_cursor(self.view.cursor_point)
+
+    def _opacity_changed(self, value):
+        self.paint_color.setAlpha(round(value * 255 / 100))
+        self._update_sample_preview()
+
+    def _brush_sample(self):
+        if self.tool() == rt.PAINT and self.sample is not None:
+            return replace(self.sample, opacity=round(self.sp_opacity.value() * 255 / 100))
+        return None
+
+    def _sample_label(self):
+        if self.sample:
+            size = f"{self.sample.diameter} px"
+            self.btn_sample.setText(size if self._compact else f"Образец {size}")
+
+    def _original_sample_size(self):
+        if self.sample:
+            self.sp_size.setValue(self.sample.diameter)
+            self.sp_opacity.setValue(100)
+
+    def _update_sample_preview(self):
+        sample = self._brush_sample()
+        ring = self.view.cursor_item
+        ring.preview = np_to_pixmap(sample.image(self.sp_size.value())) if sample else None
+        ring.update()
 
     def _show_orig(self, on):
         self.view.finish_pinch()
@@ -728,10 +811,23 @@ class RetouchDialog(QDialog):
         if clean != self.strokes():
             self._push(clean)
 
-    def _stroke_from(self, pts) -> rt.Stroke:
-        color = self.paint_color.getRgb() if self.tool() == rt.PAINT else None
-        return rt.Stroke(self.tool(), self.view.radius / self.page_px[0],
-                         tuple(rt.page_point(x, y, self.box, self.page_px) for x, y in pts), color)
+    def _pick_sample(self, x, y):
+        diameter = self.sp_size.value()
+        sample = rt.sample_ink(self.composed(), x, y, diameter)
+        # Не заполняем просветы штриха бумагой или удалённым печатным текстом.
+        if sample is None and self.chk_orig.isChecked():
+            sample = rt.sample_original(self.crop, self.mode, x, y, diameter)
+        if sample is None:
+            self.hint.setText("В круге нет чернил. Передвиньте его на штрих или увеличьте диаметр.")
+            return
+        self.sample = sample
+        patch = sample.image(diameter)
+        self.btn_sample.setIcon(QIcon(np_to_pixmap(patch)))
+        rgb = patch[patch[..., 3] > 0, :3]
+        self.btn_sample.setToolTip(f"Пикселей в образце — {len(rgb)}, оттенков — {len(np.unique(rgb, axis=0))}.\n"
+                                   "Нажмите, чтобы вернуть исходный размер и непрозрачность.")
+        self.sp_opacity.setValue(100)
+        self.btn_paint.setChecked(True)
 
     def _start(self, p: QPointF):
         x, y = floor(p.x()), floor(p.y())
@@ -739,6 +835,9 @@ class RetouchDialog(QDialog):
         if not (0 <= x < w and 0 <= y < h):
             return
         if self.tool() == PICK:
+            if self.view.sampling:
+                self._pick_sample(x, y)
+                return
             r, g, b, a = map(int, self.composed()[y, x])
             if not a:
                 if not self.chk_orig.isChecked():
@@ -746,32 +845,37 @@ class RetouchDialog(QDialog):
                     return
                 r, g, b = map(int, self.crop[y, x])
                 a = 255
+            self.sample = None
             self.sp_opacity.setValue(max(1, round(a * 100 / 255)))
             self.paint_color = QColor(r, g, b, a)
             self.btn_paint.setChecked(True)
             return
-        self._cur = [(x + 0.5, y + 0.5)]
+        # При смене инструмента горячей клавишей уже начатый мазок не меняется.
+        sample = self._brush_sample()
+        color = self.paint_color.getRgb() if self.tool() == rt.PAINT and sample is None else None
+        point = rt.page_point(x + .5, y + .5, self.box, self.page_px)
+        self._cur = rt.Stroke(self.tool(), self.view.radius / self.page_px[0], (point,), color, sample)
         self._render(live=True)
 
     def _move(self, p: QPointF):
         if not self._cur:
             return
-        point = (floor(p.x()) + 0.5, floor(p.y()) + 0.5)
-        if point != self._cur[-1]:
-            self._cur.append(point)
+        point = rt.page_point(floor(p.x()) + .5, floor(p.y()) + .5, self.box, self.page_px)
+        if point != self._cur.points[-1]:
+            self._cur = replace(self._cur, points=self._cur.points + (point,))
             self._render(live=True)
 
     def _end(self):
         if self._cur:
-            s = self._stroke_from(self._cur)
-            self._cur = []
+            s = self._cur
+            self._cur = None
             self._push(self.strokes() + (s,))
 
     def composed(self, live: bool = False) -> np.ndarray:
         if self._result is None:
             self._result = self.renderer.render(self.strokes())
         if live and self._cur:
-            return self.renderer.render((self._stroke_from(self._cur),), self._result)
+            return self.renderer.render((self._cur,), self._result)
         return self._result
 
     def _render(self, live: bool = False):

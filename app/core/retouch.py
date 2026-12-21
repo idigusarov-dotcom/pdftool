@@ -6,7 +6,7 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from math import floor
 
@@ -18,6 +18,57 @@ from .ink import ink_color_for, unblend_white
 ERASE, RESTORE, PAINT = "erase", "restore", "paint"
 RESTORE_CLEAN = "restore_clean"
 _CODE = {ERASE: 1, RESTORE: 2, RESTORE_CLEAN: 3, PAINT: 4}
+PAPER_BLOCK = 48
+
+
+def _circle(diameter):
+    mask = Image.new("L", (diameter, diameter), 255 if diameter == 1 else 0)
+    if diameter > 1:
+        ImageDraw.Draw(mask).ellipse((0, 0, diameter - 1, diameter - 1), fill=255)
+    return np.asarray(mask) != 0
+
+
+@dataclass(frozen=True)
+class BrushSample:
+    """Снимок чернил на момент выбора. Мазки одной кистью разделяют одни и те же байты."""
+    diameter: int
+    pixels: bytes = field(repr=False)
+    opacity: int = 255
+
+    def image(self, width: int, *, repeat=False):
+        d = self.diameter
+        rgba = np.frombuffer(self.pixels, np.uint8).reshape(d, d, 4)
+        if repeat or width != d:
+            # В углах повторяющегося узора продолжаем край круга. При протяжке
+            # сплошных чернил не получатся дыры, а соседний текст не попадёт в кисть.
+            edge = _circle(d).argmax(axis=1)[:, None]
+            rgba = rgba[np.arange(d)[:, None], np.clip(np.arange(d), edge, d - 1 - edge)]
+        if width != d:
+            # Ближайший сосед сохраняет реальные оттенки и не смешивает их с бумагой.
+            idx = ((np.arange(width) + .5) * d / width).astype(int)
+            rgba = rgba[idx[:, None], idx]
+            if not repeat:
+                rgba[~_circle(width)] = 0
+        if self.opacity != 255:
+            rgba = rgba.copy()
+            rgba[..., 3] = (rgba[..., 3].astype(np.uint16) * self.opacity + 127) // 255
+        return rgba
+
+
+def sample_ink(rgba, x: int, y: int, diameter: int) -> BrushSample | None:
+    """Круг под кистью в пикселях фрагмента. За границей оставляем прозрачность без сдвига."""
+    h, w = rgba.shape[:2]
+    left, top = x - diameter // 2, y - diameter // 2
+    x0, y0 = max(0, left), max(0, top)
+    x1, y1 = min(w, left + diameter), min(h, top + diameter)
+    if x0 >= x1 or y0 >= y1:
+        return None
+    patch = np.zeros((diameter, diameter, 4), np.uint8)
+    patch[y0-top:y1-top, x0-left:x1-left] = rgba[y0:y1, x0:x1]
+    patch[~_circle(diameter)] = 0
+    if not patch[..., 3].any():
+        return None
+    return BrushSample(diameter, patch.tobytes())
 
 
 @dataclass(frozen=True)
@@ -26,6 +77,7 @@ class Stroke:
     radius: float                             # радиус кисти в долях ширины страницы
     points: tuple[tuple[float, float], ...]   # точки (x, y) в долях страницы
     rgba: tuple[int, int, int, int] | None = None  # только для цветной кисти
+    sample: BrushSample | None = None
 
 
 Retouch = tuple  # tuple[Stroke, ...] — неизменяемый, удобно для отмены и сравнения
@@ -65,6 +117,18 @@ def _mask(stroke: Stroke, box, page_px):
     return np.s_[top:bottom, left:right], np.asarray(mask) != 0
 
 
+def _sample_pixels(stroke, area, mask, box, page_px):
+    """Узор привязан к началу мазка на странице, даже если его обрезала новая рамка."""
+    W, H = page_px
+    width = max(1, round(2 * stroke.radius * W))
+    tile = stroke.sample.image(width, repeat=len(stroke.points) > 1)
+    x, y = stroke.points[0]
+    left = floor(x * W) - box[0] - area[1].start - width // 2
+    top = floor(y * H) - box[1] - area[0].start - width // 2
+    ys, xs = np.nonzero(mask)
+    return (ys, xs), tile[(ys - top) % width, (xs - left) % width]
+
+
 def rasterize(strokes, box: tuple[int, int, int, int], page_px: tuple[int, int]) -> np.ndarray:
     """Последняя операция в каждой точке. Для смешивания цветов нужен весь список мазков."""
     x0, y0, x1, y1 = box
@@ -74,11 +138,14 @@ def rasterize(strokes, box: tuple[int, int, int, int], page_px: tuple[int, int])
             region = _mask(stroke, box, page_px)
             if region is not None:
                 area, mask = region
+                if stroke.op == PAINT and stroke.sample is not None:
+                    coords, colors = _sample_pixels(stroke, area, mask, box, page_px)
+                    mask[coords] = colors[:, 3] > 0
                 lab[area][mask] = _CODE[stroke.op]
     return lab
 
 
-def paper_level(crop_rgb: np.ndarray, block: int = 48):
+def paper_level(crop_rgb: np.ndarray, block: int = PAPER_BLOCK):
     """Уровень бумаги по самому фрагменту: карта H×W (яркость «самого светлого канала» минус шум, т. е.
     min(R,G,B)) и её цвет H×W×3. Сканы бывают серые, желтоватые, с градиентом — белой бумагу считать нельзя.
     Считаем по блокам (80-й процентиль — бумага, даже если в блоке есть чернила), плавно растягиваем на весь
@@ -129,6 +196,17 @@ def restore_layer(crop_rgb: np.ndarray, mode: str, keep_colors: bool) -> np.ndar
     return np.dstack([col, (a * 255).astype(np.uint8)]).astype(np.uint8)
 
 
+def sample_original(crop, mode, x, y, diameter):
+    """Запасной источник для пустого круга при включённом показе скана."""
+    # Два блока вокруг нужны для оценки бумаги. Не готовим слой возврата
+    # всей страницы ради одного щелчка. Берём реальные цвета исходника.
+    pad = diameter // 2 + 2 * PAPER_BLOCK
+    left, top = max(0, x - pad), max(0, y - pad)
+    window = crop[top:y + pad + 1, left:x + pad + 1]
+    original = restore_layer(window, mode, keep_colors=True)
+    return sample_ink(original, x - left, y - top, diameter)
+
+
 def yellow_stains(rgb: np.ndarray) -> np.ndarray:
     """Светлые жёлтые пятна на бумаге. Проверяем скан до усиления цвета или перекраски.
 
@@ -171,14 +249,19 @@ class Renderer:
                 part[mask] = self.restored[area][mask]
                 if stroke.op == RESTORE_CLEAN:
                     part[mask & yellow_stains(self.crop[area])] = 0
-            elif stroke.op == PAINT and stroke.rgba is not None:
-                if stroke.rgba[3] == 255:
+            elif stroke.op == PAINT and (stroke.sample is not None or stroke.rgba is not None):
+                if stroke.sample is None and stroke.rgba[3] == 255:
                     part[mask] = stroke.rgba
+                    continue
+                # Обычное наложение source-over, один раз на пиксель за весь мазок.
+                if stroke.sample is not None:
+                    coords, colors = _sample_pixels(stroke, area, mask, self.box, self.page_px)
+                    ink = Image.fromarray(colors[None, ...])
                 else:
-                    # Обычное наложение source-over, без примеси цвета шахматного фона.
-                    pixels = Image.fromarray(part[mask][None, ...])
-                    ink = Image.new("RGBA", pixels.size, stroke.rgba)
-                    part[mask] = np.asarray(Image.alpha_composite(pixels, ink))[0]
+                    coords = mask
+                    ink = Image.new("RGBA", (np.count_nonzero(mask), 1), stroke.rgba)
+                pixels = Image.fromarray(part[coords][None, ...])
+                part[coords] = np.asarray(Image.alpha_composite(pixels, ink))[0]
         return out
 
 
