@@ -1,0 +1,179 @@
+"""Поиск строк печатного бланка на скане без распознавания содержимого."""
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+
+import numpy as np
+from PIL import Image, ImageFilter
+
+
+@dataclass
+class _Glyph:
+    x: int
+    y: int
+    w: int
+    h: int
+    density: float
+    upright: float
+
+    @property
+    def middle(self):
+        return self.y + self.h * .5
+
+
+def _rows(glyphs):
+    """Соседние буквы вдоль строки. При небольшом наклоне важен местный перепад высот."""
+    rows = []
+    for glyph in sorted(glyphs, key=lambda g: g.x):
+        active = []
+        for row in rows:
+            last = row[-1]
+            # Уже пройденные строки больше не сравниваем со всеми буквами страницы.
+            if glyph.x - last.x - last.w > 4 * last.h:
+                yield row
+            else:
+                active.append(row)
+        rows = active
+        for row in reversed(rows):
+            last = row[-1]
+            gap = glyph.x - last.x - last.w
+            if gap > 2 * max(last.h, glyph.h):
+                continue
+            if (abs(last.middle - glyph.middle) <= .35 * min(last.h, glyph.h) + 1
+                    and max(last.h, glyph.h) <= 2 * min(last.h, glyph.h)):
+                row.append(glyph)
+                break
+        else:
+            rows.append([glyph])
+    yield from rows
+
+
+def _is_print(row, marks):
+    # Инициалы и короткие подписи полей. Даже когда «М» в «М.П.» слита с
+    # росчерком, остаются две точки и заглавная буква на общей базовой линии.
+    if len(row) >= 4 and all(g.w <= .35 * g.h for g in (row[0], row[-1])):
+        row = row[1:-1]  # парные скобки
+    # У печатной строки несколько почти вертикальных стоек. Ровно написанная
+    # ручкой дата тоже выровнена по строке, но её штрихи наклонны или изогнуты.
+    stems = sum(g.upright >= .88 for g in row)
+    if 3 * stems < len(row) or (3 * stems == len(row) and np.median([g.upright for g in row]) < .8):
+        return False
+    if len(row) <= 2:
+        def dots(g):
+            baseline = g.y + g.h
+            radius = int(.2 * g.h)
+            return [m for y in range(baseline - radius, baseline + radius + 1)
+                    for m in marks.get(y, ())
+                    if max(m.w, m.h) <= .4 * g.h and min(m.w, m.h) >= .08 * g.h]
+        if not all(any(0 <= m.x - g.x - g.w < .55 * g.h for m in dots(g)) for g in row):
+            return False
+        g = row[0]
+        if len(row) == 2:
+            return all(letter.upright >= .84 for letter in row)
+        return any(0 <= g.x - m.x - m.w < .55 * g.h for m in dots(g))
+
+    # Печатные буквы сходны по высоте и густоте, стоят на общей базовой линии.
+    # Не сравниваем с самым высоким росчерком: в рамке может быть только бланк.
+    h = float(np.median([g.h for g in row]))
+    if np.median([g.density for g in row]) < .34:
+        return False
+    if len(row) <= 4 and max(b.x - a.x - a.w for a, b in zip(row, row[1:])) > 1.3 * h:
+        return False
+    # Скобки выше букв и выступают за нижнюю границу строки. На размытой
+    # фотографии погрешность в 2 пикселя заметна даже у одинаковых букв.
+    body = [g for g in row if abs(g.h - h) <= max(2, .15 * h) and g.w >= .25 * h]
+    if len(body) < 2 or len(body) < .45 * len(row):
+        return False
+    tol = 2 if h <= 12 else 1.5
+    aligned = sum(abs(a.y + a.h - b.y - b.h) <= tol + .06 * abs(a.x - b.x) for a, b in zip(body, body[1:]))
+    return aligned >= .55 * (len(body) - 1)
+
+
+def _extend(core, drop, g, h, left):
+    """С краю строки буквы могут сливаться с ручкой. Ищем их по нижней части строки."""
+    edge = g.x if left else g.x + g.w
+    y = int(g.middle)
+    x0, x1 = (max(0, edge - 5 * h), edge) if left else (edge, edge + 5 * h)
+    body = core[y:y + int(.55 * h), x0:x1].any(axis=0)
+    if left:
+        body = body[::-1]
+    cols = np.flatnonzero(body)
+    if not len(cols) or cols[0] > .7 * h:
+        return
+    gaps = np.flatnonzero(np.diff(cols) > .65 * h)
+    span = int(cols[gaps[0]] if len(gaps) else cols[-1]) + 3
+    if span <= .6 * h or span > 4.6 * h:
+        return
+    x0, x1 = (max(0, edge - span), edge) if left else (edge, edge + span)
+    drop[max(0, y - h // 2):y + h, x0:x1] = True
+
+
+def _print_mask(core):
+    from .ink import _components
+
+    letters, marks = [], defaultdict(list)
+    for ys, xs in _components(core):
+        if len(ys) < 3:
+            continue
+        x, y = int(xs.min()), int(ys.min())
+        w, h = int(xs.max()) - x + 1, int(ys.max()) - y + 1
+        if max(w, h) > 180:
+            continue
+        upright = np.bincount(xs - x).max() / h
+        g = _Glyph(x, y, w, h, len(ys) / (w * h), upright)
+        if 5 <= h <= 90 and w <= 1.8 * h + 1 and g.density >= .23:
+            letters.append(g)
+        if max(w, h) <= 18:
+            marks[y + h].append(g)
+    drop = np.zeros_like(core)
+    for row in _rows(letters):
+        if not _is_print(row, marks):
+            continue
+        h = round(float(np.median([g.h for g in row])))
+        # Снимаем и точки, скобки, слабые края и короткие обрывы в промежутках.
+        # У наклонной строки полоса следует за буквами.
+        for i, g in enumerate(row):
+            l = row[i-1].x + row[i-1].w if i else g.x - int(.65 * h)
+            r = row[i+1].x if i+1 < len(row) else g.x + g.w + int(.65 * h)
+            x0, x1 = max(0, min(l, g.x)), max(r, g.x + g.w)
+            y0, y1 = max(0, int(g.middle - .88 * h)), int(g.middle + .92 * h + 1)
+            drop[y0:y1, x0:x1] = True
+        _extend(core, drop, row[0], h, True)
+        _extend(core, drop, row[-1], h, False)
+    # Скобка, которая примыкает к строке, но выше попавшего в неё росчерка.
+    # Не оставляем торчащий край скобки в виде отдельного штриха.
+    for g in letters:
+        if g.w < .35 * g.h and drop[g.y + g.h // 2, g.x + g.w // 2]:
+            drop[max(0, g.y - 2):g.y + g.h + 2, max(0, g.x - 2):g.x + g.w + 2] = True
+    return drop
+
+
+def strip_form_text(alpha, rgb, protected, photo=False, context=None):
+    """Разделяем буквы по контрасту исходника, пока их края не слились после усиления альфы."""
+    gray = np.asarray(Image.fromarray(rgb).convert("L"))
+    dark, paper = np.percentile(gray, (.5, 88))
+    contrast = max(45, paper - dark)
+    core = (gray < paper - .48 * contrast) & ~protected
+    if not core.any():
+        return alpha
+    # Кусочек буквы на границе рамки сам по себе похож на короткую чёрточку.
+    # Распознаём строку целиком. Выровненное фото и невыровненный край могут
+    # различаться по яркости, поэтому там работаем в пределах снимка.
+    if context is not None and not photo and (
+            core[:2].any() or core[-2:].any() or core[:, :2].any() or core[:, -2:].any()):
+        padded, region = context
+        gray_pad = np.asarray(Image.fromarray(padded).convert("L"))
+        expanded = gray_pad < paper - .48 * contrast
+        expanded[region] = core
+        drop = _print_mask(expanded)[region]
+    else:
+        drop = _print_mask(core)
+    if photo:
+        drop |= _print_mask((gray < paper - .32 * contrast) & ~protected)
+    if not drop.any():
+        return alpha
+    # Не обрезаем верхушки и хвосты соседних рукописных букв, попавшие на край полосы.
+    outside = core & ~drop
+    guard = np.asarray(Image.fromarray(outside.astype(np.uint8)).filter(ImageFilter.MaxFilter(5))) > 0
+    return alpha * (~drop | protected | guard)

@@ -32,7 +32,14 @@ def cut_parts(doc: pymupdf.Document, page: int, rect: NRect, mode: str = "blue",
     if mode == "none":
         auto = np.dstack([crop, np.full(crop.shape[:2], 255, np.uint8)])
     else:
-        auto = extract_ink(crop, uniform=not keep_colors, mode=mode, sensitivity=sensitivity)
+        context = None
+        if mode in ("any", "black"):
+            # Рамка нередко проходит посередине строки. Для распознавания букв
+            # видим ещё 8 мм снаружи, но вырезаем и корректируем только саму рамку.
+            pad = round(dpi * 8 / 25.4)
+            x, y = max(0, x0 - pad), max(0, y0 - pad)
+            context = img[y:y1 + pad, x:x1 + pad], np.s_[y0-y:y1-y, x0-x:x1-x]
+        auto = extract_ink(crop, uniform=not keep_colors, mode=mode, sensitivity=sensitivity, context=context)
     return auto, crop, box, (w, h)
 
 

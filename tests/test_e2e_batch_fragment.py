@@ -121,7 +121,12 @@ DST_B = NRect(0.50, 0.80, 0.90, 0.86)
 
 
 def frag_setup(win, fake, mode="blue", sens=50, keep=True):
-    clean = fake("clean", fake.Scenario(**CLEAN))
+    # Чёрный режим проверяем на чёрной ручке. На синей подписи прежний
+    # тест считал успехом перенесённые остатки чёрного текста бланка.
+    if mode == "black":
+        clean = fake("clean_black_fragment", fake.Scenario(**CLEAN, ink="black"))
+    else:
+        clean = fake("clean", fake.Scenario(**CLEAN))
     f = win.fragment
     win.show_screen(f)
     f.open_src(clean["acts"])
@@ -241,7 +246,9 @@ def test_fragment_retouch_persists_through_sensitivity_place_save(win, fake, tmp
     before = (f.cur_rgba[..., 3] > 60).sum()
     # «Ластик» по левой половине фрагмента (имя), через окно доработки
     y = (SIG_BOX.y0 + SIG_BOX.y1) / 2
-    erase = rt.Stroke(rt.ERASE, 0.035, tuple((x, y) for x in np.linspace(SIG_BOX.x0, 0.43, 12)))
+    # Радиус задаётся в долях ширины листа. Покрываем и нижние выносные
+    # элементы имени, иначе тест проверяет в том числе пиксели вне ластика.
+    erase = rt.Stroke(rt.ERASE, 0.07, tuple((x, y) for x in np.linspace(SIG_BOX.x0, 0.43, 12)))
 
     def fake_exec(dlg):
         dlg._push(dlg.strokes() + (erase,))

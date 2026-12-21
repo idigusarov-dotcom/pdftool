@@ -75,16 +75,23 @@ def _blue_ink_adaptive(rgb: np.ndarray, sat_min: float = 14, hue_lo: float = 88,
                    paper_v: float | None = None, paper_c: np.ndarray | None = None) -> np.ndarray:
     """Маска синих/голубых/фиолетовых чернил 0..1. Порог — относительно бумаги, чтобы бледная и
     тёмно-синяя (navy) ручка не пропадали, а желтоватый фон не считался чернилами."""
+    from .pen_color import chromatic_support
+
     hsv = _rgb_to_hsv_cv(rgb)
     H, S, V = hsv[..., 0], hsv[..., 1], hsv[..., 2]
     if paper_v is None or paper_c is None:
         paper_v, paper_c = _paper_ref(rgb)
-    dark, chroma, mn, x = _vs_paper(rgb, paper_v, paper_c)
-    hue = (H >= hue_lo) & (H <= hue_hi)
     # узкий тон — как в 01ed5db / job2: печатный текст бланка не считаем синей ручкой
     hue_classic = (H >= 92) & (H <= 145)
     sat = np.clip((S - sat_min) / 40.0, 0, 1)
     classic = sat * hue_classic * np.clip((250.0 - V) / 35.0, 0, 1)
+    supported = chromatic_support(rgb, paper_c, blue_only=True)
+    # Достаточно уверенных штрихов обычной ручки. Сомнительную кайму
+    # печатных букв не учитываем ни при выборе режима, ни при вырезании.
+    if np.count_nonzero((classic > .3) & supported) >= max(2500, .02 * classic.size):
+        return classic * supported
+    dark, chroma, mn, x = _vs_paper(rgb, paper_v, paper_c)
+    hue = (H >= hue_lo) & (H <= hue_hi)
     sat_dark = np.clip((S - 6.0) / 28.0, 0, 1) * np.clip((paper_v - 24.0 - mn) / 35.0, 0, 1)
     # фото с телефона почти обесцвечивает синюю ручку: берём отклонение «в синюю сторону» от бумаги
     dev = paper_c - x
@@ -96,27 +103,24 @@ def _blue_ink_adaptive(rgb: np.ndarray, sat_min: float = 14, hue_lo: float = 88,
     # серая линия бланка на белой бумаге чуть «синее» фона (dblue ~4); у ручки обычно >10
     bluer = pix_blue > paper_blue + 10
     extra = strength * hue * np.maximum(dark, toward) * bluer.astype(np.float32)
-    # обычная шариковая уже видна как в 01ed5db / job2 — оставляем прежний детектор,
-    # без каймы и без захвата линий бланка.
-    if (classic > 0.3).sum() >= 2500 and float((classic > 0.3).mean()) >= 0.02:
-        return classic.astype(np.float32)
-    looks_blue = np.maximum(classic, extra)
+    looks_blue = np.maximum(classic, extra) * supported
     # на СИЛЬНО цветной бумаге (жёлтый скан) синяя ручка выглядит коричневой.
     # Включаем этот путь только если фон сам цветной (на кремовой бумаге иначе
     # печатный чёрный текст «синее» желтоватого фона и попадает в подпись).
     p_s = float(_rgb_to_hsv_cv(np.array([[paper_c]], np.uint8))[0, 0, 1])
+    if p_s <= 35 or paper_blue >= 0:
+        return looks_blue
     from PIL import ImageFilter
-    printish = (mn < 55) & (S < 35)
+    from .form_text import strip_form_text
+
+    printish = (mn < 55) & ((S < 35) | (V < 54))
     near_print = np.asarray(Image.fromarray((printish.astype(np.uint8) * 255)).filter(
         ImageFilter.MaxFilter(5))) > 0
-    tinted = (p_s > 35) * bluer.astype(np.float32) * np.maximum(dark, chroma) * (S > 20) * (~near_print)
-    a = np.maximum(looks_blue, tinted).astype(np.float32)
-    # на обычной бумаге снимаем только серые линии (синюю черту подписи не трогаем);
-    # на жёлтой линия бланка выглядит коричневой — снимаем все длинные линии.
-    a = _strip_form_lines(a, dull=None if p_s > 35 else (S < 40))
-    if p_s > 35:
-        a = _strip_printed_letters(a)
-    return a
+    tinted = bluer.astype(np.float32) * np.maximum(dark, chroma) * (S > 20) * (~near_print)
+    # Убираем линии бланка лишь у неоднозначных тёплых оттенков. Синяя
+    # горизонтальная черта подписи должна оставаться даже на жёлтой бумаге.
+    tinted = _strip_form_lines(tinted)
+    return np.maximum(looks_blue, strip_form_text(tinted, rgb, supported & (tinted > .4)))
 
 
 INK_MODES = {"blue": "синяя", "black": "чёрная", "any": "любая"}
@@ -176,15 +180,26 @@ def _paper_fit_small(rgb: np.ndarray) -> np.ndarray:
     ys, xs = np.mgrid[:sh, :sw]
     yy, xx = (ys.ravel() + 0.5) / sh * 2 - 1, (xs.ravel() + 0.5) / sw * 2 - 1
     B = np.stack([xx ** i * yy ** j for i in range(4) for j in range(4 - i)], -1).astype(np.float64)
-    keep = np.ones(B.shape[0], bool)
+    # Если в выделение попал белый край листа вокруг тёмного фото, даже одна
+    # такая строка сдвигает оценку освещения. Экстраполируем фон изнутри.
+    interior = np.ones(B.shape[0], bool)
+    if min(sw, sh) >= 16:
+        interior = ((xs >= 2) & (xs < sw - 2) & (ys >= 2) & (ys < sh - 2)).ravel()
     lum = small.mean(-1).ravel()
+    # У тёмной фотографии яркая белая рамка листа может быть шире.
+    bright_edge = np.median(lum) < 180 and 0 < np.mean(lum > 244) < .24
+    if bright_edge:
+        interior &= lum < 240
+    keep = interior
     for _ in range(5):                          # каждый раз отбрасываем то, что заметно темнее поверхности
         coef, *_ = np.linalg.lstsq(B[keep], lum[keep], rcond=None)
         r = lum - B @ coef
         sd = float(np.std(r[keep])) or 1.0
-        keep = r > -1.0 * sd
+        keep = (r > -sd) & interior
+        if bright_edge:
+            keep &= r < 3 * sd
         if keep.sum() < B.shape[1] * 3:
-            keep = r > np.percentile(r, 50)
+            keep = (r >= np.median(r[interior])) & interior
     coef, *_ = np.linalg.lstsq(B[keep], small.reshape(-1, 3)[keep], rcond=None)
     return np.maximum((B @ coef).reshape(sh, sw, 3), 1.0).astype(np.float32)
 
@@ -254,13 +269,13 @@ def ink_alpha(rgb: np.ndarray, mode: str = "blue", sensitivity: float = 0.5) -> 
     return _alpha_prepared(flat, sigma, mode, sensitivity)
 
 
-def _alpha_prepared(flat: np.ndarray, sigma, mode: str, sensitivity: float) -> np.ndarray:
+def _alpha_prepared(flat: np.ndarray, sigma, mode: str, sensitivity: float, context=None) -> np.ndarray:
     # снимок телефоном: разбор по выровненной бумаге + порог выше шума в этом месте кадра
     gate = None if sigma is None else _noise_gate(flat, sigma, float(np.clip(sensitivity, 0, 1)))
-    return _ink_alpha_core(flat, mode, sensitivity, gate).astype(np.float32)
+    return _ink_alpha_core(flat, mode, sensitivity, gate, context).astype(np.float32)
 
 
-def _ink_alpha_core(rgb: np.ndarray, mode: str, sensitivity: float, gate=None) -> np.ndarray:
+def _ink_alpha_core(rgb: np.ndarray, mode: str, sensitivity: float, gate=None, context=None) -> np.ndarray:
     """gate — для снимка: 0..1 «отличие от бумаги больше шума»; применяется до разбора на буквы и линии,
     чтобы зерно снимка не склеивало печатные буквы с фоном."""
     g = 1.0 if gate is None else gate
@@ -290,8 +305,8 @@ def _ink_alpha_core(rgb: np.ndarray, mode: str, sensitivity: float, gate=None) -
     # чёрная / любая: темнее бумаги; плюс отличие цвета — карандаш на жёлтом фоне
     margin = 34 - 18 * sens
     a = np.clip((paper_v - margin - mn) / 40.0, 0, 1) * g
-    sat = _rgb_to_hsv_cv(rgb)[..., 1]
     if mode == "black":
+        sat = _rgb_to_hsv_cv(rgb)[..., 1]
         # на жёлтой бумаге чёрная ручка выглядит коричневой (S > 80)
         p_s = float(_rgb_to_hsv_cv(np.array([[paper_c]], np.uint8))[0, 0, 1])
         sat_max = 80.0 + 0.7 * p_s
@@ -299,10 +314,28 @@ def _ink_alpha_core(rgb: np.ndarray, mode: str, sensitivity: float, gate=None) -
         if gate is not None:     # снимок: в самой тёмной середине штриха шум даёт ложную «насыщенность»
             not_colored |= _x.max(-1) < 70
         a = np.maximum(a, chroma * 0.9 * g) * not_colored
-        a = _strip_printed_letters(_strip_form_lines(a), gate is not None)
-    if mode == "any":
-        a = _strip_printed_letters(_strip_form_lines(a), gate is not None)
-        a = np.maximum(a, _ink_alpha_core(rgb, "color", sensitivity, gate))
+    if mode in ("any", "black"):
+        from .form_lines import strip_form_lines
+        from .form_text import strip_form_text
+        from .pen_color import chromatic_support
+
+        # Надпись может быть разноцветной. Добавляем цвет ДО очистки: если наложить
+        # поверх результата маску штампа, на нём снова появится кайма печатных букв.
+        protected = np.zeros(a.shape, bool)
+        if mode == "any":
+            colored = chromatic_support(rgb, paper_c)
+            spread = _x.max(-1) - mn
+            # У очень тёмных синих чернил даже при высокой насыщенности
+            # размах RGB невелик. Учитываем их отдельно от каймы на бумаге.
+            navy = (mn < 24) & (_x[..., 2] - np.maximum(_x[..., 0], _x[..., 1]) >= 24)
+            protected = colored & ((spread >= 35) | navy)
+            # JPEG разносит цвет ручки на соседнюю бумагу. Если яркость
+            # практически не изменилась, приглушаем эту цветную бахрому.
+            shade = np.clip((paper_c.mean() - _x.mean(-1) - 7) / 16, 0, 1)
+            fringe = colored & (spread < 80)
+            a = np.maximum(a, chroma * colored * g) * np.where(fringe, shade, 1)
+        a = strip_form_lines(a, protected=protected)
+        a = strip_form_text(a, rgb, protected, gate is not None, context)
     return a.astype(np.float32)
 
 
@@ -473,8 +506,13 @@ def _remove_specks(a: np.ndarray, radius: int = 7, min_pixels: int = 30) -> np.n
     if lost.any() and kept.sum() >= min_pixels:
         sw = stroke_width(kept)
         reach = int(round(4 * sw + 3))
-        near = np.asarray(Image.fromarray((kept * 255).astype(np.uint8)).filter(
-            ImageFilter.MaxFilter(2 * reach + 1))) > 0
+        # Для маски достаточно узнать, есть ли хотя бы один пиксель в квадрате.
+        # Два одномерных прохода вместо MaxFilter с окном до 103×103 пикселей.
+        # После каждого прохода 255 / (2 * reach + 1) > 1, даже одиночная точка видна.
+        near = Image.fromarray(kept.astype(np.uint8) * 255)
+        for size in ((reach, 0), (0, reach)):
+            near = near.filter(ImageFilter.BoxBlur(size)).point([0] + [255] * 255)
+        near = np.asarray(near) != 0
         comps = _components(lost & near) if (lost & near).sum() < 20000 else []
         rescue = np.zeros_like(core)
         for ys, xs in comps:
@@ -492,15 +530,17 @@ def _remove_specks(a: np.ndarray, radius: int = 7, min_pixels: int = 30) -> np.n
 
 
 def extract_ink(rgb: np.ndarray, color=None, uniform: bool = True,
-                mode: str = "blue", sensitivity: float = 0.5, exclude: np.ndarray | None = None) -> np.ndarray:
+                mode: str = "blue", sensitivity: float = 0.5, exclude: np.ndarray | None = None,
+                *, context=None) -> np.ndarray:
     """Возвращает RGBA (H,W,4) uint8: только чернила, фон прозрачный.
-    exclude — маска пикселей, которые точно не подпись (печатный текст бланка), они убираются."""
+    exclude — маска пикселей, которые точно не подпись (печатный текст бланка), они убираются.
+    context — окрестность рамки (RGB, срез) для поиска частично обрезанных печатных букв."""
     if color is None:
         color = ink_color_for(mode)
     if rgb.shape[0] == 0 or rgb.shape[1] == 0:      # пустая область (рамка вне страницы)
         return np.zeros(rgb.shape[:2] + (4,), np.uint8)
     rgb, sigma = _flatten(rgb)        # тёмный снимок: и маска, и «настоящий цвет» — от выровненной бумаги
-    a = _alpha_prepared(rgb, sigma, mode, sensitivity)
+    a = _alpha_prepared(rgb, sigma, mode, sensitivity, context)
     if exclude is not None and exclude.shape == a.shape:
         a = a * ~exclude
     a = _remove_specks(a)
