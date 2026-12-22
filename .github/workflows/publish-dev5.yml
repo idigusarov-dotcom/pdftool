@@ -1,0 +1,66 @@
+name: Publish tested PdfTool 1.9.1-dev.5
+
+on:
+  push:
+    branches: [ci/publish-1.9.1-dev.5]
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    if: github.repository == 'idigusarov-dotcom/pdftool'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SOURCE: 0f4183b512a6eb485f845262001e1461a9671b04
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Confirm the source of the approved packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GH_REPO/actions/runs/50983875567" --jq '.head_sha + ":" + .conclusion + ":" + (.run_attempt|tostring)')" = "$SOURCE:success:1"
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50983875567
+          artifact-ids: '17517180306,17516805955,17516703608'
+          path: out
+          merge-multiple: true
+      - name: Match the installers to both the build and the independent verification
+        run: |
+          python3 -m tools.check_packages out --tag v1.9.1-dev.5
+          cd out
+          sha256sum --check SHA256SUMS
+          sha256sum --check - <<'SUMS'
+          1de316c6e4d4c0e3e9f5df3d672cfe96dcfb8ae9f594c664c8dfb31515ffa759  PdfTool.exe
+          c6e77fc8991f0bfc5606f22498861ce200f34daee978664e366777d98200b320  PdfTool-1.9.1-dev.5-mac-Intel.dmg
+          3fe75bfe160d16267c111ecd13800087ca5894126251727d2d41be69417541a6  PdfTool-1.9.1-dev.5-mac-AppleSilicon.dmg
+          SUMS
+      - name: Publish the prerelease on the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<'NOTES'
+          Предварительная версия для Windows и macOS. Стабильная версия [1.9.0](https://github.com/idigusarov-dotcom/pdftool/releases/tag/v1.9.0) по-прежнему доступна.
+
+          - В режиме **Вырезать и перенести → Всё, кроме белого фона** улучшено удаление печатных букв, подчёркиваний и пунктирных линий рядом с рукописными штрихами.
+          - В окне **Доработать вручную…** нажмите **Повторить автоочистку**. Она дочистит текущий результат и сохранит правки кистью и ластиком. Участки, где вы вернули чернила, пройдут проверку ещё раз. Чтобы отменить этот проход, нажмите **Отменить** один раз.
+          - При масштабировании двумя пальцами на Mac изображение удерживается под курсором.
+          - **Пипетка → Взять участок** копирует несколько оттенков с их расположением и прозрачностью.
+          - В разделе **Текст** можно выделить фрагмент страницы, дорисовать штрихи и стереть лишнее с подбором цвета бумаги.
+
+          Перед переносом проверьте пересечения чёрной ручки и чёрной печати в предпросмотре. На скане их не всегда удаётся разделить.
+
+          Для Mac с чипом Apple M выбирайте AppleSilicon.dmg, для Mac с процессором Intel — Intel.dmg. Для Windows скачайте PdfTool.exe.
+          NOTES
+          gh release create v1.9.1-dev.5 --target "$SOURCE" --prerelease --latest=false \
+            --title "PdfTool 1.9.1-dev.5" --notes-file notes.md \
+            out/PdfTool.exe out/PdfTool-1.9.1-dev.5-mac-AppleSilicon.dmg \
+            out/PdfTool-1.9.1-dev.5-mac-Intel.dmg out/SHA256SUMS
