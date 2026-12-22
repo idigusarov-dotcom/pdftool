@@ -12,10 +12,48 @@ from PIL import Image
 
 from . import retouch as rt
 from .ink import extract_ink, to_png_bytes
-from .pdfutil import Cancelled, NRect, PdfError, check_page, insert_png, render_page, save_doc, open_pdf
+from .logsetup import log
+from .pdfutil import (Cancelled, NRect, PdfError, check_page, insert_png, open_pdf, page_derotation,
+                      render_matrix, render_page, save_doc)
 
 CUT_DPI = 300
 TRIM_PAD = 6
+
+
+def _without_pdf_text(doc, index, dpi, x, y, original):
+    """Растеризуем тот же участок без шрифтовых объектов. Внутри букв остаются
+    линии пера, рисунки и изображения. Скрытый слой OCR сам по себе ничего не меняет."""
+    if not doc.is_pdf:
+        return original
+    try:
+        source = doc[index]
+        matrix = render_matrix(source, dpi)
+        h, w = original.shape[:2]
+        clip = pymupdf.Rect(x, y, x + w, y + h) * ~matrix
+        area = clip * page_derotation(source)
+        if not any(kind in ("fill-text", "stroke-text") and area.intersects(bbox)
+                   for kind, bbox in source.get_bboxlog()):
+            return original
+        # Не применяем чужие пометки редактирования и не меняем видимость слоёв.
+        if doc.get_ocgs() or any(source.annots(types=[pymupdf.PDF_ANNOT_REDACT])):
+            return original
+        with pymupdf.open() as copy:
+            copy.insert_pdf(doc, from_page=index, to_page=index, links=False)
+            page = copy[0]
+            if page.rect != source.rect:
+                return original
+            page.add_redact_annot(area, fill=False, cross_out=False)
+            if not page.apply_redactions(images=0, graphics=0, text=0):
+                return original
+            pix = page.get_pixmap(matrix=matrix, clip=clip)
+            left, top = x - pix.x, y - pix.y
+            if left >= 0 and top >= 0 and left + w <= pix.width and top + h <= pix.height:
+                rgb = np.frombuffer(pix.samples_mv, np.uint8).reshape(pix.height, pix.width, 3)
+                return rgb[top:top+h, left:left+w].copy()
+    except Exception:
+        # У повреждённого PDF иногда доступно только изображение страницы.
+        log.debug("Очистка по изображению страницы", exc_info=True)
+    return original
 
 
 def cut_parts(doc: pymupdf.Document, page: int, rect: NRect, mode: str = "blue", sensitivity: float = 0.5,
@@ -33,13 +71,17 @@ def cut_parts(doc: pymupdf.Document, page: int, rect: NRect, mode: str = "blue",
         auto = np.dstack([crop, np.full(crop.shape[:2], 255, np.uint8)])
     else:
         context = None
+        source = crop
         if mode in ("any", "black"):
             # Рамка нередко проходит посередине строки. Для распознавания букв
             # видим ещё 8 мм снаружи, но вырезаем и корректируем только саму рамку.
             pad = round(dpi * 8 / 25.4)
             x, y = max(0, x0 - pad), max(0, y0 - pad)
-            context = img[y:y1 + pad, x:x1 + pad], np.s_[y0-y:y1-y, x0-x:x1-x]
-        auto = extract_ink(crop, uniform=not keep_colors, mode=mode, sensitivity=sensitivity, context=context)
+            padded = _without_pdf_text(doc, page, dpi, x, y, img[y:y1 + pad, x:x1 + pad])
+            region = np.s_[y0-y:y1-y, x0-x:x1-x]
+            context = padded, region
+            source = padded[region]
+        auto = extract_ink(source, uniform=not keep_colors, mode=mode, sensitivity=sensitivity, context=context)
     return auto, crop, box, (w, h)
 
 

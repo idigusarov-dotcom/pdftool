@@ -54,6 +54,7 @@ jobs:
             $tests = @(
               "tests/test_retouch_paint.py"
               "tests/test_retouch_sample.py"
+              "tests/test_retouch_reclean.py"
               "tests/test_page_retouch_ui.py"
               "tests/test_fragment_directions.py"
               "tests/test_fragment_workspace.py::test_compact_transfer_keeps_placement_and_opens_written_file"
@@ -205,6 +206,7 @@ jobs:
             tests/test_platform.py::test_preview_extract_and_save_current_pages \
             tests/test_retouch_paint.py \
             tests/test_retouch_sample.py \
+            tests/test_retouch_reclean.py \
             tests/test_page_retouch_ui.py \
             tests/test_fragment_directions.py \
             tests/test_retouch_zoom.py \

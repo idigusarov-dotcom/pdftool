@@ -12,6 +12,7 @@ from app.core.form_lines import strip_form_lines
 
 @pytest.mark.parametrize(("kind", "angle"), [
     ("solid", 0), ("solid", -4.5), ("dashed", 2.4), ("vertical", -1.7), ("short", 1.3),
+    ("dots", 0), ("dots", 6), ("sparse", -3.35), ("grid", 0), ("grid", 1.3),
 ])
 def test_jpeg_rules_with_crossing_strokes(kind, angle):
     paper = Image.new("L", (640, 180), 255)
@@ -19,9 +20,15 @@ def test_jpeg_rules_with_crossing_strokes(kind, angle):
     d = ImageDraw.Draw(paper)
     if kind == "vertical":
         d.line((305, 4, 305, 170), 40, 2)
-    elif kind == "dashed":
-        for x in range(40, 580, 18):
-            d.line((x, 125, x + 10, 125), 40, 2)
+    elif kind in ("dots", "sparse", "dashed"):
+        step, length = {"dots": (9, 2), "sparse": (24, 7), "dashed": (18, 11)}[kind]
+        for x in range(40, 580, step):
+            d.line((x, 125, x + length - 1, 125), 40, 2)
+    elif kind == "grid":
+        for x in range(40, 601, 112):
+            d.line((x, 65, x, 125), 40, 2)
+        for y in (65, 125):
+            d.line((40, y, 600, y), 40, 2)
     else:
         d.line((40, 125, 120 if kind == "short" else 580, 125), 40, 2)
 
@@ -85,3 +92,72 @@ def test_clipped_caption_cannot_hide_main_rule():
     for x in range(330, 595, 14):
         alpha[-1, x:x + 8] = 1
     assert not strip_form_lines(alpha)[125:140].any()
+
+
+def test_handwritten_underline_bends_gradually():
+    pen = Image.new("L", (800, 165))
+    ImageDraw.Draw(pen).line([(53, 111), (146, 109), (321, 106), (459, 109), (598, 115)], 255, 4)
+    alpha = np.asarray(pen, np.float32) / 255
+    np.testing.assert_array_equal(strip_form_lines(alpha), alpha)
+
+
+def test_checkbox_with_cross_at_corners():
+    paper = Image.new("L", (260, 140))
+    pen = paper.copy()
+    ImageDraw.Draw(paper).rectangle((106, 48, 150, 92), outline=255, width=3)
+    d = ImageDraw.Draw(pen)
+    d.line((96, 38, 160, 102), 255, 5)
+    d.line((160, 38, 96, 102), 255, 5)
+    hand = np.asarray(pen) > 0
+    clear = np.asarray(pen.filter(ImageFilter.MaxFilter(5))) == 0
+    result = strip_form_lines((np.asarray(paper) > 0) | hand)
+    assert result[hand].mean() > .96
+    assert not result[clear].any()
+    # Обе диагонали остаются непрерывными и за пределами рамки.
+    assert result[np.arange(38, 103), np.arange(96, 161)].all()
+    assert result[np.arange(38, 103), np.arange(160, 95, -1)].all()
+
+
+def test_table_reports_distinct_column_junctions_only():
+    alpha = np.zeros((180, 400), np.float32)
+    for x in (20, 84, 380):
+        alpha[25:155, x - 1:x + 2] = 1
+    for y in (25, 87, 154):
+        alpha[y - 1:y + 2, 20:381] = 1
+    grid = []
+    result = strip_form_lines(alpha, grid=grid)
+    assert not result.any()
+    np.testing.assert_allclose([line.intercept for line, _ in grid], [20, 84, 380], atol=1)
+    for _, junctions in grid:
+        np.testing.assert_allclose(junctions, [25, 87, 154], atol=1)
+
+
+@pytest.mark.parametrize(("angle", "color", "quality"), [
+    (1.25, (29, 48, 142), 85),
+    (-1.6, (30, 30, 30), 80),
+])
+def test_skewed_checkboxes_with_ticks_and_cross(angle, color, quality):
+    from app.core.ink import extract_ink
+
+    paper = Image.new("L", (800, 310))
+    pen = paper.copy()
+    d = ImageDraw.Draw(pen)
+    for y in (73, 157, 241):
+        ImageDraw.Draw(paper).rectangle((662, y - 41, 706, y + 3), outline=255, width=3)
+        if y == 157:
+            d.line((654, y - 51, 719, y + 14), 255, 5)
+            d.line((718, y - 51, 648, y + 14), 255, 5)
+        else:
+            d.line([(659, y - 29), (677, y + 2), (690, y - 16), (727, y - 58)], 255, 6)
+    paper, pen = (im.rotate(angle, Image.Resampling.BICUBIC) for im in (paper, pen))
+    scan = Image.new("RGB", paper.size, (252, 251, 246))
+    scan.paste((63, 63, 63), mask=paper)
+    scan.paste(color, mask=pen)
+    jpeg = io.BytesIO()
+    scan.save(jpeg, "JPEG", quality=quality)
+    with Image.open(jpeg) as decoded:
+        result = extract_ink(np.asarray(decoded), mode="any")[..., 3] > 60
+    hand = np.asarray(pen) > 135
+    clear = np.asarray(pen.filter(ImageFilter.MaxFilter(5))) < 30
+    assert result[hand].mean() > .98
+    assert result[(np.asarray(paper) > 120) & clear].mean() < .02

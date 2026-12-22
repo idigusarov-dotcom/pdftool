@@ -20,7 +20,7 @@ from ..core import fragment as fr
 from ..core import retouch as rt
 from . import style
 from .infra import settings
-from .widgets import big_button, np_to_pixmap
+from .widgets import big_button, error, np_to_pixmap, progress_window
 
 DLG_DPI = fr.CUT_DPI     # один пиксель в окне соответствует одному пикселю итогового штампа
 BRUSH_MIN, BRUSH_MAX, BRUSH_DEFAULT = 1, 240, 28   # диаметр в пикселях
@@ -429,7 +429,15 @@ class RetouchDialog(QDialog):
         size.addWidget(self.sl_size, 2)
         size.addWidget(self.sp_size)
         size.addStretch(1)
+        self.btn_reclean = big_button(
+            "Повторить автоочистку", self.reclean, icon_name="scan-search",
+            tip="Ещё раз убрать печатный текст и линии, в том числе в местах возврата чернил. "
+                "Кисть и ластик сохранятся. Можно отменить.")
+        self.btn_reclean.setAccessibleName("Повторить автоочистку")
+        self.btn_reclean.setVisible(mode not in ("page", "none"))
+        size.addWidget(self.btn_reclean)
         self.chk_orig = QCheckBox("Показать исходник")
+        self.chk_orig.setAccessibleName("Показать исходник")
         self.chk_orig.setToolTip("Сравнить с участком до правок (O)" if self.page_mode else
                                  "Бледно показать скан под фрагментом, чтобы видеть, что можно вернуть (O)")
         self.chk_orig.toggled.connect(self._show_orig)
@@ -550,7 +558,7 @@ class RetouchDialog(QDialog):
 
         bottom = QHBoxLayout()
         bottom.setSpacing(8)
-        self.btn_undo = big_button("", self.undo, icon_name="undo-2", ghost=True, tip="Отменить мазок (Ctrl + Z)")
+        self.btn_undo = big_button("", self.undo, icon_name="undo-2", ghost=True, tip="Отменить действие (Ctrl + Z)")
         self.btn_redo = big_button("", self.redo, icon_name="redo-2", ghost=True,
                                    tip="Повторить (Ctrl + Shift + Z или Ctrl + Y)")
         self.btn_reset = big_button("Сбросить", self.reset, icon_name="refresh-ccw", ghost=True,
@@ -628,6 +636,11 @@ class RetouchDialog(QDialog):
         if self._compact == compact:
             return
         self._compact = compact
+        self.btn_reclean.setText("Автоочистка" if compact else "Повторить автоочистку")
+        compact_tools = compact and not self.btn_reclean.isHidden()
+        self.chk_orig.setText("Исходник" if compact_tools else "Показать исходник")
+        self.sp_size.setMaximumWidth(89 if compact_tools else 160)
+        self.sl_size.setMinimumWidth(50 if compact_tools else 75)
         self.btn_clean.setAccessibleName("Убрать жёлтые пятна")
         self.btn_clean.setText("" if compact else "Убрать жёлтые пятна")
         self.btn_restore.setText("Вернуть" if compact or self.page_mode else "Вернуть чернила")
@@ -702,6 +715,7 @@ class RetouchDialog(QDialog):
                     hint = "Проведите кистью, чтобы вернуть участок к виду до открытия этого окна."
         self.view.cursor_item.hide()
         self.view.viewport().setCursor(Qt.CrossCursor if self.view.picking else Qt.BlankCursor)
+        self._tool_hint = hint
         self.hint.setText(hint)
         self._update_cursor_color()
         self._update_sample_preview()
@@ -848,10 +862,10 @@ class RetouchDialog(QDialog):
     def strokes(self) -> tuple:
         return self.hist[self.pos]
 
-    def _push(self, strokes: tuple):
+    def _push(self, strokes: tuple, result=None):
         self.hist = self.hist[:self.pos + 1] + [strokes]
         self.pos += 1
-        self._result = None
+        self._result = result
         self._render()
 
     def undo(self):
@@ -869,6 +883,25 @@ class RetouchDialog(QDialog):
     def reset(self):
         if self.strokes():
             self._push(())
+
+    def reclean(self):
+        if self.page_mode or self.mode == "none" or self._cur:
+            return
+        self.view.finish_pinch()
+        try:
+            with progress_window(self, "Проверяю фрагмент на печатный текст и линии…") as job:
+                updated, result = job.run(self.renderer.reclean, self.strokes())
+        except fr.Cancelled:
+            return
+        except Exception as exc:
+            error(self, f"Не удалось повторить автоочистку. {exc}")
+            return
+        self.chk_orig.setChecked(False)
+        if np.array_equal(result, self._layer()):
+            self.hint.setText("Автоочистка завершена. Дополнительных изменений нет.")
+            return
+        self._push(updated, result)
+        self.hint.setText("Автоочистка выполнена. Для сравнения нажмите «Отменить».")
 
     def clean_yellow(self):
         # Меняем только возврат. Предыдущие и последующие цветные мазки остаются на своих местах.
@@ -968,6 +1001,8 @@ class RetouchDialog(QDialog):
 
     def _render(self, live: bool = False):
         self.view.finish_pinch()
+        if not live:
+            self.hint.setText(self._tool_hint)
         if self.page_mode:
             if live and self._cur:
                 x, y, pixels = self.renderer.preview(self._cur, self._layer())
@@ -978,7 +1013,7 @@ class RetouchDialog(QDialog):
             self.live_item.setPixmap(QPixmap())
         self.res_item.setPixmap(np_to_pixmap(self._layer(live)))
         n = len(self.strokes())
-        self.lbl_count.setText(f"Ручных правок: {n}" if n else "Без ручных правок")
+        self.lbl_count.setText(f"Правок: {n}" if n else "Без ручных правок")
         self.btn_undo.setEnabled(self.pos > 0)
         self.btn_redo.setEnabled(self.pos < len(self.hist) - 1)
         self.btn_reset.setEnabled(bool(n))

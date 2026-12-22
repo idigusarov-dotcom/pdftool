@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout, QInput
                                QVBoxLayout, QWidget)
 
 from ..core import fragment as fr
-from ..core import image_export, pages
+from ..core import image_export, pages, retouch
 from ..core.ink import FRAGMENT_MODES
 from ..core.logsetup import log
 from ..core.intake import file_label, opened_from
@@ -727,7 +727,8 @@ class FragmentTab(QWidget, UndoMixin):
         mode, sens, keep = self._params()
         # Распознавание печатных букв и тонких линий зависит от разрешения.
         # В режиме «всё, кроме белого» и после рисования показываем итоговый растр.
-        dpi = fr.CUT_DPI if mode == "any" or fr.has_paint(self.cur_retouch) else PREVIEW_DPI
+        full = mode == "any" or fr.has_paint(self.cur_retouch) or retouch.has_auto_clean(self.cur_retouch)
+        dpi = fr.CUT_DPI if full else PREVIEW_DPI
         rgba = fr.cut(self.src, self.sp_src.value() - 1, nr, mode, sens, keep, dpi=dpi,
                       retouch=self.cur_retouch)
         # На экране и в PNG поля должны быть одинакового физического размера.
@@ -777,7 +778,7 @@ class FragmentTab(QWidget, UndoMixin):
         self.btn_stamp.setEnabled(self.view_src.get_nrect() is not None)
         self.btn_fragment.setEnabled(self.btn_stamp.isEnabled())
         n = len(self.cur_retouch)
-        self.lbl_retouch.setText(f"Ручных правок: {n}" if n else "")
+        self.lbl_retouch.setText(f"Правок: {n}" if n else "")
         self.lbl_retouch.setToolTip("Правки сохраняются при смене чувствительности, режима и рамки; "
                                     "сбрасываются при смене страницы или файла «Откуда»")
         self.lbl_retouch.setVisible(bool(n))

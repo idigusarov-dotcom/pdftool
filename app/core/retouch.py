@@ -13,10 +13,11 @@ from math import floor
 import numpy as np
 from PIL import Image, ImageDraw
 
-from .ink import ink_color_for, unblend_white
+from .ink import ink_color_for, refine_ink, unblend_white
 
 ERASE, RESTORE, PAINT = "erase", "restore", "paint"
 RESTORE_CLEAN = "restore_clean"
+AUTO_CLEAN = "auto_clean"
 _CODE = {ERASE: 1, RESTORE: 2, RESTORE_CLEAN: 3, PAINT: 4}
 PAPER_BLOCK = 48
 
@@ -81,6 +82,10 @@ class Stroke:
 
 
 Retouch = tuple  # tuple[Stroke, ...] — неизменяемый, удобно для отмены и сравнения
+
+
+def has_auto_clean(strokes):
+    return any(s.op == AUTO_CLEAN for s in strokes)
 
 
 def _mask(stroke: Stroke, box, page_px):
@@ -233,14 +238,34 @@ class Renderer:
         layer[keep] = self.auto[keep]
         return layer
 
+    @cached_property
+    def refined(self):
+        drop = refine_ink(self.auto, self.crop, self.mode)
+        if not drop.any():
+            return self.auto
+        out = self.auto.copy()
+        out[drop] = 0
+        return out
+
+    def reclean(self, strokes, progress):
+        """Один шаг истории. Повторный запуск без новых правок не накапливает потери."""
+        progress(0, 2)
+        updated = tuple(s for s in strokes if s.op != AUTO_CLEAN) + (Stroke(AUTO_CLEAN, 0, ()),)
+        _ = self.refined
+        progress(1, 2)
+        result = self.render(updated)
+        progress(2, 2)
+        return updated, result
+
     def _erase(self, part, area, mask, stroke):
         part[mask] = 0
 
-    def _paint(self, part, area, mask, stroke):
+    def _paint(self, part, area, mask, stroke, restore_from=None):
         if stroke.op == ERASE:
             self._erase(part, area, mask, stroke)
         elif stroke.op in (RESTORE, RESTORE_CLEAN):
-            part[mask] = self.restored[area][mask]
+            source = self.restored if restore_from is None else restore_from
+            part[mask] = source[area][mask]
             if stroke.op == RESTORE_CLEAN:
                 part[mask & yellow_stains(self.crop[area])] = 0
         elif stroke.op == PAINT and (stroke.sample is not None or stroke.rgba is not None):
@@ -258,15 +283,23 @@ class Renderer:
             part[coords] = np.asarray(Image.alpha_composite(pixels, ink))[0]
 
     def render(self, strokes, base=None):
-        out = (self.auto if base is None else base).copy()
-        for stroke in strokes:
+        # Повторный проход — граница в истории. Более ранний возврат снова
+        # фильтруем, более поздний может вернуть даже удалённую букву. Ластик
+        # и кисть (включая полупрозрачные образцы) воспроизводим как обычно.
+        last = -1
+        if self.mode != "none" and base is None:
+            last = max((i for i, s in enumerate(strokes) if s.op == AUTO_CLEAN), default=-1)
+        if base is None:
+            base = self.refined if last >= 0 else self.auto
+        out = base.copy()
+        for i, stroke in enumerate(strokes):
             if not stroke.points:
                 continue
             region = _mask(stroke, self.box, self.page_px)
             if region is None:
                 continue
             area, mask = region
-            self._paint(out[area], area, mask, stroke)
+            self._paint(out[area], area, mask, stroke, restore_from=base if i < last else None)
         return out
 
 

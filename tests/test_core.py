@@ -231,6 +231,11 @@ def test_fragment_cut_modes(mode, keep, tmp_path):
     from app.core import fragment as fr
     d = pymupdf.open(SYN)
     stamp = NRect(0.445, 0.582, 0.675, 0.738)
+    if mode == "black":
+        # У синей печати чёрным набраны только «М.П.» и «Исполнитель».
+        # Проверяем отсутствие этих букв, а покрытие измеряем на чёрном росчерке.
+        assert not fr.cut(d, 0, stamp, mode, 0.5, keep, dpi=150)[..., 3].any()
+        stamp = NRect(0.10, 0.545, 0.53, 0.60)
     rgba = fr.cut(d, 0, stamp, mode, 0.5, keep, dpi=150)
     a = rgba[..., 3]
     if mode == "none":

@@ -316,6 +316,7 @@ def _ink_alpha_core(rgb: np.ndarray, mode: str, sensitivity: float, gate=None, c
         a = np.maximum(a, chroma * 0.9 * g) * not_colored
     if mode in ("any", "black"):
         from .form_lines import strip_form_lines
+        from .form_numbers import strip_row_numbers
         from .form_text import strip_form_text
         from .pen_color import chromatic_support
 
@@ -334,8 +335,11 @@ def _ink_alpha_core(rgb: np.ndarray, mode: str, sensitivity: float, gate=None, c
             shade = np.clip((paper_c.mean() - _x.mean(-1) - 7) / 16, 0, 1)
             fringe = colored & (spread < 80)
             a = np.maximum(a, chroma * colored * g) * np.where(fringe, shade, 1)
-        a = strip_form_lines(a, protected=protected)
-        a = strip_form_text(a, rgb, protected, gate is not None, context)
+        grid = []
+        with_text = strip_form_lines(a, protected=protected, grid=grid)
+        a = strip_form_text(with_text, rgb, protected, gate is not None, context)
+        if len(grid) >= 2:
+            a = strip_row_numbers(a, with_text, protected, grid)
     return a.astype(np.float32)
 
 
@@ -489,10 +493,9 @@ def _remove_specks(a: np.ndarray, radius: int = 7, min_pixels: int = 30) -> np.n
     0,5 толщины, вытянутость до 2,5 раз (обрывки линий бланка и волоски так не выглядят), (3) уверенно
     закрашена, (4) лежит вплотную к уже принятым чернилам (не дальше ~4 толщин штриха), (5) стоит «на строке»
     рядом с буквой (см. _beside_letters).
+    У тонких штрихов сохраняем также короткие изгибы, соединённые с буквой.
     Пыль посреди пустого места по-прежнему убирается."""
     from PIL import ImageFilter
-    # бледная ручка: слабая альфа, порог 0.5 съедает штрих; обычная шариковая при 0.35
-    # оставляет кайму и обрывки линии бланка.
     # бледная ручка даёт мало «уверенных» пикселей — порог 0.5 съедает штрих;
     # обычная шариковая (тысячи пикселей >0.5) при 0.35 оставляет кайму бланка.
     core_t = 0.5 if int((a > 0.5).sum()) >= 2000 else 0.35
@@ -515,9 +518,21 @@ def _remove_specks(a: np.ndarray, radius: int = 7, min_pixels: int = 30) -> np.n
         near = np.asarray(near) != 0
         comps = _components(lost & near) if (lost & near).sum() < 20000 else []
         rescue = np.zeros_like(core)
+        adjacent = None
         for ys, xs in comps:
             n = len(ys)
             bw, bh = xs.max() - xs.min() + 1, ys.max() - ys.min() + 1
+            # У тонкой ручки дуга буквы может не набрать 30 пикселей в окне.
+            # Возвращаем короткие участки с непосредственным контактом с буквой.
+            # Не восстанавливаем изолированные точки, прямые линии и их бахрому.
+            if (core_t < .5 and sw <= 2.5 and min(bw, bh) >= 3
+                    and max(bw, bh) <= min(reach, 3 * min(bw, bh))
+                    and n >= 1.25 * max(bw, bh) and float(a[ys, xs].mean()) >= .6):
+                if adjacent is None:
+                    adjacent = np.asarray(Image.fromarray(kept).filter(ImageFilter.MaxFilter(3)))
+                if adjacent[ys, xs].any():
+                    rescue[ys, xs] = True
+                    continue
             if (n >= max(4, 0.33 * sw * sw) and max(bw, bh) <= 2.5 * sw + 2
                     and min(bw, bh) >= max(2, 0.5 * sw) and max(bw, bh) <= 2.5 * min(bw, bh)
                     and n >= 0.5 * bw * bh and float(a[ys, xs].mean()) >= 0.6
@@ -555,6 +570,67 @@ def extract_ink(rgb: np.ndarray, color=None, uniform: bool = True,
     else:
         col = unblend_white(rgb, a)
     return np.dstack([col, (a * 255).astype(np.uint8)]).astype(np.uint8)
+
+
+def _darker_pen(source, visible, protected):
+    """Два устойчивых тона чёрного. Сравниваем уже убранную печать с оставшимися
+    чернилами. У шумного снимка без отчётливых пиков такое разделение ненадёжно."""
+    from PIL import ImageFilter
+
+    gray = np.asarray(Image.fromarray(source).convert("L"))
+    core = (gray < 140) & ~protected
+    form = np.bincount(gray[core & ~visible], minlength=256)
+    dark = form.argmax()
+    if dark < 6 or form[dark] < max(100, .20 * form.sum()):
+        return None
+    ink = np.bincount(gray[core & visible], minlength=256)
+    peak = ink[:dark-5].argmax()
+    if ink[peak] < max(60, .12 * ink.sum()) or form[peak] >= .5 * form[dark]:
+        return None
+    # Тонкие сглаженные края пера светлее сердцевины.
+    pen = gray < (dark + peak) / 2
+    edge = np.asarray(Image.fromarray(pen).filter(ImageFilter.MaxFilter(3)))
+    return edge & (gray != dark)
+
+
+def refine_ink(auto: np.ndarray, crop: np.ndarray, mode: str) -> np.ndarray:
+    """Второй проход по оставшимся штрихам. Возвращаем только маску удаления,
+    чтобы повторная обработка не меняла прозрачность и оттенки самих чернил."""
+    from .form_lines import strip_form_lines
+    from .form_text import strip_form_text
+    from .pen_color import chromatic_support
+
+    alpha = auto[..., 3].astype(np.float32) / 255
+    visible = alpha > 0
+    if not visible.any() or mode == "none":
+        return np.zeros_like(visible)
+    source = normalize_photo(crop)
+    if mode == "black":
+        protected = np.zeros_like(visible)
+    else:
+        # Даже при перекраске в один цвет отличаем ручку по цвету оригинала.
+        protected = chromatic_support(source, _paper_ref(source)[1], blue_only=mode == "blue")
+    if not (visible & ~protected).any():
+        return np.zeros_like(visible)
+    remaining = alpha
+    if mode in ("any", "black"):
+        pen = _darker_pen(source, visible, protected)
+        if pen is not None:
+            protected |= pen
+            # Без тёмного росчерка снова видна базовая линия букв на пересечении.
+            remaining = strip_form_text(remaining, source, protected)
+    # Удалённые линии больше не склеивают соседние буквы. Контраст берём
+    # с исходника, на усиленной маске склеиваются тонкие штрихи ручки.
+    remaining = strip_form_lines(remaining, protected=protected)
+    rgb = source.copy()
+    paper = _paper_ref(rgb)[1]
+    for turn in (0, 1):
+        rgb[remaining == 0] = paper
+        a = np.rot90(remaining, turn)
+        cleaned = strip_form_text(a, np.rot90(rgb, turn), np.rot90(protected, turn))
+        remaining = np.rot90(cleaned, -turn)
+    remaining = _remove_specks(remaining)
+    return visible & ~protected & (remaining == 0)
 
 
 def unblend_white(rgb: np.ndarray, alpha: np.ndarray, paper=255.0) -> np.ndarray:
