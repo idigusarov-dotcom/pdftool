@@ -129,10 +129,10 @@ FRAGMENT_MODES = {"blue": "синие чернила", "black": "чёрные ч
                   "any": "всё, кроме белого фона", "none": "без удаления фона (как есть)"}
 
 
-def _remove_long_lines(mask: np.ndarray, min_len: int) -> np.ndarray:
+def _remove_long_lines(mask: np.ndarray, min_len: int, *, axes=(1, 0)) -> np.ndarray:
     """Убирает длинные горизонтальные и вертикальные отрезки (линии бланка)."""
     out = mask.copy()
-    for axis in (1, 0):
+    for axis in axes:
         m = mask if axis == 1 else mask.T
         o = out if axis == 1 else out.T
         # длина серии подряд идущих пикселей вдоль оси
@@ -593,6 +593,27 @@ def _darker_pen(source, visible, protected):
     return edge & (gray != dark)
 
 
+def _text_across_stroke(alpha, source, protected):
+    """Прямой штрих иногда склеивает целое слово. Отделяем его для поиска
+    печатных букв и уточняем маску только рядом с этим штрихом."""
+    from PIL import ImageFilter
+    from .form_text import strip_form_text
+
+    gray = np.asarray(Image.fromarray(source).convert("L"))
+    core = (gray < 130) & ~protected
+    spans = core & ~_remove_long_lines(core, 40, axes=(1,))
+    if np.count_nonzero(spans & (alpha > .4)) < 40:
+        return alpha
+    line = Image.fromarray(spans)
+    pen = np.asarray(line.filter(ImageFilter.MaxFilter(3)))
+    clean = strip_form_text(alpha, source, protected | pen)
+    if clean is alpha:
+        return alpha
+    near = Image.fromarray(spans.astype(np.uint8) * 255).filter(ImageFilter.BoxBlur((0, 24)))
+    outside = ~np.asarray(line.filter(ImageFilter.MaxFilter(5)))
+    return np.where((np.asarray(near) > 0) & outside, clean, alpha)
+
+
 def refine_ink(auto: np.ndarray, crop: np.ndarray, mode: str) -> np.ndarray:
     """Второй проход по оставшимся штрихам. Возвращаем только маску удаления,
     чтобы повторная обработка не меняла прозрачность и оттенки самих чернил."""
@@ -613,6 +634,7 @@ def refine_ink(auto: np.ndarray, crop: np.ndarray, mode: str) -> np.ndarray:
     if not (visible & ~protected).any():
         return np.zeros_like(visible)
     remaining = alpha
+    pen = None
     if mode in ("any", "black"):
         pen = _darker_pen(source, visible, protected)
         if pen is not None:
@@ -629,6 +651,8 @@ def refine_ink(auto: np.ndarray, crop: np.ndarray, mode: str) -> np.ndarray:
         a = np.rot90(remaining, turn)
         cleaned = strip_form_text(a, np.rot90(rgb, turn), np.rot90(protected, turn))
         remaining = np.rot90(cleaned, -turn)
+    if mode in ("any", "black") and pen is None:
+        remaining = _text_across_stroke(remaining, source, protected)
     remaining = _remove_specks(remaining)
     return visible & ~protected & (remaining == 0)
 

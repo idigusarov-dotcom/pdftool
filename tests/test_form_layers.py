@@ -82,3 +82,23 @@ def test_second_pass_uses_distinct_ink_tones_and_preserves_crossing():
     assert not drop[pen].any()
     assert print_only.sum() > 100
     assert drop[print_only].mean() > .65
+
+
+def test_same_tone_letters_touching_a_long_stroke():
+    page = Image.new("RGB", (580, 150), "white")
+    d = ImageDraw.Draw(page)
+    color = (30, 30, 30)
+    for y in (41, 98):
+        d.text((24, y), "Заявитель проверил документы", color,
+               font=ImageFont.truetype(SERIF, 26), anchor="ls")
+    stroke = Image.new("L", page.size)
+    ImageDraw.Draw(stroke).line((135, 95, 430, 95), 255, width=4)
+    page.paste(color, (0, 0, *page.size), mask=stroke)
+    source = np.asarray(page)
+    auto = extract_ink(source, mode="any")
+    drop = refine_ink(auto, source, "any")
+    visible = auto[..., 3] > 60
+    pen = np.asarray(stroke) > 0
+    assert visible[pen].all() and not drop[pen].any()
+    assert (visible & ~pen).sum() > 1000
+    assert drop[visible & ~pen].mean() > .7

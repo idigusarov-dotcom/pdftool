@@ -101,7 +101,7 @@ def _continues(core, x, m, b, radius):
             core[y + radius + 1:y + radius + 5, xx].sum() >= 3)
 
 
-def _rules(core, vertical):
+def _rules(core, vertical, *, slopes=(0, -.04, .04, -.08, .08, -.12, .12), gap=22):
     """Ищем соосные узкие отрезки одинаковой толщины. Наклон уточняем по их серединам."""
     w = core.shape[1]
     # У букв тоже есть прямые стойки. Вертикальный разделитель проходит через большую часть рамки.
@@ -121,11 +121,11 @@ def _rules(core, vertical):
     claimed = np.zeros(len(x), bool)
     pending = []
     # Грубые углы и две сдвинутые сетки, чтобы линия не разрывалась на краю корзины.
-    for slope in (0, -.04, .04, -.08, .08, -.12, .12):
+    for slope in slopes:
         for offset in (0, 2):
             bins = np.floor((center - slope * x + offset) / 4).astype(np.int32)
             order = np.argsort(bins, kind="stable")
-            breaks = (np.diff(bins[order]) != 0) | (np.diff(x[order]) > 22)
+            breaks = (np.diff(bins[order]) != 0) | (np.diff(x[order]) > gap)
             cuts = np.r_[0, np.flatnonzero(breaks) + 1, len(x)]
             lengths = np.diff(cuts)
             spans = x[order[cuts[1:] - 1]] - x[order[cuts[:-1]]] + 1
@@ -261,6 +261,25 @@ def _grid_columns(rules, junctions):
     return sorted(columns, key=lambda col: col[0].intercept)
 
 
+def _covered_dashes(neutral, protected, rules):
+    """Пересчитать пунктир по серым штрихам, когда цветная ручка перекрыла его ось."""
+    # Оценка наклона по бланку не разбивает длинный пунктир между угловыми корзинами.
+    angle = np.median([r.slope for r in rules])
+    for r in _rules(neutral, False, slopes=(angle,), gap=50):
+        if r.short or r.needs_grid:
+            continue
+        x = np.arange(r.start, r.end + 1)
+        y = np.rint(r.slope * x + r.intercept).astype(int).clip(0, len(neutral) - 1)
+        ink, color = neutral[y, x], protected[y, x]
+        if not color.any() or ink.mean() > .75:
+            continue
+        # Длинная запись разрывает отдельные штрихи. При большом перекрытии
+        # достаточно нескольких фрагментов уже подтверждённой толщины и наклона.
+        covered = len(x) > .4 * neutral.shape[1] and color.mean() > .15
+        if _periodic(x[ink]) or (covered and sum(1 for _ in _runs(ink)) >= 6):
+            yield r
+
+
 def strip_form_lines(alpha: np.ndarray, *, protected: np.ndarray | None = None,
                      grid: list[tuple[_Rule, list[float]]] | None = None) -> np.ndarray:
     """Снять линовку, сохранив пересекающие штрихи и цветные чернила.
@@ -290,10 +309,14 @@ def strip_form_lines(alpha: np.ndarray, *, protected: np.ndarray | None = None,
         for rule in rules:
             support[rule.radius] = support.get(rule.radius, 0) + rule.end - rule.start
         main = max(rules, key=lambda r: (support[r.radius], r.end - r.start))
-        for rule in rules:
+        sources = {r: pixels for r in rules}
+        if not vertical and protected is not None and protected.any():
+            neutral = pixels & ~protected
+            sources.update((r, neutral) for r in _covered_dashes(neutral, protected, rules))
+        for rule, source in sources.items():
             radius = rule.radius
-            joins = junctions[rule]
-            if not joins and _bends(rule, rules, pixels):
+            joins = junctions.get(rule, [])
+            if not joins and _bends(rule, rules, source):
                 continue
             if not vertical and not joins and rule.end - rule.start < .6 * w and main.end - main.start > .18 * w:
                 if radius > main.radius or abs(rule.slope - main.slope) > .015:
@@ -307,7 +330,7 @@ def strip_form_lines(alpha: np.ndarray, *, protected: np.ndarray | None = None,
             band &= (x >= rule.start - 2) & (x <= rule.end + 2)
             if joins:
                 original = band.copy()
-            _crossings(pixels, y, x, radius, band, rule.short and not joins, joins)
+            _crossings(source, y, x, radius, band, rule.short and not joins, joins)
             if joins:
                 keep = restored.T if vertical else restored
                 crossing = original & ~band

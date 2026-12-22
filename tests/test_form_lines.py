@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import io
+from pathlib import Path
 
 import numpy as np
 import pytest
-from PIL import Image, ImageChops, ImageDraw, ImageFilter
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 from app.core.form_lines import strip_form_lines
 
@@ -137,8 +138,6 @@ def test_table_reports_distinct_column_junctions_only():
     (-1.6, (30, 30, 30), 80),
 ])
 def test_skewed_checkboxes_with_ticks_and_cross(angle, color, quality):
-    from app.core.ink import extract_ink
-
     paper = Image.new("L", (800, 310))
     pen = paper.copy()
     d = ImageDraw.Draw(pen)
@@ -149,6 +148,27 @@ def test_skewed_checkboxes_with_ticks_and_cross(angle, color, quality):
             d.line((718, y - 51, 648, y + 14), 255, 5)
         else:
             d.line([(659, y - 29), (677, y + 2), (690, y - 16), (727, y - 58)], 255, 6)
+    _check_scanned_form(paper, pen, angle, color, quality)
+
+
+@pytest.mark.parametrize("angle", [1.25, -1.6])
+def test_blue_handwriting_on_skewed_dashes(angle):
+    paper = Image.new("L", (800, 310))
+    pen = paper.copy()
+    font = ImageFont.truetype(str(Path(__file__).resolve().parents[1] / "qa/fonts/MarckScript-Regular.ttf"), 56)
+    d = ImageDraw.Draw(paper)
+    for y, step, length, width, text in (
+        (76, 27, 15, 2, "16 мая"), (168, 12, 6, 3, "08.45"), (260, 39, 22, 2, "Зам. директора"),
+    ):
+        for x in range(219, 745, step):
+            d.line((x, y, x + length - 1, y), 255, width)
+        ImageDraw.Draw(pen).text((277, y + 2), text, font=font, anchor="ls", fill=255)
+    _check_scanned_form(paper, pen, angle, (29, 48, 142), 85)
+
+
+def _check_scanned_form(paper, pen, angle, color, quality):
+    from app.core.ink import extract_ink
+
     paper, pen = (im.rotate(angle, Image.Resampling.BICUBIC) for im in (paper, pen))
     scan = Image.new("RGB", paper.size, (252, 251, 246))
     scan.paste((63, 63, 63), mask=paper)
