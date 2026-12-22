@@ -152,10 +152,14 @@ def test_skewed_checkboxes_with_ticks_and_cross(angle, color, quality):
 
 
 @pytest.mark.parametrize("angle", [1.25, -1.6])
-def test_blue_handwriting_on_skewed_dashes(angle):
+@pytest.mark.parametrize("layout", [None, ImageFont.Layout.BASIC])
+def test_blue_handwriting_on_skewed_dashes(angle, layout):
     paper = Image.new("L", (800, 310))
     pen = paper.copy()
-    font = ImageFont.truetype(str(Path(__file__).resolve().parents[1] / "qa/fonts/MarckScript-Regular.ttf"), 56)
+    # На Mac Pillow может быть без RAQM. Расстояния между буквами
+    # меняются на пиксель, и пунктир оказывается перекрыт в других местах.
+    font = ImageFont.truetype(str(Path(__file__).resolve().parents[1] / "qa/fonts/MarckScript-Regular.ttf"),
+                              56, layout_engine=layout)
     d = ImageDraw.Draw(paper)
     for y, step, length, width, text in (
         (76, 27, 15, 2, "16 мая"), (168, 12, 6, 3, "08.45"), (260, 39, 22, 2, "Зам. директора"),

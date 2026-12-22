@@ -270,13 +270,20 @@ def _covered_dashes(neutral, protected, rules):
             continue
         x = np.arange(r.start, r.end + 1)
         y = np.rint(r.slope * x + r.intercept).astype(int).clip(0, len(neutral) - 1)
-        ink, color = neutral[y, x], protected[y, x]
+        ink = neutral[y, x]
+        # Чернила могут касаться края полосы и не задевать саму ось.
+        rows = (y + np.arange(-r.radius, r.radius + 1)[:, None]).clip(0, len(neutral) - 1)
+        color = protected[rows, x].any(axis=0)
         if not color.any() or ink.mean() > .75:
             continue
         # Длинная запись разрывает отдельные штрихи. При большом перекрытии
         # достаточно нескольких фрагментов уже подтверждённой толщины и наклона.
         covered = len(x) > .4 * neutral.shape[1] and color.mean() > .15
-        if _periodic(x[ink]) or (covered and sum(1 for _ in _runs(ink)) >= 6):
+        # Отдельные штрихи под надписью распадаются на несколько частей.
+        # Проверяем шаг также на открытых участках до и после цветных букв.
+        visible = any(_periodic(x[left:right][ink[left:right]])
+                      for left, right in _runs(~color) if right - left >= 24)
+        if visible or _periodic(x[ink]) or (covered and sum(1 for _ in _runs(ink)) >= 6):
             yield r
 
 
