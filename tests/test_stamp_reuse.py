@@ -1,6 +1,4 @@
-"""Повторные вставки используют встроенное изображение и сохраняют его прозрачность."""
-from collections import Counter
-
+"""Повторные вставки сохраняют прозрачность и не становятся отдельными объектами PDF."""
 import pymupdf as pdf
 import pytest
 from PIL import Image, ImageDraw
@@ -10,7 +8,7 @@ from app.core.pdfutil import Cancelled, NRect
 from app.core.stamps import StampPlacement, apply_stamps
 
 
-def test_repeated_images_and_distinct_alpha_are_reused_within_one_export(tmp_path, monkeypatch):
+def test_repeated_images_keep_alpha_without_image_objects(tmp_path):
     source, result = tmp_path / "source.pdf", tmp_path / "export.pdf"
     with pdf.open() as doc:
         for i in range(8):
@@ -30,32 +28,17 @@ def test_repeated_images_and_distinct_alpha_are_reused_within_one_export(tmp_pat
                 # В том числе равные изображения, загруженные раздельно.
                 placements.append(StampPlacement(page, area, memoryview(images[col]).tobytes()))
 
-    calls = Counter()
-    insert_image = pdf.Page.insert_image
-
-    def record(page, area, **params):
-        if params.get("xref"):
-            assert params.get("stream") is None
-            calls["xref"] += 1
-        else:
-            calls["stream"] += 1
-        return insert_image(page, area, **params)
-
-    monkeypatch.setattr(pdf.Page, "insert_image", record)
     assert apply_stamps(source, result, placements) == len(placements)
-    assert calls == {"stream": 2, "xref": len(placements) - 2}
     with pdf.open(result) as doc:
-        resources = {(image[0], image[1]) for page in doc for image in page.get_images()}
-        assert len(resources) == 2 and len({mask for _, mask in resources if mask}) == 2
+        assert not any(page.get_images() for page in doc)
         for page in doc:
+            assert b"/fzImg" not in page.read_contents() and b"BI" in page.read_contents()
             pix = page.get_pixmap()
             y = int(.5 * pix.height)
             assert pix.pixel(int(.22 * pix.width), y) == (240, 16, 32)
             assert pix.pixel(int(.72 * pix.width), y) == pytest.approx((247, 135, 143), abs=2)
             assert pix.pixel(int(.55 * pix.width), int(.43 * pix.height)) == (255, 255, 255)
     previous = result.read_bytes()
-    calls.clear()
     with pytest.raises(Cancelled):
         apply_stamps(source, result, placements, progress=lambda i, total: i < total // 2)
-    assert calls == {"stream": 2, "xref": len(placements) // 2 - 2}
     assert result.read_bytes() == previous

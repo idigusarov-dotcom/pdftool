@@ -90,7 +90,8 @@ def test_draft_tools_keep_page_do_not_replace_working_pdf_and_close_handles(win,
         result = tmp_path / "result.pdf"
         dlg.draft.export(str(result))
         with pymupdf.open(result) as written:
-            assert "Revised 2" in written[1].get_text() and len(written[2].get_images()) == 1
+            assert "Revised 2" in written[1].get_text()
+            assert not written[2].get_images() and b"BI" in written[2].read_contents()
         dlg.reject()
         assert stamp_doc.is_closed and Path(source).read_bytes() == original_bytes
     finally:

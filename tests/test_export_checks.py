@@ -180,6 +180,21 @@ def test_fragment_save_keeps_placed_when_current_empty(win, tmp_path):
     f.save(out)
     assert os.path.exists(out)
     assert any(k == "ok" and "Поставлено фрагментов: 1" in t for k, t in win.toasts_seen[n:])
+    placed = f.placed[0]
     d = pymupdf.open(out)
-    assert len(d[0].get_images()) == 1
+    page = d[placed.dst_page]
+    assert not page.get_images()
+    contents = page.read_contents()
+    assert b"BI" in contents and b"/fzImg" not in contents
+    pix = page.get_pixmap(dpi=72, alpha=False)
+    img = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3)
+    x0, y0, x1, y1 = placed.dst_rect.to_pixels(pix.width, pix.height)
+    assert (img[y0:y1, x0:x1].max(axis=2) < 80).sum() > 20, "фрагмент скана не попал в рамку"
+    outside = np.any(img < 250, axis=2)
+    outside[max(0, y0 - 2):y1 + 2, max(0, x0 - 2):x1 + 2] = False
+    assert not outside.any(), "фрагмент вышел за рамку размещения"
+    for other in d:
+        if other.number != placed.dst_page:
+            assert not other.get_images()
+            assert other.get_pixmap(dpi=36).pixel(20, 20) == (255, 255, 255)
     d.close()

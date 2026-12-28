@@ -341,7 +341,8 @@ def test_fragment_screen_flow(win, tmp_path):
     before = pymupdf.open(JOB2A)
     after = pymupdf.open(out)
     assert len(after) == len(before)
-    assert len(after[0].get_images()) > len(before[0].get_images())
+    assert len(after[0].get_images()) == len(before[0].get_images())
+    assert after[0].get_pixmap(dpi=20).samples != before[0].get_pixmap(dpi=20).samples
     # исходники не тронуты
     with pytest.raises(Exception):
         f.save(JOB2A)
@@ -378,9 +379,14 @@ def test_fragment_one_piece_on_listed_pages(win, tmp_path):
     out = str(tmp_path / "на_страницах.pdf")
     f.save(out)
     with pymupdf.open(out) as doc:
-        images = [len(page.get_images()) for page in doc]
-    assert images[0] >= 1 and images[1] >= 1 and images[3] >= 1
-    assert images[2] == 0
+        import numpy as np
+        blues = []
+        for page in doc:
+            assert not page.get_images()
+            pix = page.get_pixmap(dpi=30, alpha=False)
+            samples = np.frombuffer(pix.samples, np.uint8).reshape(-1, 3)
+            blues.append(bool(((samples[:, 2] > 140) & (samples[:, 0] < 90)).any()))
+    assert blues == [True, True, False, True]
 
 
 def test_fragment_needs_files(win):

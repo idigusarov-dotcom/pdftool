@@ -118,7 +118,11 @@ def test_core_flows_with_cyrillic_paths(files):
     out = os.path.join(d, "расписки с подписями.pdf")
     rep = signatures.apply_transfer(job, out)
     assert len(rep["placed"]) == 4 and rep["blank"] == [2]
-    assert [len(p.get_images()) for p in pymupdf.open(out)] == [1, 1, 0, 1, 1]
+    with pymupdf.open(out) as saved, pymupdf.open(r) as original:
+        assert [len(p.get_images()) for p in saved] == [0, 0, 0, 0, 0]
+        changed = [saved[i].get_pixmap(dpi=36).samples != original[i].get_pixmap(dpi=36).samples
+                   for i in range(5)]
+    assert changed == [True, True, False, True, True]
     assert pages.merge([a, r], os.path.join(d, "объединённый.pdf")) == 10
     with pymupdf.open(a) as doc:
         assert sorting.guess_all(doc) == ["1", "2", "3", "4", "5"]

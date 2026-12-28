@@ -161,11 +161,7 @@ def test_placement_png_and_saved_pdf_keep_edits(src, dst, tmp_path):
     out = str(tmp_path / "итог.pdf")
     fr.apply(dst, [edited], out).close()
     with pymupdf.open(out) as d:
-        imgs = d[0].get_images(full=True)
-        assert imgs and imgs[0][1]                                # есть маска прозрачности
-        smask = d.extract_image(imgs[0][1])
-        alpha = np.asarray(Image.open(io.BytesIO(smask["image"])).convert("L"))
-        assert alpha.shape == a1.shape and np.array_equal(alpha, a1)
+        assert not d[0].get_images() and b"BI" in d[0].read_contents()
         # на странице: стёртая середина синей линии — белая бумага, возвращённая чёрная — тёмная
         img = render_page(d, 0, 150)
     h, w = img.shape[:2]

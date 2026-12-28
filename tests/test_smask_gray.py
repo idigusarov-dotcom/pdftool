@@ -74,8 +74,9 @@ def test_retouched_fragment_smask_is_device_gray_and_visible(tmp_path):
     pl = _retouched_placement(src)
     assert pl.pdf_image[1] is not None, "с доработкой маска передаётся отдельно"
     fr.apply(dst, [pl], out).close()
-    spaces = _smask_spaces(out)
-    assert spaces and all(s == ("name", "/DeviceGray") for s in spaces), spaces
+    assert _smask_spaces(out) == []
+    with pymupdf.open(out) as saved:
+        assert not saved[0].get_images() and b"BI" in saved[0].read_contents()
     # MuPDF: вставка на месте
     d, b = pymupdf.open(out), pymupdf.open(dst)
     a = np.frombuffer(d[0].get_pixmap(dpi=60).samples, np.uint8).astype(int)
@@ -107,6 +108,7 @@ def test_insert_png_with_mask_writes_device_gray(tmp_path, rotate):
     insert_png(p, pymupdf.Rect(50, 200, 200, 300), to_png_bytes(im))     # без отдельной маски — как раньше
     out = str(tmp_path / "m.pdf")
     d.save(out, garbage=3, deflate=True)
+    pix = np.frombuffer(d[0].get_pixmap(dpi=72).samples, np.uint8).reshape(-1, 3)
     d.close()
-    spaces = _smask_spaces(out)
-    assert len(spaces) == 2 and all(s == ("name", "/DeviceGray") for s in spaces), spaces
+    assert _smask_spaces(out) == []
+    assert ((pix[:, 2] > 120) & (pix[:, 0] < 80)).sum() > 40

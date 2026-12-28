@@ -149,8 +149,9 @@ def test_image_insert():
         assert a[0, 0] == 0 and a[50, 100] == 255
         out = os.path.join(td, "i.pdf")
         imageinsert.insert_image(RECEIPTS, img, NRect(0.1, 0.1, 0.4, 0.2), [0, 2], out)
-        d = pymupdf.open(out)
-        assert len(d[0].get_images()) == len(pymupdf.open(RECEIPTS)[0].get_images()) + 1
+        before, d = pymupdf.open(RECEIPTS), pymupdf.open(out)
+        assert len(d[0].get_images()) == len(before[0].get_images())
+        assert d[0].get_pixmap(dpi=36).samples != before[0].get_pixmap(dpi=36).samples
 
 
 # ---------------- v1.1 ----------------

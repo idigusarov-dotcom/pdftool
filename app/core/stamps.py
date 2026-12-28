@@ -257,7 +257,7 @@ def apply_stamps(source, out, placements, progress=None, *, expected_stamp=None,
             raise Cancelled()
 
     with open_pdf(source) as doc:
-        image_xrefs = {}
+        checked = set()
         for i, stamp in enumerate(placements):
             report(i)
             if not isinstance(stamp.page, int) or isinstance(stamp.page, bool):
@@ -272,10 +272,10 @@ def apply_stamps(source, out, placements, progress=None, *, expected_stamp=None,
                 raise PdfError(f"Штамп находится вне страницы {stamp.page + 1}. Переместите его на лист.")
             if not isinstance(stamp.png, bytes):
                 raise PdfError("Для штампа требуется изображение PNG.")
-            xref = image_xrefs.get(stamp.png, 0)
-            if not xref:
+            if stamp.png not in checked:
                 _check_png(stamp.png)
-            image_xrefs[stamp.png] = insert_png(page, target, stamp.png, image_xref=xref)
+                checked.add(stamp.png)
+            insert_png(page, target, stamp.png)
         report(len(placements))
         with staged_pdf(doc, out, inputs=inputs) as tmp:
             report(len(placements))  # отмена во время записи оставляет прежний результат
