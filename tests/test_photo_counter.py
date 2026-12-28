@@ -202,4 +202,9 @@ def test_transfer_counts_only_areas_with_real_ink(tmp_path):
     assert [i for i, _ in rep["placed"]] == [0, 2]
     assert rep["empty_ink"] == [1]
     with pymupdf.open(out) as d:
-        assert len(d[1].get_images()) == 1 and len(d[0].get_images()) == 2   # на стр. 2 только фон
+        assert [len(p.get_images()) for p in d] == [1, 1, 1]   # подпись в содержимом, не вторым изображением
+        dark = []
+        for page in d:
+            pix = page.get_pixmap(dpi=40, alpha=False)
+            dark.append(int((np.frombuffer(pix.samples, np.uint8) < 180).sum()))
+        assert dark[0] > dark[1] + 100 and dark[1] < 30

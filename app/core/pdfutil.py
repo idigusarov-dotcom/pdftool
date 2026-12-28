@@ -2,16 +2,19 @@
 from __future__ import annotations
 
 import errno
+import io
 import os
 import re
 import sys
 import tempfile
 import unicodedata
+import zlib
 from contextlib import contextmanager
 from dataclasses import dataclass
 
 import numpy as np
 import pymupdf
+from PIL import Image
 
 
 @dataclass
@@ -295,11 +298,18 @@ def page_derotation(page: pymupdf.Page) -> pymupdf.Matrix:
     return unrotate
 
 
+_INLINE_EI = re.compile(rb"(?:^|[\x00\t\n\f\r ])EI(?:[\x00\t\n\f\r ]|$)")
+
+
 def insert_png(page: pymupdf.Page, display_rect: pymupdf.Rect, png: bytes, mask: bytes | None = None,
                *, image_xref: int = 0) -> int:
-    """Вставляет картинку так, как её видно на экране, с учётом /Rotate страницы.
-    display_rect — в координатах отображаемой страницы. Возвращённый xref позволяет
-    повторно использовать ту же картинку и маску внутри открытого PDF."""
+    """Рисует картинку в содержимое страницы так, как её видно на экране, с учётом /Rotate.
+
+    display_rect — в координатах отображаемой страницы. Картинка не становится именованным
+    XObject: прозрачность впекается в пиксели поверх уже нарисованного листа, и результат
+    записывается inline-изображением в поток страницы. image_xref оставлен для старых вызовов
+    и не используется: повторная вставка снова рисует те же пиксели."""
+    del image_xref
     rot = page.rotation % 360
     target = display_rect
     if rot:
@@ -308,14 +318,79 @@ def insert_png(page: pymupdf.Page, display_rect: pymupdf.Rect, png: bytes, mask:
         page.set_rotation(0)
     try:
         uncover(page, target)
-        image = {"xref": image_xref} if image_xref else {"stream": png, "mask": mask}
-        xref = page.insert_image(target, keep_proportion=False, overlay=True, rotate=rot, **image)
+        _paint_png(page, target, png, mask, rot)
     finally:
         if rot:
             page.set_rotation(rot)
-    if mask is not None:
-        _smask_device_gray(page.parent, xref)
-    return xref
+    return 0
+
+
+def _stamp_image(png: bytes, mask: bytes | None) -> Image.Image:
+    image = Image.open(io.BytesIO(png)).convert("RGBA")
+    if mask is None:
+        return image
+    alpha = Image.open(io.BytesIO(mask)).convert("L")
+    if alpha.size != image.size:
+        alpha = alpha.resize(image.size, Image.Resampling.NEAREST)
+    image.putalpha(alpha)
+    return image
+
+
+def _orient_stamp(image: Image.Image, rot: int) -> Image.Image:
+    """Поворачивает оттиск так, чтобы после /Rotate страницы он стоял как на экране."""
+    turn = {90: Image.Transpose.ROTATE_90, 180: Image.Transpose.ROTATE_180,
+            270: Image.Transpose.ROTATE_270}.get(rot)
+    return image.transpose(turn) if turn else image
+
+
+def _inline_payload(raw: bytes) -> tuple[str, bytes]:
+    payload = zlib.compress(raw, 6)
+    if _INLINE_EI.search(payload):
+        return "ASCIIHexDecode", raw.hex().encode("ascii")
+    return "FlateDecode", payload
+
+
+def _inline_image_ops(image: Image.Image, pdf_rect: pymupdf.Rect, *, gray: bool = False, prefix: str = "") -> bytes:
+    raw = image.tobytes() if gray else image.convert("RGB").tobytes()
+    filt, payload = _inline_payload(raw)
+    space = "/G" if gray else "/RGB"
+    header = (
+        f"q\n{prefix}{_num(pdf_rect.width)} 0 0 {_num(pdf_rect.height)} {_num(pdf_rect.x0)} {_num(pdf_rect.y0)} cm\n"
+        f"BI\n/W {image.width}\n/H {image.height}\n/CS {space}\n/BPC 8\n/F /{filt}\n/L {len(payload)}\nID\n"
+    ).encode("latin-1")
+    return header + payload + b"\nEI\nQ\n"
+
+
+def _soft_mask_gs(page: pymupdf.Page, pdf_rect: pymupdf.Rect, alpha: Image.Image) -> str:
+    """Маска прозрачности — группа в ExtGState, не изображение страницы и не /SMask у XObject."""
+    doc = page.parent
+    form = doc.get_new_xref()
+    bbox = f"[{_num(pdf_rect.x0)} {_num(pdf_rect.y0)} {_num(pdf_rect.x1)} {_num(pdf_rect.y1)}]"
+    doc.update_object(form, "<< /Type /XObject /Subtype /Form /BBox " + bbox
+                      + " /Group << /S /Transparency /CS /DeviceGray >> >>")
+    doc.update_stream(form, _inline_image_ops(alpha, pdf_rect, gray=True))
+    _soft_mask_gs.n += 1
+    name = f"PTsm{_soft_mask_gs.n}"
+    _add_resource(page, "ExtGState", name,
+                  f"<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G {form} 0 R >> >>")
+    return f"/{name} gs\n"
+
+
+_soft_mask_gs.n = 0
+
+
+def _paint_png(page: pymupdf.Page, target: pymupdf.Rect, png: bytes, mask: bytes | None, rot: int) -> None:
+    """Рисует оттиск inline-изображением в потоке страницы. Прозрачность — мягкая маска в ExtGState."""
+    stamp = _orient_stamp(_stamp_image(png, mask), rot)
+    target = pymupdf.Rect(target)
+    if target.is_empty or target.is_infinite:
+        return
+    pdf_rect = (target * ~page.transformation_matrix).normalize()
+    if pdf_rect.is_empty:
+        return
+    alpha = stamp.getchannel("A")
+    prefix = "" if alpha.getextrema() == (255, 255) else _soft_mask_gs(page, pdf_rect, alpha)
+    _append_content(page, _inline_image_ops(stamp, pdf_rect, prefix=prefix))
 
 
 def _repair_smasks(doc: pymupdf.Document) -> None:
@@ -335,14 +410,6 @@ def _repair_smasks(doc: pymupdf.Document) -> None:
                 doc.xref_set_key(mask, "ColorSpace", "/DeviceGray")
         except (RuntimeError, ValueError):
             continue                      # битый объект — не наш случай, сохраняем как есть
-
-
-def _smask_device_gray(doc: pymupdf.Document, xref: int) -> None:
-    """Отдельную маску (mask=…) PyMuPDF 1.28 и 2.1 записывают с /ColorSpace ICCBased, а по стандарту PDF у SMask
-    должен быть /DeviceGray: poppler (и всё, что на нём) пишет «Bad image parameters» и не рисует вставку."""
-    kind, val = doc.xref_get_key(xref, "SMask")
-    if kind == "xref":
-        doc.xref_set_key(int(val.split()[0]), "ColorSpace", "/DeviceGray")
 
 
 # Аннотации, которые нельзя «вклеить» в страницу: заметки и вложения потеряли бы свой текст/файл,
