@@ -17,7 +17,7 @@ from .stamp_overlay import StampOverlay
 from .infra import UndoMixin, confirm_discard, last_dir, remember_dir
 from .thumbs import page_pixmap
 from .chrome import DropZone, ScreenHeader
-from .widgets import open_document, open_folder, PageView, ask_open_pdf, ask_save, big_button, error, info, np_to_pixmap, zoom_bar, progress_window
+from .widgets import open_document, open_folder, PageView, angle_bar, ask_open_pdf, ask_save, big_button, error, info, np_to_pixmap, zoom_bar, progress_window
 
 HELP = ("Откройте документ и картинку. Перетащите картинку мышью, размер — синим квадратиком в углу. "
         "Масштаб — Ctrl+колесо. Выберите страницы и нажмите «Сохранить». Ctrl+Z — отменить.")
@@ -74,6 +74,7 @@ class ImageTab(QWidget, UndoMixin):
         self.view.rectChanged.connect(lambda *_: self.commit("положение картинки"))
         lay.addWidget(self.view, 1)
         lay.addLayout(zoom_bar(self.view))
+        lay.addLayout(angle_bar(self.view, lambda: self.commit("поворот картинки")))
 
         bottom = QHBoxLayout()
         bottom.addWidget(QLabel("Куда:"))
@@ -130,7 +131,8 @@ class ImageTab(QWidget, UndoMixin):
 
     # ---------- Ctrl+Z ----------
     def get_state(self):
-        return dict(rect=self.view.get_nrect(), img=self.img_path, white=self.chk_white.isChecked())
+        return dict(rect=self.view.get_nrect(), img=self.img_path, white=self.chk_white.isChecked(),
+                    angle=self.view.get_angle())
 
     def set_state(self, st):
         self.chk_white.blockSignals(True)
@@ -145,6 +147,7 @@ class ImageTab(QWidget, UndoMixin):
                 return error(self, str(e))
             if st["rect"] is not None and self.doc:
                 self.view.set_nrect(st["rect"], np_to_pixmap(np.array(self.img)), emit=False)
+                self.view.set_angle(st.get("angle", 0), emit=False)
         else:
             self.img = None
             self.view.remove_box("main")
@@ -238,7 +241,8 @@ class ImageTab(QWidget, UndoMixin):
                 with progress_window(self, "Сохраняю PDF…") as prog:
                     writer = None
                     if has_image:
-                        writer = partial(prog.run, imageinsert.insert_image, self.path, self.img, rect, tp)
+                        writer = partial(prog.run, imageinsert.insert_image, self.path, self.img, rect, tp,
+                                         angle=self.view.get_angle())
                     stamp_output.write(self, out, writer, source=self.path, inputs=(self.img_path,), run=prog.run)
                 stamp_output.mark_saved(self)
                 self.mark_saved()

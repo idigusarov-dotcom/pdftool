@@ -301,15 +301,37 @@ def page_derotation(page: pymupdf.Page) -> pymupdf.Matrix:
 _INLINE_EI = re.compile(rb"(?:^|[\x00\t\n\f\r ])EI(?:[\x00\t\n\f\r ]|$)")
 
 
+def _rotate_overlay(png: bytes, mask: bytes | None, display_rect: pymupdf.Rect, angle: float):
+    """Поворачивает оттиск вокруг центра рамки. angle — градусы по часовой стрелке на экране."""
+    try:
+        turn = float(angle)
+    except (TypeError, ValueError):
+        turn = 0.0
+    if not turn or abs(turn) < 0.05:
+        return png, mask, pymupdf.Rect(display_rect)
+    image = _stamp_image(png, mask)
+    rotated = image.rotate(-turn, expand=True, resample=Image.Resampling.BICUBIC)
+    sx = rotated.width / max(image.width, 1)
+    sy = rotated.height / max(image.height, 1)
+    box = pymupdf.Rect(display_rect)
+    cx, cy = (box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2
+    hw, hh = box.width * sx / 2, box.height * sy / 2
+    buf = io.BytesIO()
+    rotated.save(buf, "PNG")
+    return buf.getvalue(), None, pymupdf.Rect(cx - hw, cy - hh, cx + hw, cy + hh)
+
+
 def insert_png(page: pymupdf.Page, display_rect: pymupdf.Rect, png: bytes, mask: bytes | None = None,
-               *, image_xref: int = 0) -> int:
+               *, image_xref: int = 0, angle: float = 0) -> int:
     """Рисует картинку в содержимое страницы так, как её видно на экране, с учётом /Rotate.
 
     display_rect — в координатах отображаемой страницы. Картинка не становится именованным
     XObject: прозрачность впекается в пиксели поверх уже нарисованного листа, и результат
     записывается inline-изображением в поток страницы. image_xref оставлен для старых вызовов
-    и не используется: повторная вставка снова рисует те же пиксели."""
+    и не используется: повторная вставка снова рисует те же пиксели.
+    angle — наклон самого оттиска в градусах по часовой стрелке, страница не крутится."""
     del image_xref
+    png, mask, display_rect = _rotate_overlay(png, mask, display_rect, angle)
     rot = page.rotation % 360
     target = display_rect
     if rot:

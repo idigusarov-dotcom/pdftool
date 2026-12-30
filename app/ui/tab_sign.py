@@ -23,8 +23,8 @@ from .infra import UndoMixin, confirm_discard, load_rect, run_task, save_rect, s
 from .chrome import Collapsible, DropZone, ScreenHeader
 from .preview import open_preview
 from .templbar import NONE, TemplateBar
-from .thumbs import ThumbLoader, page_pixmap, placeholder_icon, visible_rows
-from .widgets import (open_document, open_folder, PageView, ask_open_pdf, ask_save, big_button, error, info, np_to_pixmap, zoom_bar, card, progress_window)
+from .thumbs import PageStrip, ThumbLoader, page_pixmap, placeholder_icon, visible_rows
+from .widgets import (open_document, open_folder, PageView, angle_bar, ask_open_pdf, ask_save, big_button, error, info, np_to_pixmap, zoom_bar, card, progress_window)
 
 HELP = ("1) Откройте PDF-источник и PDF назначения.  2) Сопоставьте страницы: вручную в таблице или кнопкой "
         "«Распознать номера» (сначала задайте зелёную «зону номера» на обоих файлах).  3) Красная рамка — откуда "
@@ -94,8 +94,12 @@ class SignTab(QWidget, UndoMixin):
         g1, v1 = card("Источник", "Откуда взять область — красная рамка")
         self.view_act = PageView(color="#e53935")
         self.view_act.rectChanged.connect(self.act_rect_changed)
+        self.view_act.colors["main2"] = "#c62828"
         v1.addWidget(self.view_act, 1)
         v1.addLayout(zoom_bar(self.view_act))
+        self.strip_act = PageStrip()
+        self.strip_act.pageSelected.connect(self._pick_src_page)
+        v1.addWidget(self.strip_act)
         self.chk_src_own = QCheckBox("Рамка только для этой страницы источника")
         v1.addWidget(self.chk_src_own)
         self.chk_src_own.setToolTip("Отметьте, если на этой странице источника нужная область в другом месте: рамка изменится только здесь")
@@ -107,12 +111,21 @@ class SignTab(QWidget, UndoMixin):
         self.view_rec = PageView(color="#1565c0")
         self.stamp_overlay = StampOverlay(self, self.view_rec)
         self.view_rec.rectChanged.connect(self.rec_rect_changed)
+        self.view_rec.colors["main2"] = "#0d47a1"
         v2.addWidget(self.view_rec, 1)
         v2.addLayout(zoom_bar(self.view_rec))
+        v2.addLayout(angle_bar(self.view_rec, self._angle_changed))
+        self.strip_rec = PageStrip()
+        self.strip_rec.pageSelected.connect(self._pick_dst_page)
+        v2.addWidget(self.strip_rec)
         self.chk_dst_own = QCheckBox("Рамка только для этой страницы назначения")
         v2.addWidget(self.chk_dst_own)
         self.chk_dst_own.setToolTip("Отметьте, чтобы рамка изменилась только для этой страницы назначения")
         self.chk_dst_own.toggled.connect(self.dst_own_toggled)
+        self.chk_second = QCheckBox("Перенести вторую область")
+        self.chk_second.setToolTip("За один проход поставить две области, например оттиск и дату")
+        self.chk_second.toggled.connect(self.second_toggled)
+        v2.addWidget(self.chk_second)
         self.card_rec = g2
         split.addWidget(g2)
         self.split = split
@@ -126,11 +139,13 @@ class SignTab(QWidget, UndoMixin):
         draw.addWidget(QLabel("Рисовать мышью:"))
         self.r_sig = QRadioButton("рамку области")
         self.r_sig.setToolTip("Мышью на странице рисуется красная или синяя рамка области")
+        self.r_sig2 = QRadioButton("вторую рамку")
+        self.r_sig2.setToolTip("Мышью рисуется вторая область, если включён перенос двух областей")
         self.r_zone = QRadioButton("зелёную зону номера")
         self.r_zone.setToolTip("Мышью рисуется зелёная зона, где на странице стоит номер (для распознавания)")
         self.r_sig.setChecked(True)
         grp = QButtonGroup(self)
-        for b_ in (self.r_sig, self.r_zone):
+        for b_ in (self.r_sig, self.r_sig2, self.r_zone):
             grp.addButton(b_)
             draw.addWidget(b_)
         self.r_sig.toggled.connect(self.draw_mode_changed)
@@ -195,7 +210,9 @@ class SignTab(QWidget, UndoMixin):
             return None
         return dict(mapping=list(j.mapping), src=j.src_rect, dst=j.dst_rect, so=dict(j.src_overrides),
                     do=dict(j.dst_overrides), mode=j.ink_mode, sens=j.sensitivity,
-                    keep=not j.uniform_color)
+                    keep=not j.uniform_color, src2=j.src_rect2, dst2=j.dst_rect2,
+                    so2=dict(j.src_overrides2), do2=dict(j.dst_overrides2),
+                    angle=j.angle, angle2=j.angle2)
 
     def set_state(self, st):
         if not st or not self.job:
@@ -205,6 +222,12 @@ class SignTab(QWidget, UndoMixin):
         j.src_overrides, j.dst_overrides = dict(st["so"]), dict(st["do"])
         j.ink_mode, j.sensitivity = st["mode"], st["sens"]
         j.uniform_color = not st.get("keep", True)
+        j.src_rect2, j.dst_rect2 = st.get("src2"), st.get("dst2")
+        j.src_overrides2, j.dst_overrides2 = dict(st.get("so2") or {}), dict(st.get("do2") or {})
+        j.angle, j.angle2 = st.get("angle", 0) or 0, st.get("angle2", 0) or 0
+        self.chk_second.blockSignals(True)
+        self.chk_second.setChecked(j.src_rect2 is not None and j.dst_rect2 is not None)
+        self.chk_second.blockSignals(False)
         self._loading = True
         for r, m in enumerate(j.mapping):
             self.table.cellWidget(r, C_ACT).setCurrentIndex(0 if m is None else m + 1)
@@ -279,6 +302,9 @@ class SignTab(QWidget, UndoMixin):
         self._reviewed = self._saved = False
         self._loading = True
         s = settings()
+        self.chk_second.blockSignals(True)
+        self.chk_second.setChecked(False)
+        self.chk_second.blockSignals(False)
         self.job = sig.TransferJob(self.acts_path, self.rec_path, sig.guess_mapping(len(self.rec), len(self.acts)),
                                    src_rect=load_rect("sign/src", sig.DEFAULT_SRC_RECT),
                                    dst_rect=load_rect("sign/dst", sig.DEFAULT_DST_RECT),
@@ -311,6 +337,8 @@ class SignTab(QWidget, UndoMixin):
         self.loader.ready.connect(self.thumb_ready)
         self.refresh_marks()
         self.table.setCurrentCell(0, C_ACT)
+        self.strip_act.set_document(self.acts_path, len(self.acts), 0)
+        self.strip_rec.set_document(self.rec_path, len(self.rec), 0)
         self.show_row(0)
         QTimer.singleShot(0, self.request_thumbs)
         self.reset_undo()
@@ -490,6 +518,7 @@ class SignTab(QWidget, UndoMixin):
         j = self.job
         t = tp.Template(name, src_rect=j.src_rect if j else load_rect("sign/src", sig.DEFAULT_SRC_RECT),
                         dst_rect=j.dst_rect if j else load_rect("sign/dst", sig.DEFAULT_DST_RECT),
+                        src_rect2=j.src_rect2 if j else None, dst_rect2=j.dst_rect2 if j else None,
                         zones_act=[self.zone_act], zones_rec=[self.zone_rec],
                         ink_mode=self.cb_mode.currentData(), sensitivity=self.sl_sens.value() / 100,
                         keep_colors=self.chk_keep.isChecked())
@@ -517,6 +546,10 @@ class SignTab(QWidget, UndoMixin):
         if self.job:
             self.job.src_rect = t.src_rect or self.job.src_rect
             self.job.dst_rect = t.dst_rect or self.job.dst_rect
+            self.job.src_rect2, self.job.dst_rect2 = t.src_rect2, t.dst_rect2
+            self.chk_second.blockSignals(True)
+            self.chk_second.setChecked(t.src_rect2 is not None and t.dst_rect2 is not None)
+            self.chk_second.blockSignals(False)
             self.job.ink_mode, self.job.sensitivity = t.ink_mode, t.sensitivity
             self.job.uniform_color = not getattr(t, "keep_colors", True)
             self.show_row(self.table.currentRow())
@@ -574,9 +607,45 @@ class SignTab(QWidget, UndoMixin):
         return dict(acts=self.acts_path, receipts=self.rec_path, mapping=list(self.job.mapping),
                     reviewed_settings=ReviewedSettings.from_job(self.job),
                     src_overrides=dict(self.job.src_overrides), dst_overrides=dict(self.job.dst_overrides),
+                    src_overrides2=dict(self.job.src_overrides2), dst_overrides2=dict(self.job.dst_overrides2),
                     template=self.tbar.current_name())
 
     # ---------- рамки ----------
+    def _pick_src_page(self, index):
+        if not self.job or self._loading:
+            return
+        row = self.table.currentRow()
+        if row < 0:
+            return
+        cb = self.table.cellWidget(row, C_ACT)
+        if cb is not None:
+            cb.setCurrentIndex(index + 1)
+
+    def _pick_dst_page(self, index):
+        if 0 <= index < self.table.rowCount():
+            self.table.setCurrentCell(index, C_ACT)
+
+    def second_toggled(self, checked):
+        if self._loading or not self.job:
+            return
+        if checked:
+            self.job.src_rect2 = self.job.src_rect2 or sig.DEFAULT_SRC_RECT2
+            self.job.dst_rect2 = self.job.dst_rect2 or sig.DEFAULT_DST_RECT2
+        else:
+            self.job.src_rect2 = self.job.dst_rect2 = None
+            self.job.src_overrides2.clear()
+            self.job.dst_overrides2.clear()
+            self.r_sig.setChecked(True)
+        self.show_row(self.table.currentRow())
+        self.commit("вторая область")
+
+    def _angle_changed(self):
+        if self._loading or not self.job:
+            return
+        self.job.angle = self.view_rec.get_angle()
+        self.job.angle2 = self.view_rec.get_angle("main2")
+        self.commit("поворот области")
+
     def current(self):
         r = self.table.currentRow()
         if not self.job or r < 0:
@@ -584,7 +653,7 @@ class SignTab(QWidget, UndoMixin):
         return r, self.job.mapping[r]
 
     def draw_mode_changed(self, *_):
-        key = "main" if self.r_sig.isChecked() else "zone"
+        key = "zone" if self.r_zone.isChecked() else "main2" if self.r_sig2.isChecked() else "main"
         self.view_act.active = self.view_rec.active = key
 
     def show_row(self, r):
@@ -596,14 +665,22 @@ class SignTab(QWidget, UndoMixin):
         self.view_rec.set_page(page_pixmap(self.rec, r, 90), page_number=r)
         self.chk_dst_own.setChecked(r in self.job.dst_overrides)
         self.view_rec.set_nrect(self.job.dst_overrides.get(r, self.job.dst_rect))
+        self.view_rec.set_angle(self.job.angle, emit=False)
+        if self.job.dst_rect2 is not None:
+            self.view_rec.set_nrect(self.job.dst_overrides2.get(r, self.job.dst_rect2), key="main2")
+            self.view_rec.set_angle(self.job.angle2, key="main2", emit=False)
         self.view_rec.set_nrect(self.zone_rec, key="zone")
+        self.strip_rec.select_page(r)
         self.view_act.clear_boxes()
         if a is None:
             self.view_act.show_message("Область не переносится")
         else:
             self.view_act.set_page(page_pixmap(self.acts, a, 90))
+            self.strip_act.select_page(a)
             self.chk_src_own.setChecked(a in self.job.src_overrides)
             self.view_act.set_nrect(self.job.src_overrides.get(a, self.job.src_rect))
+            if self.job.src_rect2 is not None:
+                self.view_act.set_nrect(self.job.src_overrides2.get(a, self.job.src_rect2), key="main2")
             self.view_act.set_nrect(self.zone_act, key="zone")
         self._loading = False
         self._ink_timer.start()
@@ -616,6 +693,14 @@ class SignTab(QWidget, UndoMixin):
         if key == "zone":
             self.zone_act = nr
             save_rect("sign/zone_act", nr)
+            return
+        if key == "main2":
+            if self.chk_src_own.isChecked():
+                self.job.src_overrides2[a] = nr
+            else:
+                self.job.src_rect2 = nr
+            self._ink_timer.start()
+            self.commit("вторая рамка в источнике")
             return
         if self.chk_src_own.isChecked():
             self.job.src_overrides[a] = nr
@@ -633,6 +718,13 @@ class SignTab(QWidget, UndoMixin):
         if key == "zone":
             self.zone_rec = nr
             save_rect("sign/zone_rec", nr)
+            return
+        if key == "main2":
+            if self.chk_dst_own.isChecked():
+                self.job.dst_overrides2[r] = nr
+            else:
+                self.job.dst_rect2 = nr
+            self.commit("вторая рамка в назначении")
             return
         if self.chk_dst_own.isChecked():
             self.job.dst_overrides[r] = nr
@@ -710,6 +802,11 @@ class SignTab(QWidget, UndoMixin):
             self.job.src_rect, self.job.dst_rect = sig.DEFAULT_SRC_RECT, sig.DEFAULT_DST_RECT
             self.job.src_overrides.clear()
             self.job.dst_overrides.clear()
+            if self.job.src_rect2 is not None:
+                self.job.src_rect2, self.job.dst_rect2 = sig.DEFAULT_SRC_RECT2, sig.DEFAULT_DST_RECT2
+                self.job.src_overrides2.clear()
+                self.job.dst_overrides2.clear()
+            self.job.angle = self.job.angle2 = 0
             self.show_row(self.table.currentRow())
             self.commit("рамки по умолчанию")
 

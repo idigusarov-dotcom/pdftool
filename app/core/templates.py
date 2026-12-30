@@ -47,6 +47,8 @@ class Template:
     name: str
     src_rect: Optional[NRect] = None                    # подпись в акте
     dst_rect: Optional[NRect] = None                    # куда ставить в расписке
+    src_rect2: Optional[NRect] = None                   # вторая область в источнике
+    dst_rect2: Optional[NRect] = None
     zones_act: list[NRect] = field(default_factory=list)
     zones_rec: list[NRect] = field(default_factory=list)
     ink_mode: str = "blue"
@@ -59,6 +61,7 @@ class Template:
     def to_dict(self) -> dict:
         return {"format": "PdfTool-template", "version": VERSION, "name": self.name,
                 "src_rect": _l(self.src_rect), "dst_rect": _l(self.dst_rect),
+                "src_rect2": _l(self.src_rect2), "dst_rect2": _l(self.dst_rect2),
                 "zones_act": [_l(z) for z in self.zones_act], "zones_rec": [_l(z) for z in self.zones_rec],
                 "ink_mode": self.ink_mode, "sensitivity": float(self.sensitivity),
                 "keep_colors": bool(self.keep_colors),
@@ -76,6 +79,7 @@ class Template:
     @staticmethod
     def _from_dict(d: dict) -> "Template":
         return Template(name=str(d["name"]), src_rect=_r(d.get("src_rect")), dst_rect=_r(d.get("dst_rect")),
+                        src_rect2=_r(d.get("src_rect2")), dst_rect2=_r(d.get("dst_rect2")),
                         zones_act=[_r(z) for z in d.get("zones_act") or []],
                         zones_rec=[_r(z) for z in d.get("zones_rec") or []],
                         ink_mode=d.get("ink_mode", "blue"), sensitivity=float(d.get("sensitivity", 0.5)),

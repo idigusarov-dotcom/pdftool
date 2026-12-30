@@ -333,6 +333,49 @@ def reorder_pages(doc, order):
         doc.set_page_labels(reordered)
 
 
+def assemble(specs: list[tuple[str, int, int]], out_path: str, progress=None) -> int:
+    """Новый файл из страниц разных документов.
+
+    specs — список (путь, номер страницы с 0, дополнительный поворот). Исходные файлы не меняются.
+    """
+    if not specs:
+        raise PdfError("Не осталось ни одной страницы.")
+    opened: dict[str, pymupdf.Document] = {}
+    out = pymupdf.open()
+    try:
+        toc: list = []
+        first_meta = True
+        for k, (path, index, rotation) in enumerate(specs):
+            if progress and k % 10 == 0:
+                progress(k, len(specs))
+            if path not in opened:
+                opened[path] = open_pdf(path)
+            src = opened[path]
+            if not 0 <= index < len(src):
+                raise PdfError(f"В файле «{os.path.basename(path)}» нет страницы {index + 1}.")
+            start = len(out)
+            _insert(out, src, os.path.basename(path), from_page=index, to_page=index)
+            _carry_over(out, src, [index], offset=start, toc=toc, meta=first_meta, files=first_meta)
+            first_meta = False
+            rot = int(rotation or 0) % 360
+            if rot:
+                page = out[start]
+                page.set_rotation((page.rotation + rot) % 360)
+        try:
+            _set_toc(out, toc)
+        except Exception:  # noqa: BLE001
+            log.warning("Закладки не перенесены", exc_info=True)
+        if progress:
+            progress(len(specs), len(specs))
+        inputs = tuple(dict.fromkeys(path for path, *_ in specs))
+        save_doc(out, out_path, inputs=inputs)
+        return len(out)
+    finally:
+        out.close()
+        for doc in opened.values():
+            doc.close()
+
+
 def rebuild(path: str, order: list[int], rotations: dict[int, int], out_path: str, progress=None) -> int:
     """Новый файл: страницы в порядке `order` (удалённые просто не указаны), с поворотами."""
     with open_pdf(path) as doc:

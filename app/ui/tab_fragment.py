@@ -24,7 +24,8 @@ from .export_formats import FRAGMENT_FILTER, RESULT_FILTER, RESULT_HINT, result_
 from .fragment_view import FragmentPageView
 from .fragment_review import fragment_page_pixmap, open_fragment_review, review_stamp
 from .infra import UndoMixin, confirm_discard, settings
-from .widgets import (ask_open_pdf, ask_save, big_button, card, error, info, np_to_pixmap, open_document,
+from .thumbs import PageStrip
+from .widgets import (angle_bar, ask_open_pdf, ask_save, big_button, card, error, info, np_to_pixmap, open_document,
                       open_folder, zoom_bar)
 
 PREVIEW_DPI = 150
@@ -188,6 +189,9 @@ class FragmentTab(QWidget, UndoMixin):
         self.sp_src.valueChanged.connect(self.show_src)
         zb.addWidget(self.sp_src)
         v1.addLayout(zb)
+        self.strip_src = PageStrip()
+        self.strip_src.pageSelected.connect(lambda i: self.sp_src.setValue(i + 1))
+        v1.addWidget(self.strip_src)
         self.card_src = g1
         split.addWidget(g1)
         # --- настройки ---
@@ -302,6 +306,10 @@ class FragmentTab(QWidget, UndoMixin):
         self.btn_before.setEnabled(False)
         zb2.addWidget(self.btn_before)
         v2.addLayout(zb2)
+        v2.addLayout(angle_bar(self.view_dst, lambda: self.commit("поворот фрагмента")))
+        self.strip_dst = PageStrip()
+        self.strip_dst.pageSelected.connect(lambda i: self.sp_dst.setValue(i + 1))
+        v2.addWidget(self.strip_dst)
         self.card_dst = g2
         split.addWidget(g2)
         split.setStretchFactor(0, 1)
@@ -448,18 +456,20 @@ class FragmentTab(QWidget, UndoMixin):
     # ---------- состояние ----------
     def _pl_tuple(self, p: fr.Placement):
         return (p.src_path, p.src_page, p.src_rect, p.dst_page, p.dst_rect, p.mode, p.sensitivity, p.keep_colors,
-                p.retouch, p._png)
+                p.retouch, p._png, p.angle)
 
     def get_state(self):
         return dict(placed=[self._pl_tuple(p) for p in self.placed], src=self.view_src.get_nrect(),
-                    dst=self.view_dst.get_nrect(), mode=self.cb_mode.currentData(), sens=self.sl_sens.value(),
+                    dst=self.view_dst.get_nrect(), angle=self.view_dst.get_angle(),
+                    mode=self.cb_mode.currentData(), sens=self.sl_sens.value(),
                     keep=self.chk_keep.isChecked(), retouch=self.cur_retouch, retouch_page=self._retouch_page,
                     target=(self.sp_dst.value(), self.r_all.isChecked(), self.r_sel.isChecked(), self.ed_pages.text()),
                     selection_source=(self._source_generation, self.sp_src.value()))
 
     def set_state(self, st):
         self._loading = True
-        self.placed = [fr.Placement(*t[:8], retouch=t[8] if len(t) > 8 else (), _png=t[9] if len(t) > 9 else None)
+        self.placed = [fr.Placement(*t[:8], retouch=t[8] if len(t) > 8 else (), _png=t[9] if len(t) > 9 else None,
+                                    angle=t[10] if len(t) > 10 else 0)
                        for t in st["placed"]]
         # Закреплённые фрагменты помнят свои файлы. У активной рамки и мазков свой лист-источник.
         source = (self._source_generation, self.sp_src.value())
@@ -481,6 +491,7 @@ class FragmentTab(QWidget, UndoMixin):
         if same_source and st["src"] is not None and self.src is not None:
             self.view_src.set_nrect(st["src"], emit=False)
             self.recut(keep_dst=st["dst"])
+            self.view_dst.set_angle(st.get("angle", 0), emit=False)
         else:
             self.view_src.remove_box("main")
             self.view_dst.remove_box("main")
@@ -552,6 +563,8 @@ class FragmentTab(QWidget, UndoMixin):
                 with QSignalBlocker(spin):
                     spin.setRange(1, len(doc))
                     spin.setValue(page)
+            strip = self.strip_src if zone is self.dz_src else self.strip_dst
+            strip.set_document(path, len(doc), (page or spin.value()) - 1)
         self._file_titles()
         self.btn_swap.setEnabled(not self.fixed_document and self.src is not None and self.dst is not None)
 
@@ -624,10 +637,10 @@ class FragmentTab(QWidget, UndoMixin):
         self.src_path, self.src = path, doc
         self._active_png = None
         self._source_generation += 1
-        self._show_files(src_page=1)
         self._timer.stop()
         self.view_src.clear_boxes()
         self.view_dst.remove_box("main")
+        self._show_files(src_page=1)
         self.cur_rgba = None
         self._ink = None
         self.lbl_prev.clear()
@@ -683,6 +696,7 @@ class FragmentTab(QWidget, UndoMixin):
             if self._retouch_page is not None and self._retouch_page != self.sp_src.value() - 1:
                 self._drop_retouch("другая страница")
             self.view_src.set_page(fragment_page_pixmap(self.src, self.sp_src.value() - 1, VIEW_DPI))
+            self.strip_src.select_page(self.sp_src.value() - 1)
             if self.view_src.get_nrect() is not None:
                 self._timer.start()
 
@@ -699,6 +713,7 @@ class FragmentTab(QWidget, UndoMixin):
         else:
             pixmap = fragment_page_pixmap(self.dst, page, VIEW_DPI)
         self.view_dst.set_page(pixmap, page_number=page)
+        self.strip_dst.select_page(page)
 
     # ---------- вырезание ----------
     def src_rect_changed(self, key="main"):
@@ -893,7 +908,7 @@ class FragmentTab(QWidget, UndoMixin):
             return None
         mode, sens, keep = self._params()
         return fr.Placement(self.src_path, self.sp_src.value() - 1, s, self.sp_dst.value() - 1, d, mode, sens, keep,
-                            retouch=self.cur_retouch)
+                            retouch=self.cur_retouch, angle=self.view_dst.get_angle())
 
     def place_current(self):
         pl = self.current_placement()

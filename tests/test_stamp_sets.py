@@ -269,7 +269,7 @@ def test_v1_layouts_open_without_migration_and_upgrade_on_successful_write(libra
     reopened = stamp_sets.load_set(old.id)
     assert (reopened.name, reopened.revision, reopened.placements) == (new.name, 2, (item,))
     with closing(sqlite3.connect(database)) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (2,)
+        assert db.execute("PRAGMA user_version").fetchone() == (3,)
 
 
 def test_load_selected_items_reads_only_selected_images_in_z_order(library, monkeypatch):

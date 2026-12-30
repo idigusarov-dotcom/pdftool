@@ -33,6 +33,9 @@ class PagesTab(QWidget, UndoMixin):
         self._placeholder = placeholder_icon(110, 150)
         self.doc = None
         self.path = ""
+        self._foreign = {}          # id → (pdf path, page, caption)
+        self._foreign_docs = {}
+        self._next_foreign = 1_000_000
         outer = QVBoxLayout(self)
         outer.setContentsMargins(24, 18, 24, 16)
         outer.setSpacing(12)
@@ -144,6 +147,9 @@ class PagesTab(QWidget, UndoMixin):
         self.btn_del = big_button("Удалить", self.delete, icon_name="trash-2",
                                   tip="Удалить выделенные страницы (в новом файле)")
         ops.addWidget(self.btn_del)
+        self.btn_insert = big_button("Вставить из файла…", self.insert_from_file, icon_name="file-plus",
+                                     tip="Добавить выбранные страницы другого PDF, Word, Excel или картинки")
+        ops.addWidget(self.btn_insert)
         ops.addStretch()
         self.btn_save = big_button("Сохранить PDF…", self.save, primary=True, icon_name="save",
                                    tip="Сохранить изменённые страницы в новый файл. Исходный не меняется")
@@ -209,6 +215,7 @@ class PagesTab(QWidget, UndoMixin):
         self.btn_text.setEnabled(total > 0)
         for button in (self.btn_rot, self.btn_left, self.btn_del, self.btn_extract):
             button.setEnabled(selected > 0)
+        self.btn_insert.setEnabled(self.doc is not None)
         self.ed_ranges.setEnabled(self.doc is not None)
         self.btn_split_every.setEnabled(self.doc is not None)
         self._update_split_action()
@@ -366,7 +373,11 @@ class PagesTab(QWidget, UndoMixin):
         return icon
 
     def _add_page_item(self, i, rot=0):
-        it = QListWidgetItem(self._icon(i, rot), f"стр. {i + 1}")
+        if i in self._foreign:
+            caption = self._foreign[i][2]
+        else:
+            caption = f"стр. {i + 1}"
+        it = QListWidgetItem(self._icon(i, rot), caption)
         it.setData(Qt.UserRole, i)
         it.setData(Qt.UserRole + 1, rot)
         it.setSizeHint(self.grid.gridSize() - QSize(6, 6))
@@ -380,7 +391,8 @@ class PagesTab(QWidget, UndoMixin):
 
     def request_thumbs(self, *_):
         if self.loader and self.grid.count():
-            self.loader.request([self.grid.item(r).data(Qt.UserRole) for r in visible_rows(self.grid)])
+            self.loader.request([i for r in visible_rows(self.grid)
+                                 if (i := self.grid.item(r).data(Qt.UserRole)) not in self._foreign])
 
     def thumb_ready(self, path, i, img):
         if path != self.path:
@@ -447,6 +459,7 @@ class PagesTab(QWidget, UndoMixin):
             return
         if self.doc is not None:
             self.doc.close()
+        self._close_foreign()
         stamp_output.reset(self, "pages")
         self.path, self.doc = path, doc
         self.modes.setCurrentIndex(0)
@@ -485,6 +498,70 @@ class PagesTab(QWidget, UndoMixin):
         items = [self.grid.item(i) for i in range(self.grid.count())]
         return [it.data(Qt.UserRole) for it in items], {it.data(Qt.UserRole): it.data(Qt.UserRole + 1) for it in items}
 
+    def _close_foreign(self):
+        for doc in self._foreign_docs.values():
+            try:
+                doc.close()
+            except Exception:  # noqa: BLE001
+                pass
+        self._foreign, self._foreign_docs, self._next_foreign = {}, {}, 1_000_000
+
+    def _page_source(self, page_id):
+        if page_id in self._foreign:
+            path, index, _caption = self._foreign[page_id]
+            return path, index
+        return self.path, page_id
+
+    def insert_from_file(self):
+        if self.doc is None:
+            return error(self, "Сначала откройте документ.")
+        path = ask_open_pdf(self, "Файл, из которого взять страницы")
+        if not path:
+            return
+        path, doc = open_document(self, path)
+        if doc is None:
+            return
+        from PySide6.QtWidgets import QDialog, QDialogButtonBox, QListWidget, QListWidgetItem, QVBoxLayout
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Какие страницы вставить")
+        dlg.resize(420, 480)
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel("Отметьте страницы. Они встанут после выделенной или в конец списка."))
+        listing = QListWidget()
+        listing.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        for i in range(len(doc)):
+            item = QListWidgetItem(f"стр. {i + 1}")
+            item.setData(Qt.UserRole, i)
+            item.setSelected(True)
+            listing.addItem(item)
+        lay.addWidget(listing, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("Вставить")
+        buttons.button(QDialogButtonBox.Cancel).setText("Отмена")
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        lay.addWidget(buttons)
+        if dlg.exec() != QDialog.Accepted:
+            doc.close()
+            return
+        chosen = sorted(item.data(Qt.UserRole) for item in listing.selectedItems())
+        if not chosen:
+            doc.close()
+            return error(self, "Выберите хотя бы одну страницу.")
+        self._foreign_docs[path] = doc
+        insert_at = self.grid.currentRow() + 1 if self.grid.currentRow() >= 0 else self.grid.count()
+        for offset, index in enumerate(chosen):
+            page_id = self._next_foreign
+            self._next_foreign += 1
+            caption = f"{file_label(path)} · {index + 1}"
+            self._foreign[page_id] = (path, index, caption)
+            self._pix[page_id] = page_pixmap(doc, index, 25)
+            item = self._add_page_item(page_id)
+            self.grid.takeItem(self.grid.row(item))
+            self.grid.insertItem(insert_at + offset, item)
+        self._update_page_actions()
+        self.commit("вставить страницы")
+
     def preview(self, row=None):
         if not self.grid.count():
             return
@@ -494,11 +571,14 @@ class PagesTab(QWidget, UndoMixin):
 
         def render(index):
             original = order[index]
-            pixmap = page_pixmap(doc, original, dpi=130)
+            src_path, src_page = self._page_source(original)
+            src_doc = self._foreign_docs.get(src_path, doc) if original in self._foreign else doc
+            pixmap = page_pixmap(src_doc, src_page, dpi=130)
             rotation = rotations[original]
             if rotation:
                 pixmap = pixmap.transformed(QTransform().rotate(rotation))
-            return pixmap, f"{name} · исходная страница {original + 1}"
+            label = self._foreign[original][2] if original in self._foreign else f"исходная страница {original + 1}"
+            return pixmap, f"{name} · {label}"
 
         start = max(0, self.grid.currentRow()) if row is None else row
         layout = tuple((page, rotations[page]) for page in order)
@@ -522,8 +602,14 @@ class PagesTab(QWidget, UndoMixin):
         if out:
             try:
                 with progress_window(self, "Сохраняю страницы…") as prog:
-                    n = stamp_output.write(self, out, lambda path: prog.run(pages.rebuild, self.path, order, rot, path),
-                                           inputs=(self.path,), mode="pages", selected_pages=selected_pages, run=prog.run)
+                    if any(i in self._foreign for i in order):
+                        specs = [(*self._page_source(i), rot.get(i, 0)) for i in order]
+                        n = stamp_output.write(self, out, lambda path: prog.run(pages.assemble, specs, path),
+                                               inputs=tuple(dict.fromkeys(p for p, *_ in specs)),
+                                               mode="pages", selected_pages=selected_pages, run=prog.run)
+                    else:
+                        n = stamp_output.write(self, out, lambda path: prog.run(pages.rebuild, self.path, order, rot, path),
+                                               inputs=(self.path,), mode="pages", selected_pages=selected_pages, run=prog.run)
                 if not selected_only:
                     self.saved_work("pages")
                 info(self, f"Готово! Сохранено страниц: {n}. Файл: {os.path.basename(out)}",
@@ -548,11 +634,16 @@ class PagesTab(QWidget, UndoMixin):
             target = for_screen(self, mode="pages")
             target.check_files()
             with progress_window(self, title) as prog:
-                if stamp_output.count_for_screen(self, mode="pages"):
+                mixed = any(i in self._foreign for i in order)
+                if mixed or stamp_output.count_for_screen(self, mode="pages"):
                     with tempfile.TemporaryDirectory(dir=out_dir) as folder:
                         snapshot = os.path.join(folder, "document.pdf")
                         writer = None
-                        if order != list(range(len(self.doc))) or any(rot.values()):
+                        if mixed:
+                            specs = [(*self._page_source(i), rot.get(i, 0)) for i in order]
+                            def writer(path, specs=specs):
+                                return prog.run(pages.assemble, specs, path)
+                        elif order != list(range(len(self.doc))) or any(rot.values()):
                             def writer(path):
                                 return prog.run(pages.rebuild, self.path, order, rot, path)
                         stamp_output.write(self, snapshot, writer, source=self.path, mode="pages", run=prog.run)

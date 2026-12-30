@@ -180,7 +180,8 @@ def write(screen, out, writer=None, *, source=None, inputs=(), mode=None, select
     placements = layer.placements if layer else ()
     if layer and selected_pages is not None:
         positions = {page: index for index, page in enumerate(selected_pages)}
-        placements = tuple(stamps.StampPlacement(positions[item.page], item.rect, item.png)
+        placements = tuple(stamps.StampPlacement(positions[item.page], item.rect, item.png,
+                                                 getattr(item, "angle", 0) or 0)
                            for item in placements if item.page in positions)
     with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(out))) as folder:
         base = source

@@ -217,6 +217,12 @@ class BatchTab(QWidget, UndoMixin):
                                        tip="Сжать PDF независимо друг от друга и сохранить копии рядом с исходными файлами")
         top.addWidget(self.btn_compress)
         lay.addLayout(top)
+        extra = QHBoxLayout()
+        extra.addStretch()
+        self.btn_stamp_set = big_button("Поставить набор штампов…", self.stamp_set_files, icon_name="stamp",
+                                        tip="Применить сохранённый набор штампов к нескольким PDF и сохранить копии рядом с исходными")
+        extra.addWidget(self.btn_stamp_set)
+        lay.addLayout(extra)
         actions = QHBoxLayout()
         self.queue_label = QLabel()
         self.queue_label.setObjectName("Muted")
@@ -487,6 +493,25 @@ class BatchTab(QWidget, UndoMixin):
                                         list(levels), list(levels.values()).index(compress.DEFAULT_LEVEL), False)
         if not ok:
             return
+        estimates = []
+        over = 0
+        for path in paths:
+            try:
+                report = compress.estimate(path, levels[title])
+            except Exception as exc:  # noqa: BLE001
+                estimates.append(f"{file_label(path)}: не удалось оценить ({exc})")
+                continue
+            fit = "влезает в 25 МБ" if report["fits_mail"] else "больше 25 МБ"
+            if not report["fits_mail"]:
+                over += 1
+            estimates.append(f"{file_label(path)}: {compress.human_size(report['before'])} → "
+                             f"{compress.human_size(report['after'])}, {fit}")
+        note = "Ожидаемый размер копий:\n" + "\n".join(estimates)
+        if over:
+            note += f"\n\nПосле сжатия {over} файл(ов) всё ещё больше 25 МБ."
+        if QMessageBox.question(self, "Сжать несколько PDF", note + "\n\nПродолжить?",
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) != QMessageBox.Yes:
+            return
         with progress_window(self, "Сжимаю PDF. Обработано файлов") as prog:
             results = prog.run(compress.compress_many, paths, levels[title])
         dlg = QDialog(self)
@@ -496,6 +521,54 @@ class BatchTab(QWidget, UndoMixin):
         layout = QVBoxLayout(dlg)
         saved = [out for _, out, _ in results if out]
         layout.addWidget(QLabel(f"Создано сжатых копий: {len(saved)} из {len(results)}"))
+        report = QTextEdit()
+        report.setReadOnly(True)
+        report.setPlainText("\n\n".join(f"{path}\n{status}" + (f"\n→ {out}" if out else "")
+                                        for path, out, status in results))
+        layout.addWidget(report)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.button(QDialogButtonBox.Close).setText("Закрыть")
+        buttons.rejected.connect(dlg.reject)
+        if saved and len({os.path.dirname(p) for p in saved}) == 1:
+            folder = buttons.addButton("Открыть папку", QDialogButtonBox.ActionRole)
+            folder.clicked.connect(lambda: open_folder(saved[0]))
+        layout.addWidget(buttons)
+        dlg.open()
+
+    def stamp_set_files(self):
+        if self._busy():
+            return
+        from ..core import stamp_sets
+        sets = stamp_sets.list_sets()
+        if not sets:
+            return error(self, "Сначала сохраните набор штампов на экране «Штампы».")
+        paths, _ = QFileDialog.getOpenFileNames(self, "PDF для набора штампов", last_dir(), OPEN_FILTER)
+        if not paths:
+            return
+        remember_dir(paths[0])
+        paths = self.readable(paths)
+        if not paths:
+            return
+        names = [item.name for item in sets]
+        title, ok = QInputDialog.getItem(self, "Поставить набор штампов",
+                                        f"Файлов: {len(paths)}. Копии сохранятся рядом с оригиналами.\nНабор",
+                                        names, 0, False)
+        if not ok:
+            return
+        chosen = next(item for item in sets if item.name == title)
+        page, ok = QInputDialog.getInt(self, "Первая страница набора",
+                                       "На какую страницу поставить начало набора?", 1, 1, 9999)
+        if not ok:
+            return
+        with progress_window(self, "Ставлю набор штампов. Обработано файлов") as prog:
+            results = prog.run(stamp_sets.apply_set_many, paths, chosen.id, page - 1)
+        dlg = QDialog(self)
+        dlg.setAttribute(Qt.WA_DeleteOnClose)
+        dlg.setWindowTitle("Результаты набора штампов")
+        dlg.resize(680, 370)
+        layout = QVBoxLayout(dlg)
+        saved = [out for _, out, _ in results if out]
+        layout.addWidget(QLabel(f"Создано копий: {len(saved)} из {len(results)}"))
         report = QTextEdit()
         report.setReadOnly(True)
         report.setPlainText("\n\n".join(f"{path}\n{status}" + (f"\n→ {out}" if out else "")
