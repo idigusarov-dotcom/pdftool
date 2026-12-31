@@ -126,7 +126,7 @@ def test_compress_estimate_matches_saved_size_and_mail_flag(tmp_path):
     assert estimate["fits_mail"] is True
     if saved["saved"]:
         assert abs(estimate["after"] - saved["after"]) / max(saved["after"], 1) < 0.08
-    assert [p.name for p in tmp_path.glob("*.pdf")] == ["scan.pdf", "scan_small.pdf"]
+    assert sorted(p.name for p in tmp_path.glob("*.pdf")) == ["scan.pdf", "scan_small.pdf"]
 
 
 def test_apply_stamp_set_many_writes_copies_beside_originals(tmp_path, monkeypatch):

@@ -62,7 +62,11 @@ class ThumbLoader(QObject):
 
     def _run(self):
         try:
-            doc = pymupdf.open(self.path)
+            # Читаем файл в память и сразу отпускаем его: на Windows иначе нельзя
+            # заменить или удалить PDF, пока крутятся миниатюры.
+            with open(self.path, "rb") as fh:
+                data = fh.read()
+            doc = pymupdf.open(stream=data, filetype="pdf")
         except Exception:  # noqa: BLE001
             log.exception("Не удалось открыть для миниатюр: %s", self.path)
             return
@@ -166,6 +170,10 @@ class PageStrip(QListWidget):
         if self._loader is not None:
             self._loader.stop()
             self._loader = None
+
+    def closeEvent(self, event):
+        self.stop()
+        super().closeEvent(event)
 
 
 def visible_rows(view) -> range:
