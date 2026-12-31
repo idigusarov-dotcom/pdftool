@@ -5,8 +5,9 @@ import threading
 
 import numpy as np
 import pymupdf
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, QSize, Qt, Signal
 from PySide6.QtGui import QIcon, QImage, QPixmap, QTransform
+from PySide6.QtWidgets import QListWidget, QSizePolicy
 
 from ..core.logsetup import log
 from ..core.pdfutil import render_page
@@ -61,7 +62,11 @@ class ThumbLoader(QObject):
 
     def _run(self):
         try:
-            doc = pymupdf.open(self.path)
+            # Читаем файл в память и сразу отпускаем его: на Windows иначе нельзя
+            # заменить или удалить PDF, пока крутятся миниатюры.
+            with open(self.path, "rb") as fh:
+                data = fh.read()
+            doc = pymupdf.open(stream=data, filetype="pdf")
         except Exception:  # noqa: BLE001
             log.exception("Не удалось открыть для миниатюр: %s", self.path)
             return
@@ -85,6 +90,90 @@ class ThumbLoader(QObject):
             except RuntimeError:   # окно уже закрыто (объект-источник сигнала удалён) — просто выходим
                 break
         doc.close()
+
+
+class PageStrip(QListWidget):
+    """Все страницы документа сразу — миниатюры, а не только номер текущей."""
+    pageSelected = Signal(int)
+
+    def __init__(self, parent=None):
+        from PySide6.QtWidgets import QAbstractItemView, QListWidget
+        super().__init__(parent)
+        self.setObjectName("PageStrip")
+        self.setViewMode(QListWidget.IconMode)
+        self.setFlow(QListWidget.LeftToRight)
+        self.setWrapping(True)
+        self.setResizeMode(QListWidget.Adjust)
+        self.setMovement(QListWidget.Static)
+        self.setIconSize(QSize(56, 76))
+        self.setGridSize(QSize(68, 98))
+        self.setMaximumHeight(118)
+        self.setMinimumWidth(72)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.setAccessibleName("Все страницы")
+        self.setToolTip("Все страницы документа. Нажмите миниатюру, чтобы открыть лист.")
+        self._loader = None
+        self._path = ""
+        self.currentRowChanged.connect(self._chosen)
+        self.verticalScrollBar().valueChanged.connect(self._request)
+        self.horizontalScrollBar().valueChanged.connect(self._request)
+
+    def set_document(self, path: str, count: int, current: int = 0):
+        from PySide6.QtWidgets import QListWidgetItem
+        if self._loader is not None:
+            self._loader.stop()
+            self._loader = None
+        self.blockSignals(True)
+        self.clear()
+        self.blockSignals(False)
+        self._path = path or ""
+        if not path or count <= 0:
+            return
+        placeholder = placeholder_icon(56, 76)
+        for i in range(count):
+            item = QListWidgetItem(placeholder, f"{i + 1}")
+            item.setData(Qt.UserRole, i)
+            self.addItem(item)
+        self._loader = ThumbLoader(path, 28, self)
+        self._loader.ready.connect(self._ready)
+        row = min(max(current, 0), count - 1)
+        self.blockSignals(True)
+        self.setCurrentRow(row)
+        self.blockSignals(False)
+        self._request()
+
+    def select_page(self, index: int):
+        if 0 <= index < self.count() and self.currentRow() != index:
+            self.blockSignals(True)
+            self.setCurrentRow(index)
+            self.blockSignals(False)
+
+    def _chosen(self, row):
+        if 0 <= row < self.count():
+            self.pageSelected.emit(row)
+
+    def _request(self, *_):
+        if self._loader and self.count():
+            self._loader.request(list(visible_rows(self)))
+
+    def _ready(self, path, i, img):
+        if path != self._path or not 0 <= i < self.count():
+            return
+        item = self.item(i)
+        pix = QPixmap.fromImage(img)
+        icon = QIcon(pix)
+        icon.addPixmap(pix, QIcon.Selected)
+        item.setIcon(icon)
+
+    def stop(self):
+        if self._loader is not None:
+            self._loader.stop()
+            self._loader = None
+
+    def closeEvent(self, event):
+        self.stop()
+        super().closeEvent(event)
 
 
 def visible_rows(view) -> range:

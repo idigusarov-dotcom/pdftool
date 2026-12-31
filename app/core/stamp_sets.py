@@ -55,7 +55,7 @@ class StampSetContents:
                 raise PdfError(f"Для набора нужна страница {target + 1}. "
                                "Выберите более раннюю начальную страницу или другой документ.")
             rect = on_page(item.rect, self.page_sizes[item.page], page_sizes[target])
-            result.append(StampPlacement(target, rect, item.png))
+            result.append(StampPlacement(target, rect, item.png, getattr(item, "angle", 0) or 0))
         return tuple(result)
 
 
@@ -103,7 +103,8 @@ _SCHEMA = (
         position INTEGER NOT NULL, page INTEGER NOT NULL, name TEXT NOT NULL,
         width REAL NOT NULL, height REAL NOT NULL,
         x0 REAL NOT NULL, y0 REAL NOT NULL, x1 REAL NOT NULL, y1 REAL NOT NULL,
-        image TEXT NOT NULL REFERENCES images(digest), PRIMARY KEY(layout, position))""",
+        image TEXT NOT NULL REFERENCES images(digest), angle REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY(layout, position))""",
     "CREATE INDEX used_images ON items(image)",
 )
 
@@ -128,19 +129,30 @@ def _library(root, *, write=False):
                     return
                 for sql in _SCHEMA:
                     db.execute(sql)
-                db.execute("PRAGMA user_version=2")
-                version = 2
+                db.execute("PRAGMA user_version=3")
+                version = 3
             elif version == 1 and write:
                 db.execute("ALTER TABLE layouts ADD COLUMN revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0)")
-                db.execute("PRAGMA user_version=2")
-                version = 2
-            elif version not in (1, 2):
+                _ensure_angle_column(db)
+                db.execute("PRAGMA user_version=3")
+                version = 3
+            elif version == 2 and write:
+                _ensure_angle_column(db)
+                db.execute("PRAGMA user_version=3")
+                version = 3
+            elif version not in (1, 2, 3):
                 raise PdfError("Эта версия библиотеки наборов штампов не поддерживается.")
             yield db, version
     except sqlite3.Error as exc:
         if getattr(exc, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
             raise PdfError("Библиотека наборов штампов занята. Повторите попытку.") from exc
         raise PdfError(f"Не удалось открыть или изменить библиотеку наборов штампов: {exc}") from exc
+
+
+def _ensure_angle_column(db):
+    columns = {row[1] for row in db.execute("PRAGMA table_info(items)")}
+    if "angle" not in columns:
+        db.execute("ALTER TABLE items ADD COLUMN angle REAL NOT NULL DEFAULT 0")
 
 
 def _progress(callback, done, total):
@@ -253,8 +265,11 @@ def _write_set(uid, expected, name, placements, names, page_sizes, root, progres
             raise PdfError("Для штампа требуется изображение PNG.")
         images.setdefault(item.png, None)
         pages.add(item.page)
+        angle = float(getattr(item, "angle", 0) or 0)
+        if not math.isfinite(angle):
+            raise PdfError("Неверный угол штампа.")
         rows.append((uid, pos, item.page, stamps._name(label), width, height,
-                     item.rect.x0, item.rect.y0, item.rect.x1, item.rect.y1))
+                     item.rect.x0, item.rect.y0, item.rect.x1, item.rect.y1, angle))
     for i, png in enumerate(images):
         _progress(progress, i, len(images))
         stamps._check_png(png)
@@ -271,8 +286,8 @@ def _write_set(uid, expected, name, placements, names, page_sizes, root, progres
             revision = expected + 1
         db.executemany("INSERT OR IGNORE INTO images VALUES (?,?)",
                        ((digest, png) for png, digest in images.items()))
-        db.executemany("INSERT INTO items VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                       (row + (images[item.png],) for row, item in zip(rows, placements)))
+        db.executemany("INSERT INTO items VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (row[:10] + (images[item.png], row[10]) for row, item in zip(rows, placements)))
         if expected is not None:
             _remove_unused_images(db)
         _progress(progress, len(images), len(images))
@@ -311,7 +326,8 @@ def load_set(set_id, *, root=None, progress=None, expected_revision=None, indice
         _check_revision(expected_revision)
     with _library(root) as (db, version):
         name, revision = _metadata(db, version, set_id, expected_revision)
-        rows = db.execute("""SELECT page, name, width, height, x0, y0, x1, y1, image
+        angle_sql = "angle" if version >= 3 else "0"
+        rows = db.execute(f"""SELECT page, name, width, height, x0, y0, x1, y1, image, {angle_sql}
             FROM items WHERE layout=? ORDER BY position""", (set_id,)).fetchall()
         if not rows:
             raise PdfError("В сохранённом наборе отсутствуют штампы.")
@@ -325,7 +341,7 @@ def load_set(set_id, *, root=None, progress=None, expected_revision=None, indice
                 raise PdfError("Выберите хотя бы один штамп из набора.")
             rows = [row for index, row in enumerate(rows) if index in selected]
         images = {}
-        digests = dict.fromkeys(row[-1] for row in rows)
+        digests = dict.fromkeys(row[8] for row in rows)
         for i, digest in enumerate(digests):
             _progress(progress, i, len(digests))
             stored = db.execute("SELECT png FROM images WHERE digest=?", (digest,)).fetchone()
@@ -334,7 +350,7 @@ def load_set(set_id, *, root=None, progress=None, expected_revision=None, indice
             stamps._check_png(stored[0])
             images[digest] = stored[0]
         placements, names, sizes = [], [], {}
-        for page, label, width, height, x0, y0, x1, y1, digest in rows:
+        for page, label, width, height, x0, y0, x1, y1, digest, angle in rows:
             if type(page) is not int or page < 0:
                 raise PdfError("В наборе повреждён номер страницы.")
             size = _size((width, height))
@@ -343,10 +359,38 @@ def load_set(set_id, *, root=None, progress=None, expected_revision=None, indice
             sizes[page] = size
             rect = NRect(x0, y0, x1, y1)
             _check_rect(rect)
-            placements.append(StampPlacement(page, rect, images[digest]))
+            placements.append(StampPlacement(page, rect, images[digest], float(angle or 0)))
             names.append(stamps._name(label))
         _progress(progress, len(digests), len(digests))
     return StampSetContents(tuple(placements), tuple(names), sizes, name, revision)
+
+
+def apply_set_many(paths, set_id, first_page: int = 0, progress=None, *, root=None) -> list[tuple[str, str, str]]:
+    """Ставит сохранённый набор на каждый PDF и пишет копию рядом с исходным, как пакетное сжатие."""
+    from .pdfutil import human_error, open_pdf, safe_output_path
+
+    contents = load_set(set_id, root=root)
+    results = []
+    for index, path in enumerate(paths):
+        def update(done, total, current=index):
+            if progress:
+                progress(current, len(paths))
+
+        try:
+            update(0, 1)
+            with open_pdf(path) as doc:
+                sizes = {i: (doc[i].rect.width, doc[i].rect.height) for i in range(len(doc))}
+            placements = contents.for_document(sizes, first_page)
+            out = safe_output_path(path, "со_штампами")
+            stamps.apply_stamps(path, out, placements, update)
+        except Cancelled:
+            results.extend((p, "", "Остановлено") for p in paths[index:])
+            break
+        except (OSError, PdfError, RuntimeError, ValueError) as exc:
+            results.append((path, "", human_error(exc)))
+        else:
+            results.append((path, out, f"штампов: {len(placements)}"))
+    return results
 
 
 def remove_set(set_id, *, expected_revision=None, root=None):

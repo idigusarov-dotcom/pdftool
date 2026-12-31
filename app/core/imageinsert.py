@@ -35,7 +35,7 @@ def load_image(path: str, remove_white: bool = False) -> Image.Image:
 
 
 def insert_image(pdf_path: str, img: Image.Image, rect: NRect, pages: list[int], out_path: str,
-                 progress=None) -> int:
+                 progress=None, *, angle: float = 0) -> int:
     """progress(i, n) — ход работы; может бросить Cancelled, тогда файл не сохраняется."""
     doc = open_pdf(pdf_path)
     try:
@@ -45,7 +45,7 @@ def insert_image(pdf_path: str, img: Image.Image, rect: NRect, pages: list[int],
                 progress(k, len(pages))
             check_page(doc, i, pdf_path)
             page = doc[i]
-            insert_png(page, rect.to_points(page.rect), data)
+            insert_png(page, rect.to_points(page.rect), data, angle=angle)
         if progress:
             progress(len(pages), len(pages))
         save_doc(doc, out_path, inputs=(pdf_path,))

@@ -354,8 +354,20 @@ class BoxItem(QGraphicsRectItem):
         self.keep_aspect = pixmap is not None
         self._resizing = False
         self.on_change = on_change
+        self.angle = 0.0
         self.setCursor(Qt.SizeAllCursor)
         self.setZValue(10)
+        self._sync_origin()
+
+    def _sync_origin(self):
+        r = self.rect()
+        self.setTransformOriginPoint(r.center())
+
+    def set_angle(self, angle: float):
+        self.angle = float(angle or 0)
+        self._sync_origin()
+        self.setRotation(self.angle)
+        self.update()
 
     def scene_rect(self) -> QRectF:
         return QRectF(self.pos(), self.rect().size())
@@ -390,6 +402,7 @@ class BoxItem(QGraphicsRectItem):
                 h = w / self._ratio
             self.prepareGeometryChange()
             self.setRect(QRectF(0, 0, w, h))
+            self._sync_origin()
             e.accept()
             return
         super().mouseMoveEvent(e)
@@ -453,16 +466,18 @@ class PageView(QGraphicsView):
                 box.update()
 
     def set_page(self, pix: QPixmap, *, page_number=None):
-        saved = {k: (self.get_nrect(k), b.pixmap) for k, b in self.boxes.items()}
+        saved = {k: (self.get_nrect(k), b.pixmap, getattr(b, "angle", 0)) for k, b in self.boxes.items()}
         self.scene().clear()
         self.boxes.clear()
         self.page_item = self.scene().addPixmap(pix)
         self.displayed_page = page_number
         self.page_item.setTransformationMode(Qt.SmoothTransformation)
         self.scene().setSceneRect(QRectF(pix.rect()))
-        for k, (nr, pm) in saved.items():
+        for k, (nr, pm, angle) in saved.items():
             if nr:
                 self.set_nrect(nr, pm, key=k, emit=False)
+                if angle:
+                    self.set_angle(angle, key=k, emit=False)
         if self._auto_fit:
             self.fit()
         self.pageDisplayed.emit()
@@ -528,6 +543,9 @@ class PageView(QGraphicsView):
             self.scene().removeItem(old)
         b = self.box_type(rect, self.colors.get(key, "#e53935"), pixmap, on_change=lambda k=key: self.rectChanged.emit(k))
         b.paint_image = not self.box_images_on_page
+        old_angle = getattr(old, "angle", 0) if old is not None else 0
+        if old_angle:
+            b.set_angle(old_angle)
         self.boxes[key] = b
         self.scene().addItem(b)
         if emit:
@@ -545,6 +563,18 @@ class PageView(QGraphicsView):
         w, h = self._size()
         r = b.scene_rect()
         return NRect(r.left() / w, r.top() / h, r.right() / w, r.bottom() / h)
+
+    def get_angle(self, key: str = "main") -> float:
+        b = self.boxes.get(key)
+        return float(getattr(b, "angle", 0) or 0) if b is not None else 0.0
+
+    def set_angle(self, angle: float, key: str = "main", emit: bool = True):
+        b = self.boxes.get(key)
+        if b is None:
+            return
+        b.set_angle(angle)
+        if emit:
+            self.rectChanged.emit(key)
 
     def mousePressEvent(self, e):
         item = self.itemAt(e.position().toPoint())
@@ -617,4 +647,67 @@ def zoom_bar(view: PageView):
         lay.addWidget(b)
     lay.addSpacing(6)
     lay.addStretch()
+    return lay
+
+
+def angle_bar(view: PageView, on_change=None):
+    """Поворот оттиска на листе: кнопки и поле угла, страница не крутится."""
+    from PySide6.QtWidgets import QDoubleSpinBox, QHBoxLayout, QLabel, QToolButton
+    from . import style
+    lay = QHBoxLayout()
+    lay.setSpacing(4)
+    lay.addWidget(QLabel("Угол:"))
+    spin = QDoubleSpinBox()
+    spin.setRange(-180, 180)
+    spin.setDecimals(0)
+    spin.setSuffix("°")
+    spin.setSingleStep(5)
+    spin.setAccessibleName("Угол оттиска")
+    spin.setToolTip("Повернуть штамп, оттиск или фрагмент на странице, не крутя весь лист")
+    spin.setFixedWidth(78)
+
+    def apply(delta=None, reset=False):
+        if view.box is None:
+            return
+        angle = 0.0 if reset else (view.get_angle() + delta if delta is not None else spin.value())
+        if angle > 180:
+            angle -= 360
+        if angle < -180:
+            angle += 360
+        view.set_angle(angle)
+        spin.blockSignals(True)
+        spin.setValue(angle)
+        spin.blockSignals(False)
+        if on_change:
+            on_change()
+
+    left = QToolButton()
+    left.setIcon(style.icon("rotate-ccw"))
+    left.setToolTip("Повернуть против часовой стрелки")
+    left.setAccessibleName("Повернуть против часовой стрелки")
+    left.clicked.connect(lambda: apply(-5))
+    right = QToolButton()
+    right.setIcon(style.icon("rotate-cw"))
+    right.setToolTip("Повернуть по часовой стрелке")
+    right.setAccessibleName("Повернуть по часовой стрелке")
+    right.clicked.connect(lambda: apply(5))
+    zero = QToolButton()
+    zero.setText("0°")
+    zero.setToolTip("Вернуть ровное положение")
+    zero.clicked.connect(lambda: apply(reset=True))
+    spin.valueChanged.connect(lambda *_: apply())
+    lay.addWidget(left)
+    lay.addWidget(spin)
+    lay.addWidget(right)
+    lay.addWidget(zero)
+
+    def sync():
+        spin.blockSignals(True)
+        spin.setValue(view.get_angle())
+        spin.blockSignals(False)
+
+    view.rectChanged.connect(lambda *_: sync())
+    view.pageDisplayed.connect(sync)
+    lay.spin = spin
+    lay.sync = sync
     return lay

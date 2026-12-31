@@ -13,6 +13,8 @@ from .pdfutil import NRect, PdfError, check_output_path, check_page, insert_png,
 # Значения по умолчанию подобраны по реальным актам/распискам (Кржижановского 5/1)
 DEFAULT_SRC_RECT = NRect(0.139, 0.770, 0.701, 0.840)   # блок «В чем и расписываемся» в акте
 DEFAULT_DST_RECT = NRect(0.381, 0.593, 0.831, 0.650)   # строка «Собственник кв. №» в расписке
+DEFAULT_SRC_RECT2 = NRect(0.139, 0.700, 0.420, 0.768)  # вторая область, например печать
+DEFAULT_DST_RECT2 = NRect(0.381, 0.652, 0.620, 0.720)
 
 
 @dataclass
@@ -25,6 +27,12 @@ class TransferJob:
     dst_rect: NRect = field(default_factory=lambda: DEFAULT_DST_RECT)
     src_overrides: dict[int, NRect] = field(default_factory=dict)   # по странице акта
     dst_overrides: dict[int, NRect] = field(default_factory=dict)   # по странице расписки
+    src_rect2: Optional[NRect] = None   # вторая область, например печать рядом с подписью
+    dst_rect2: Optional[NRect] = None
+    src_overrides2: dict[int, NRect] = field(default_factory=dict)
+    dst_overrides2: dict[int, NRect] = field(default_factory=dict)
+    angle: float = 0.0                  # наклон первой области на странице назначения
+    angle2: float = 0.0
     dpi: int = 200
     uniform_color: bool = True  # единый синий/чёрный; в экране «Подписи» галочка «Сохранить настоящий цвет» снимает это
     trim_left: bool = True   # прижать подпись к левому краю целевой области
@@ -44,13 +52,14 @@ def trim_x(rgba: np.ndarray, pad: int = 4) -> tuple[np.ndarray, float, float]:
     return rgba[:, l:r], l / w, (r - l) / w
 
 
-def _place(page: pymupdf.Page, rgba: np.ndarray, src_pts: pymupdf.Rect, dst: pymupdf.Rect, trim: bool) -> None:
+def _place(page: pymupdf.Page, rgba: np.ndarray, src_pts: pymupdf.Rect, dst: pymupdf.Rect, trim: bool,
+           angle: float = 0) -> None:
     """Масштаб берётся по всей исходной области; при trim подпись прижимается влево."""
     full = fit_rect(src_pts.width, src_pts.height, dst)
     if trim:
         rgba, _, frac_w = trim_x(rgba)
         full = pymupdf.Rect(full.x0, full.y0, full.x0 + full.width * frac_w, full.y1)
-    insert_png(page, full, to_png_bytes(rgba))
+    insert_png(page, full, to_png_bytes(rgba), angle=angle)
 
 
 def guess_mapping(n_receipts: int, n_acts: int) -> list[Optional[int]]:
@@ -102,9 +111,19 @@ def _form_ref(job: "TransferJob", acts: pymupdf.Document):
     return job._form["ref"]
 
 
-def _cut_dpi(job: "TransferJob", acts: pymupdf.Document, a: int, src: NRect, dpi: int) -> np.ndarray:
+def _regions(job: "TransferJob"):
+    """Пары рамок задания: первая всегда, вторая — если включена."""
+    yield 1, job.src_rect, job.dst_rect, job.src_overrides, job.dst_overrides, job.angle
+    if job.src_rect2 is not None and job.dst_rect2 is not None:
+        yield 2, job.src_rect2, job.dst_rect2, job.src_overrides2, job.dst_overrides2, job.angle2
+
+
+def _cut_dpi(job: "TransferJob", acts: pymupdf.Document, a: int, src: NRect, dpi: int,
+             default_src: NRect | None = None) -> np.ndarray:
     exclude = None
-    if job.remove_form and job.ink_mode in ("black", "any") and src == job.src_rect and len(acts) >= 3:
+    shared = job.src_rect if default_src is None else default_src
+    if (job.remove_form and job.ink_mode in ("black", "any") and src == shared
+            and shared == job.src_rect and len(acts) >= 3):
         ref = _form_ref(job, acts)
         if ref.ok:
             big, inner, crop = _padded(acts, a, src, dpi)
@@ -157,14 +176,22 @@ def apply_transfer(job: TransferJob, out_path: str,
             if a is None:
                 report["blank"].append(i)
                 continue
-            src = job.src_overrides.get(a, job.src_rect)
-            rgba = _cut(job, acts, a, src)
-            if not has_real_ink(rgba, job.dpi):     # одни крапинки шума — не «перенесено», и не переносим
+            placed_any = False
+            empty = True
+            for _n, src_default, dst_default, src_ov, dst_ov, angle in _regions(job):
+                src = src_ov.get(a, src_default)
+                rgba = _cut_dpi(job, acts, a, src, job.dpi, src_default)
+                if not has_real_ink(rgba, job.dpi):
+                    continue
+                empty = False
+                dst = dst_ov.get(i, dst_default).to_points(page.rect)
+                _place(page, rgba, src.to_points(acts[a].rect), dst, job.trim_left, angle)
+                placed_any = True
+            if empty:
                 report["empty_ink"].append(i)
                 continue
-            dst = job.dst_overrides.get(i, job.dst_rect).to_points(page.rect)
-            _place(page, rgba, src.to_points(acts[a].rect), dst, job.trim_left)
-            report["placed"].append((i, a))
+            if placed_any:
+                report["placed"].append((i, a))
         if progress:
             progress(len(rec), len(rec))
         save_doc(rec, out_path, inputs=(job.acts_path, job.receipts_path))
@@ -183,11 +210,12 @@ def preview_page(job: TransferJob, receipt_index: int, dpi: int = 100) -> np.nda
         page = rec[receipt_index]
         a = _act_index(job, receipt_index, len(acts))
         if a is not None:
-            src = job.src_overrides.get(a, job.src_rect)
-            rgba = _cut(job, acts, a, src)
-            if has_real_ink(rgba, job.dpi):
-                dst = job.dst_overrides.get(receipt_index, job.dst_rect).to_points(page.rect)
-                _place(page, rgba, src.to_points(acts[a].rect), dst, job.trim_left)
+            for _n, src_default, dst_default, src_ov, dst_ov, angle in _regions(job):
+                src = src_ov.get(a, src_default)
+                rgba = _cut_dpi(job, acts, a, src, job.dpi, src_default)
+                if has_real_ink(rgba, job.dpi):
+                    dst = dst_ov.get(receipt_index, dst_default).to_points(page.rect)
+                    _place(page, rgba, src.to_points(acts[a].rect), dst, job.trim_left, angle)
         return render_page(rec, receipt_index, dpi)
     finally:
         rec.close()

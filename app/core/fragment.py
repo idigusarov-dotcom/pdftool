@@ -94,6 +94,7 @@ class Placement:
     keep_colors: bool = True
     opacity: float = 1.0
     retouch: tuple = ()                       # ручные правки (tuple[retouch.Stroke, ...])
+    angle: float = 0.0                        # наклон фрагмента на странице «Куда», градусы по часовой
     _png: Optional[bytes] = field(default=None, repr=False, compare=False)
 
     def check_on_page(self):
@@ -193,7 +194,7 @@ def apply(target_path: str, placements: list[Placement], out_path: Optional[str]
             if progress and progress(i, len(placements)) is False:
                 raise Cancelled()
             page = doc[pl.dst_page]
-            insert_png(page, pl.dst_rect.to_points(page.rect), *pl.pdf_image)
+            insert_png(page, pl.dst_rect.to_points(page.rect), *pl.pdf_image, angle=pl.angle)
         if progress and progress(len(placements), len(placements)) is False:
             raise Cancelled()
         if out_path:

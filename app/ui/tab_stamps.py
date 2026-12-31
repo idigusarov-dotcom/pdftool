@@ -19,7 +19,7 @@ from .stamp_library import StampPickerDialog
 from .stamp_sets_dialog import StampSetsDialog
 from .thumbs import page_pixmap
 from .tour import Step
-from .widgets import BoxItem, PageView, ask_open_pdf, ask_save, big_button, error, info, open_document, open_folder, progress_window, zoom_bar
+from .widgets import BoxItem, PageView, angle_bar, ask_open_pdf, ask_save, big_button, error, info, open_document, open_folder, progress_window, zoom_bar
 
 
 def _bounded(rect):
@@ -67,12 +67,16 @@ class StampBox(BoxItem):
     def sync_artwork(self):
         if self.artwork is not None:
             self.artwork.setPos(self.pos())
+            self.artwork.setTransformOriginPoint(self.artwork.boundingRect().center())
             self.artwork.setTransform(QTransform.fromScale(self.rect().width() / self.pixmap.width(),
                                                          self.rect().height() / self.pixmap.height()))
+            self.artwork.setRotation(self.angle)
 
     def itemChange(self, change, value):
         result = super().itemChange(change, value)
-        if change == self.GraphicsItemChange.ItemPositionHasChanged:
+        if change in (self.GraphicsItemChange.ItemPositionHasChanged,
+                      self.GraphicsItemChange.ItemRotationHasChanged,
+                      self.GraphicsItemChange.ItemTransformOriginPointHasChanged):
             self.sync_artwork()
         return result
 
@@ -239,6 +243,8 @@ class StampsTab(QWidget, UndoMixin):
         self.spin.valueChanged.connect(self._page_changed)
         nav.addWidget(self.spin)
         layout.addLayout(nav)
+        self.angle_controls = angle_bar(self.view, lambda: self._box_changed())
+        layout.addLayout(self.angle_controls)
         self.placement_bar = QBoxLayout(QBoxLayout.LeftToRight)
         target = QHBoxLayout()
         self.where = QComboBox()
@@ -526,12 +532,15 @@ class StampsTab(QWidget, UndoMixin):
             item.setData(0, index)
             item.setAcceptedMouseButtons(Qt.NoButton)
             item.setPos(pl.rect.x0 * width, pl.rect.y0 * height)
+            item.setTransformOriginPoint(item.boundingRect().center())
             item.setTransform(QTransform.fromScale((pl.rect.x1 - pl.rect.x0) * width / pix.width(),
                                                     (pl.rect.y1 - pl.rect.y0) * height / pix.height()))
+            item.setRotation(getattr(pl, "angle", 0) or 0)
             item.setZValue(index + 1)
             self._overlays.append(item)
             if index == self._selected:
                 self.view.set_nrect(pl.rect, pix, emit=False)
+                self.view.set_angle(getattr(pl, "angle", 0) or 0, emit=False)
                 self.view.box.artwork = item
                 self.view.box.paint_image = False
                 self.view.box.setZValue(len(self.placements) + 1)
@@ -569,7 +578,7 @@ class StampsTab(QWidget, UndoMixin):
                 self.view.box.setOpacity(.65)
         if self._selected >= 0:
             pl = self.placements[self._selected]
-            self.placements[self._selected] = replace(pl, rect=bounded)
+            self.placements[self._selected] = replace(pl, rect=bounded, angle=self.view.get_angle())
             if self.view.box.artwork is None:
                 self._paint_stamps()
             self.commit("место штампа")
@@ -600,7 +609,8 @@ class StampsTab(QWidget, UndoMixin):
         start = len(self.placements)
         try:
             sizes = self.stamp_page_sizes({self.number, *dest})
-            additions = [stamps.StampPlacement(page, stamp_sets.on_page(rect, sizes[self.number], sizes[page]), png)
+            angle = self.view.get_angle()
+            additions = [stamps.StampPlacement(page, stamp_sets.on_page(rect, sizes[self.number], sizes[page]), png, angle)
                          for page in dest]
         except PdfError as exc:
             error(self, str(exc))

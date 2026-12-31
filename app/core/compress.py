@@ -120,6 +120,53 @@ def render_preview(path: str, page_index: int, level: str = DEFAULT_LEVEL, dpi: 
         doc.close()
 
 
+def estimate(path: str, level: str = DEFAULT_LEVEL,
+             progress: Callable[[int, int], None] | None = None) -> dict:
+    """Ожидаемый размер после сжатия. Файл не сохраняется рядом с исходным."""
+    import tempfile
+    lv = LEVELS[level]
+    before = os.path.getsize(path)
+    doc = open_pdf(path)
+    tmp = None
+    try:
+        use = _image_usage(doc)
+        changed = 0
+        items = sorted(use.items())
+        for i, (xref, (pno, area)) in enumerate(items):
+            if progress:
+                progress(i, max(len(items), 1))
+            try:
+                new = _recode(doc, xref, area, lv)
+            except (RuntimeError, ValueError, OSError):
+                new = None
+            if new is None:
+                continue
+            old_len = len(doc.xref_stream_raw(xref) or b"")
+            if old_len and len(new[0]) < old_len * 0.9:
+                _write_jpeg(doc, xref, *new)
+                changed += 1
+        if progress:
+            progress(max(len(items), 1), max(len(items), 1))
+        if not use:
+            return {"before": before, "after": before, "saved": False, "images": 0, "changed": 0,
+                    "fits_mail": before <= 25 * 1024 * 1024}
+        fd, tmp = tempfile.mkstemp(prefix="pdftool-est-", suffix=".pdf")
+        os.close(fd)
+        doc.save(tmp, garbage=3, deflate=True)
+        after = os.path.getsize(tmp)
+        saved = after < before * 0.97
+        expected = after if saved else before
+        return {"before": before, "after": expected, "saved": saved, "images": len(use), "changed": changed,
+                "fits_mail": expected <= 25 * 1024 * 1024}
+    finally:
+        doc.close()
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
 def compress(path: str, out_path: str, level: str = DEFAULT_LEVEL,
              progress: Callable[[int, int], None] | None = None, *, only_if_smaller: bool = False) -> dict:
     """Сжимает PDF в новый файл. progress(i, n) может бросить Cancelled — тогда ничего не сохраняется.

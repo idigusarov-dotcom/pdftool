@@ -34,6 +34,7 @@ class StampPlacement:
     page: int
     rect: NRect
     png: bytes
+    angle: float = 0.0
 
 
 _ID = re.compile(r"[0-9a-f]{32}")
@@ -275,7 +276,7 @@ def apply_stamps(source, out, placements, progress=None, *, expected_stamp=None,
             if stamp.png not in checked:
                 _check_png(stamp.png)
                 checked.add(stamp.png)
-            insert_png(page, target, stamp.png)
+            insert_png(page, target, stamp.png, angle=getattr(stamp, "angle", 0) or 0)
         report(len(placements))
         with staged_pdf(doc, out, inputs=inputs) as tmp:
             report(len(placements))  # отмена во время записи оставляет прежний результат

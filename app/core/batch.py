@@ -23,15 +23,25 @@ class ReviewedSettings:
     ink_mode: str
     sensitivity: float
     uniform_color: bool
+    src_rect2: NRect | None = None
+    dst_rect2: NRect | None = None
+    angle: float = 0
+    angle2: float = 0
 
     @classmethod
     def from_job(cls, job):
-        return cls(job.src_rect, job.dst_rect, job.ink_mode, job.sensitivity, job.uniform_color)
+        return cls(job.src_rect, job.dst_rect, job.ink_mode, job.sensitivity, job.uniform_color,
+                   getattr(job, "src_rect2", None), getattr(job, "dst_rect2", None),
+                   getattr(job, "angle", 0) or 0, getattr(job, "angle2", 0) or 0)
 
     def apply(self, job):
         job.src_rect, job.dst_rect = self.src_rect, self.dst_rect
         job.ink_mode, job.sensitivity = self.ink_mode, self.sensitivity
         job.uniform_color = self.uniform_color
+        job.src_rect2 = getattr(self, "src_rect2", None)
+        job.dst_rect2 = getattr(self, "dst_rect2", None)
+        job.angle = getattr(self, "angle", 0) or 0
+        job.angle2 = getattr(self, "angle2", 0) or 0
 
 
 @dataclass
@@ -135,6 +145,7 @@ def build_job(it: BatchItem, temps: Sequence[tp.Template]) -> sig.TransferJob:
     if t is not None:
         job.src_rect = t.src_rect or job.src_rect
         job.dst_rect = t.dst_rect or job.dst_rect
+        job.src_rect2, job.dst_rect2 = t.src_rect2, t.dst_rect2
         job.ink_mode, job.sensitivity = t.ink_mode, t.sensitivity
         job.uniform_color = not t.keep_colors
     job.src_overrides = {int(k): v for k, v in it.src_overrides.items()}

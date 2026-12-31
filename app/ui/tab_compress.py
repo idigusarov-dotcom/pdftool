@@ -84,6 +84,15 @@ class CompressTab(QWidget, UndoMixin):
         preview_row.addWidget(self.btn_preview)
         preview_row.addStretch()
         outer.addLayout(preview_row)
+        self.lbl_estimate = QLabel("")
+        self.lbl_estimate.setObjectName("Muted")
+        self.lbl_estimate.setWordWrap(True)
+        outer.addWidget(self.lbl_estimate)
+        self.lbl_estimate_warn = QLabel("")
+        self.lbl_estimate_warn.setObjectName("WarnBanner")
+        self.lbl_estimate_warn.setWordWrap(True)
+        self.lbl_estimate_warn.hide()
+        outer.addWidget(self.lbl_estimate_warn)
 
         self.btn_save = big_button("Сжать и сохранить…", self.save, primary=True, icon_name="file-down",
                                    tip="Сохранить уменьшенную копию PDF рядом с исходным")
@@ -126,6 +135,7 @@ class CompressTab(QWidget, UndoMixin):
         if on:
             settings().setValue("compress/level", self.level())
             self.commit("степень сжатия")
+            self.refresh_estimate()
 
     def get_state(self):
         return dict(level=self.level())
@@ -187,6 +197,29 @@ class CompressTab(QWidget, UndoMixin):
         size = cz.human_size(os.path.getsize(path))
         self.lbl_file.setText(f"Сейчас: {size} · страниц: {self.pages} · картинок (сканов): {n_img}"
                               + ("" if n_img else " — сжимать нечего, в файле только текст и линии."))
+        self.refresh_estimate()
+
+    def refresh_estimate(self):
+        if not self.path:
+            self.lbl_estimate.clear()
+            self.lbl_estimate_warn.hide()
+            return
+        try:
+            report = cz.estimate(self.path, self.level())
+        except Exception as e:  # noqa: BLE001
+            log.exception("Оценка сжатия")
+            self.lbl_estimate.setText(str(e))
+            return
+        expected = cz.human_size(report["after"])
+        self.lbl_estimate.setText(
+            f"Ожидаемый размер: {cz.human_size(report['before'])} → {expected}."
+            + (" Файл уже достаточно маленький для этой степени." if not report["saved"] else ""))
+        if report["fits_mail"]:
+            self.lbl_estimate_warn.hide()
+        else:
+            self.lbl_estimate_warn.setText("Даже после сжатия файл может не пройти лимит почты 25 МБ. "
+                                           "Выберите более сильную степень или разделите документ.")
+            self.lbl_estimate_warn.show()
 
     def preview(self):
         if not self.path:
